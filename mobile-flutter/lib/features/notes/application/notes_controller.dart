@@ -517,10 +517,16 @@ class NotesController extends StateNotifier<NotesState> {
   }
 
   /// 在增量里找某笔记的服务端行;找不到→倒回 cursor 全量再找一次。
+  ///
+  /// ⚠ change_log 口径陷阱(sync-integration-test.md §8.4):重放行的
+  /// `deleted` 是**行级历史标志**(该行写入时刻),不是键级现状——已删键的
+  /// 历史 rev 行仍 deleted=false。所以同一键必须取 **cursor 最大的行**
+  /// (last-wins,扫到日志末尾为止,不许首个匹配就返回)。
   Future<SyncChange?> _findServerRow(QxServerConfig config, String id) async {
     Future<SyncChange?> scan(int from) async {
       var c = from;
       var guard = 0;
+      SyncChange? found;
       while (guard++ < 100) {
         final result = await client.fetchChanges(
           config.server,
@@ -528,14 +534,16 @@ class NotesController extends StateNotifier<NotesState> {
           cursor: c,
           limit: _batchLimit,
         );
-        if (result is! ChangesOk) return null;
+        // 中途失败就把已扫到的最优行带回(增量窗口内已 last-wins)。
+        if (result is! ChangesOk) return found;
         for (final row in result.changes) {
-          if (row.isNote && row.id == id) return row;
+          // 只更新不返回:后面的行 cursor 更大,才是键现状。
+          if (row.isNote && row.id == id) found = row;
         }
         c = result.cursor;
-        if (result.changes.length < _batchLimit) return null;
+        if (result.changes.length < _batchLimit) return found;
       }
-      return null;
+      return found;
     }
 
     final found = await scan(store.cursor);

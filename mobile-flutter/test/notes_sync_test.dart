@@ -626,6 +626,111 @@ void main() {
       expect(controller.store.entry(dupId), isNotNull);
     });
 
+    test('重放口径:pull 按序 last-wins,墓碑(末行)覆盖历史 alive 行', () async {
+      // change_log 陷阱(sync-integration-test.md §8.4):已删键的历史 rev 行
+      // 仍 deleted=false;_pull 逐行按 cursor 序应用,键现状=cursor 最大行。
+      await seedServerConfig();
+      final controller = NotesController(
+        store: NotesStore(),
+        serverStore: QxServerStore(),
+        client: SyncClient(
+          client: MockClient((req) async {
+            return jsonRes(
+              changesBody([
+                noteRow('n1', rev: 1, content: 'v1', cursor: 1),
+                noteRow('n1', rev: 2, content: 'v2', cursor: 2),
+                noteRow('n1', rev: 3, deleted: true, content: null, cursor: 3),
+              ]),
+              200,
+            );
+          }),
+        ),
+      );
+      addTearDown(controller.dispose);
+      await controller.ready;
+      final entry = controller.store.entry('n1')!;
+      expect(entry.deleted, isTrue, reason: '键现状由末行(墓碑)决定');
+      expect(entry.rev, 3);
+      expect(entry.body, isEmpty);
+      expect(controller.visibleNotes(), isEmpty);
+    });
+
+    test('冲突扫描 last-wins:历史 alive 行+末行墓碑→走副本分支,不复活', () async {
+      // 陷阱锁死:首个匹配(rev5 alive,正文==基线)会误判「未动→重推→复活」;
+      // last-wins 取末行(rev6 墓碑)→ 已动→副本+原条目删除。
+      await seedServerConfig();
+      final puts = <http.Request>[];
+      var pullCount = 0;
+      final controller = NotesController(
+        store: NotesStore(),
+        serverStore: QxServerStore(),
+        client: SyncClient(
+          client: MockClient((req) async {
+            if (req.url.path == '/api/sync/changes') {
+              pullCount++;
+              if (pullCount == 1) {
+                return http.Response(changesBody([]), 200);
+              }
+              // 冲突扫描窗口:历史行(正文==基线,alive)+ 末行墓碑。
+              return jsonRes(
+                changesBody([
+                  noteRow('n1', rev: 5, content: 'base', cursor: 10),
+                  noteRow('n1',
+                      rev: 6, deleted: true, content: null, cursor: 11),
+                ]),
+                200,
+              );
+            }
+            puts.add(req);
+            final body = jsonDecode(req.body) as Map<String, Object?>;
+            final baseRev = (body['baseRev'] as num).toInt();
+            if (baseRev == 0) {
+              // 副本(全新 id)直接接受。
+              return http.Response(
+                jsonEncode({'rev': 1, 'updatedAt': 2}),
+                200,
+              );
+            }
+            // 基线 rev5 过期(服务端已是 rev6 墓碑)→ 409。
+            return http.Response(
+              jsonEncode({
+                'error': 'conflict',
+                'current': {'rev': 6, 'updatedAt': 9, 'contentHash': ''},
+              }),
+              409,
+            );
+          }),
+        ),
+      );
+      addTearDown(controller.dispose);
+      await controller.ready;
+      await controller.store.applyServerRow(
+          SyncChange.fromJson(noteRow('n1', rev: 5, content: 'base')));
+      await controller.editNote('n1', body: 'my local text');
+      await controller.sync();
+
+      // 两次 PUT:原条目 409 + 副本 baseRev=0;不应出现 baseRev=6 的「重推复活」。
+      expect(puts.length, 2);
+      expect(
+        (jsonDecode(puts.first.body) as Map<String, Object?>)['baseRev'],
+        5,
+      );
+      final dupBody = jsonDecode(puts.last.body) as Map<String, Object?>;
+      expect(dupBody['baseRev'], 0);
+      expect(dupBody['body'], 'my local text');
+      expect((dupBody['title'] as String), contains('(本机修改)'));
+      // 原条目让位给服务端墓碑(键现状=末行),不复活。
+      final origin = controller.store.entry('n1')!;
+      expect(origin.deleted, isTrue);
+      expect(origin.rev, 6);
+      // 副本落库为存活笔记,本地修改不丢。
+      final dupId = puts.last.url.pathSegments.last;
+      final dup = controller.store.entry(dupId)!;
+      expect(dup.deleted, isFalse);
+      expect(dup.body, 'my local text');
+      expect(controller.store.outbox, isEmpty);
+    });
+
     test('外置正文:changes 不带 content→拉 blob 校验 sha256', () async {
       await seedServerConfig();
       // 独立口径:python hashlib 预计算(.tmp/probe/sha256_vectors.py)。
