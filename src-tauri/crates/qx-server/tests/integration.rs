@@ -1450,12 +1450,8 @@ async fn wait_mail_push(instance: &mut FakeInstance) -> (String, String, String)
 
 /// 断言乙机重连后短暂窗口内没有补投帧（已 ack/已 delivered 的件不重投）。
 async fn assert_no_redelivery(instance: &mut FakeInstance) {
-    let leak =
-        tokio::time::timeout(Duration::from_millis(500), instance.ctrl_rx.recv()).await;
-    assert!(
-        leak.is_err(),
-        "不应收到补投帧，收到 {leak:?}"
-    );
+    let leak = tokio::time::timeout(Duration::from_millis(500), instance.ctrl_rx.recv()).await;
+    assert!(leak.is_err(), "不应收到补投帧，收到 {leak:?}");
 }
 
 /// 收一帧并断言是 MailBoxed，返回 items。
@@ -1605,4 +1601,74 @@ async fn mail未知目标回error帧() {
     .await
     .expect("等 Error");
     assert_eq!(err, "unknown_target");
+}
+
+#[tokio::test]
+async fn 同步前缀未匹配路径直接404不代理() {
+    // BUG-2 完整闭环：/api/sync、/api/notes、/api/kv 前缀下未匹配的路径
+    // 必须在边缘直接 404，绝不能 fallback 代理到在线 PC 得假 200。
+    let edge = start_edge().await;
+    let client = http_client();
+    // 形态完全不匹配（axum 路由树上查不到）→ fallback → 404 守卫拦截。
+    // 故意不带任何鉴权——404 守卫在鉴权之前，未匹配路径一律 404。
+    let cases = [
+        "GET /api/sync/notes/a/b/c", // 3 段 note（合法只有 /api/notes/{id}）
+        "GET /api/sync/nope",        // sync 未知子路径
+        "PUT /api/kv/ns/key/extra",  // 3 段 kv（合法只有 2 段）
+    ];
+    for case in cases {
+        let (method, path) = case.split_once(' ').expect("用例格式");
+        let builder = Request::builder()
+            .method(method)
+            .uri(format!("http://{}{path}", edge.addr));
+        let response = client
+            .request(builder.body(axum::body::Body::empty()).expect("请求合法"))
+            .await
+            .expect("请求成功");
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("读体")
+            .to_bytes();
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{case} 应 404，实际 {status} body={}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(
+            !body.starts_with(b"<"),
+            "{case} 返回了 HTML（说明代理到了 PC）: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    // 对照一：路径命中注册路由但方法不匹配 → axum 直接 405（不进 fallback，
+    // 同样不会代理到 PC，行为正确）。合法路由不被守卫误伤——无鉴权时是
+    // 401（鉴权层拒绝）而非 404。
+    let not_404 = [
+        "GET /api/notes/whatever", // notes 无 GET 路由 → 405
+        "GET /api/kv/a/b",         // kv 无 GET 路由 → 405
+        "GET /api/sync/changes",   // 注册路由，无鉴权 → 401
+        "PUT /api/notes/n1",       // 注册路由，无鉴权 → 401
+        "PUT /api/kv/ns/key",      // 注册路由，无鉴权 → 401
+    ];
+    for case in not_404 {
+        let (method, path) = case.split_once(' ').expect("用例格式");
+        let builder = Request::builder()
+            .method(method)
+            .uri(format!("http://{}{path}", edge.addr));
+        let response = client
+            .request(builder.body(axum::body::Body::empty()).expect("请求合法"))
+            .await
+            .expect("请求成功");
+        let status = response.status();
+        assert_ne!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{case} 是注册路由形态，不应被 404 守卫拦截"
+        );
+        assert_ne!(status, StatusCode::OK, "{case} 不应在未鉴权时得到 200");
+    }
 }

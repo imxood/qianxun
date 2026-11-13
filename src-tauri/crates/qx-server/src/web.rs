@@ -1468,10 +1468,14 @@ async fn proxy(
     let (mut parts, body) = request.into_parts();
     let query = parts.uri.query().unwrap_or("");
     let path = parts.uri.path().to_owned();
-    // /api/sync/* 是服务端本地的同步数据面（notes/kv/blob），未匹配的路径说明
-    // 客户端请求了不存在的资源——绝不能 fallback 代理到在线 PC（会得到
-    // PC 端的假 200 且不落库，BUG-2），直接 404。
-    if path.starts_with("/api/sync/") {
+    // /api/sync、/api/notes、/api/kv 是服务端本地的同步数据面（notes/kv/blob），
+    // 未匹配的路径说明客户端请求了不存在的资源——绝不能 fallback 代理到在线
+    // PC（会得到 PC 端的假 200 且不落库，BUG-2），直接 404。合法形态是注册路由
+    // （/api/sync/{changes,blobs}、/api/notes/{id}、/api/kv/{ns}/{key}），不受影响。
+    if path.starts_with("/api/sync/")
+        || path.starts_with("/api/notes/")
+        || path.starts_with("/api/kv/")
+    {
         return (StatusCode::NOT_FOUND, "未知同步路径").into_response();
     }
     // hyper 服务端把升级句柄预置在「请求 extensions」里（axum WS 同源）；先取走。
