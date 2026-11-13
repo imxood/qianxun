@@ -45,8 +45,11 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 
-/// 单文件上传上限（README 定稿：≤256KB 内联）。
+/// 单文件内联上限（与服务端 SYNC_INLINE_MAX 同值：≤ 此值正文随 changes 行
+/// 内联；超过走 blob 通道）。
 const MAX_FILE_BYTES: u64 = 256 * 1024;
+/// blob 通道单文件上限（服务端请求体上限 16MiB 内）。
+const MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
 /// 扫描周期（天然 debounce；inotify 精细 watcher 留待后续）。
 const SCAN_INTERVAL: Duration = Duration::from_secs(30);
 /// 单请求超时。
@@ -311,11 +314,16 @@ async fn run_inner(cfg: &SyncConfig) -> Result<SyncReport> {
             report.skipped += 1;
             continue;
         };
-        if bytes.len() as u64 > MAX_FILE_BYTES || bytes.contains(&0u8) {
+        // 只同步文本：非 UTF-8（含 NUL 的二进制）一律跳过。
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            report.skipped += 1;
+            continue;
+        };
+        if bytes.len() as u64 > MAX_BLOB_BYTES {
             report.skipped += 1;
             continue;
         }
-        let content = String::from_utf8_lossy(&bytes).into_owned();
+        let content = text.to_owned();
         let fingerprint = sha_hex(content.as_bytes());
         if state
             .fingerprints
@@ -323,6 +331,16 @@ async fn run_inner(cfg: &SyncConfig) -> Result<SyncReport> {
             .is_some_and(|known| *known == fingerprint)
         {
             continue; // 内容未变
+        }
+        // 超内联阈值：先直传 blob（服务端按 sha256 校验、幂等），再正常走
+        // PUT CAS——服务端把超限正文镜像进 blobs，另一端经 changes 行
+        // contentHash→GET blob 取回。
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            if let Err(cause) = upload_blob(cfg, &fingerprint, &bytes).await {
+                errors.push(format!("blob 上传失败（{}）：{cause}", entry.id));
+                report.skipped += 1;
+                continue;
+            }
         }
         let base_rev = state.revs.get(&entry.id).copied();
         match push_one(cfg, entry, &content, base_rev).await {
@@ -387,6 +405,9 @@ struct RemoteChange {
     /// 旧版兼容别名（kv 曾计划用 value）。
     #[serde(default)]
     value: Option<String>,
+    /// 内容指纹：content = null 且非墓碑时经 blob 端点取回（校验此哈希）。
+    #[serde(default, rename = "contentHash")]
+    content_hash: Option<String>,
     #[serde(default)]
     rev: u64,
 }
@@ -460,11 +481,20 @@ async fn pull(cfg: &SyncConfig, state: &mut SyncState, report: &mut SyncReport) 
             }
             continue;
         }
-        let Some(raw) = change.content().map(str::to_owned) else {
-            // content = null：墓碑之外的唯一场景是正文超限走 blob（首版跳过，
-            // cursor 照常推进不会重复拉）。
-            report.skipped += 1;
-            continue;
+        let raw = match change.content().map(str::to_owned) {
+            Some(raw) => raw,
+            // content = null 且非墓碑：正文超限走 blob——按 contentHash 取回
+            // 并校验哈希；取失败（网络/404/哈希不符）整轮报错、cursor 不推进，
+            // 下轮重拉（服务端保证 blob 先于 change 行可见，404 仅异常态）。
+            None => match change.content_hash.as_deref() {
+                Some(sha) if sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit()) => {
+                    fetch_blob(cfg, sha).await?
+                }
+                _ => {
+                    report.skipped += 1;
+                    continue;
+                }
+            },
         };
         // kv 的 content 是服务端 serde_json 序列化后的存储文本（JSON 字符串
         // 带引号）；解码一层拿回原文，非 JSON 字符串（对端发裸文本）原样容错。
@@ -781,6 +811,54 @@ fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(reqwest::Client::new)
 }
 
+// ---- blob 通道（>256KiB 正文，`/api/sync/blobs/{sha256}`）----
+
+/// 直传 blob：sha256 必须与内容一致（服务端校验），同哈希幂等。
+async fn upload_blob(cfg: &SyncConfig, sha: &str, bytes: &[u8]) -> Result<()> {
+    let url = format!("{}/api/sync/blobs/{sha}", cfg.api_base);
+    let resp = client()
+        .put(&url)
+        .bearer_auth(&cfg.instance_token)
+        .timeout(HTTP_TIMEOUT)
+        .body(bytes.to_vec())
+        .send()
+        .await
+        .map_err(|cause| Error::Sync(format!("请求失败：{cause}")))?;
+    if !resp.status().is_success() {
+        return Err(Error::Sync(format!("HTTP {}", resp.status())));
+    }
+    Ok(())
+}
+
+/// 取回 blob 并校验内容哈希（远端数据不可信）。
+async fn fetch_blob(cfg: &SyncConfig, sha: &str) -> Result<String> {
+    let url = format!("{}/api/sync/blobs/{sha}", cfg.api_base);
+    let resp = client()
+        .get(&url)
+        .bearer_auth(&cfg.instance_token)
+        .timeout(HTTP_TIMEOUT)
+        .send()
+        .await
+        .map_err(|cause| Error::Sync(format!("请求失败：{cause}")))?;
+    if !resp.status().is_success() {
+        return Err(Error::Sync(format!(
+            "blob 拉取失败：HTTP {}",
+            resp.status()
+        )));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|cause| Error::Sync(format!("blob 读取失败：{cause}")))?;
+    let digest = sha_hex(&bytes);
+    if digest != sha {
+        return Err(Error::Sync(format!(
+            "blob 哈希不符：期望 {sha} 实得 {digest}"
+        )));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn sha_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -865,6 +943,7 @@ fn save_state(cfg: &SyncConfig, state: &SyncState) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Bytes;
     use axum::extract::{Path as AxPath, Query, State};
     use axum::http::StatusCode;
     use axum::response::{IntoResponse, Response};
@@ -874,16 +953,30 @@ mod tests {
     use std::sync::Arc;
 
     /// mock 服务端（忠实模拟 qx-server db.rs/web.rs 真实行为）：
-    /// 内存 notes/kv 两表 + change_log；句柄留给测试注入「另一端」的修改与删除。
+    /// 内存 notes/kv 两表 + change_log + blobs；句柄留给测试注入「另一端」的
+    /// 修改与删除。
     /// - notes 表：id → (body 原文, rev)
     /// - kv 表：拼接键 → (value 的 JSON 序列化文本[带引号], rev)——服务端把
     ///   KvPutBody.value 当任意 JSON serde_json::to_vec 存储
+    /// - blobs 表：sha256hex → 原始字节（PUT 校验哈希、幂等；note/kv 超限
+    ///   正文由 put 侧镜像，模拟服务端 note_put/kv_put 的 blobs 镜像行为）
     /// - log 行：change_json 形状所需的 (kind, id, namespace, key, rev)
     struct Mock {
         notes: Mutex<BTreeMap<String, (String, u64)>>,
         kv: Mutex<BTreeMap<String, (String, u64)>>,
+        blobs: Mutex<BTreeMap<String, Vec<u8>>>,
         log: Mutex<Vec<LogEntry>>,
         next_rev: std::sync::atomic::AtomicU64,
+    }
+
+    /// mock 侧镜像：超限正文写入 blobs（模拟服务端 note_put/kv_put 行为）。
+    fn mirror_blob(mock: &Mock, content: &str) {
+        if content.len() as u64 > MAX_FILE_BYTES {
+            mock.blobs
+                .lock()
+                .unwrap()
+                .insert(sha_hex(content.as_bytes()), content.as_bytes().to_vec());
+        }
     }
 
     #[derive(Clone)]
@@ -921,7 +1014,7 @@ mod tests {
                 _ => mock.kv.lock().unwrap().get(&entry.id).cloned(),
             };
             // 行形状对齐服务端 change_json：note 行带 id、kv 行带 namespace+key；
-            // content 统一字段（null = 删除墓碑）。
+            // content 统一字段（null = 删除墓碑或超限走 blob），超限行带 contentHash。
             let mut item = if entry.kind == "note" {
                 serde_json::json!({ "kind": "note", "id": entry.id })
             } else {
@@ -931,11 +1024,20 @@ mod tests {
             };
             item["deleted"] = serde_json::Value::Bool(stored.is_none());
             item["rev"] = serde_json::json!(entry.rev);
-            item["content"] = match stored {
-                Some((content, _)) => serde_json::Value::String(content),
-                // 表里没有 = 删除墓碑（content null）。
-                None => serde_json::Value::Null,
-            };
+            match stored {
+                Some((content, _)) => {
+                    let bytes = content.as_bytes();
+                    item["contentHash"] = serde_json::json!(sha_hex(bytes));
+                    // 模拟服务端内联分界：≤ SYNC_INLINE_MAX 内联，超限 content=null。
+                    item["content"] = if bytes.len() as u64 > MAX_FILE_BYTES {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::Value::String(content)
+                    };
+                }
+                // 表里没有 = 删除墓碑（content null，无内容哈希需求）。
+                None => item["content"] = serde_json::Value::Null,
+            }
             items.push(item);
         }
         Json(serde_json::json!({ "changes": items, "cursor": max_rev }))
@@ -946,8 +1048,10 @@ mod tests {
         AxPath(id): AxPath<String>,
         Json(payload): Json<serde_json::Value>,
     ) -> Response {
-        // NotePutBody{baseRev,title,tags,body}——正文在 body。
+        // NotePutBody{baseRev,title,tags,body}——正文在 body；超限镜像 blobs
+        //（模拟服务端 note_put）。
         let body = payload["body"].as_str().unwrap_or_default().to_owned();
+        mirror_blob(&mock, &body);
         let deleted = payload["deleted"].as_bool().unwrap_or(false);
         put_entry(
             &mock,
@@ -977,6 +1081,7 @@ mod tests {
         };
         let deleted = payload["deleted"].as_bool().unwrap_or(false);
         let id = format!("{ns}/{key}");
+        mirror_blob(&mock, &stored);
         put_entry(
             &mock,
             &mock.kv,
@@ -1040,17 +1145,63 @@ mod tests {
         (StatusCode::OK, Json(serde_json::json!({ "rev": rev }))).into_response()
     }
 
+    /// blob 拉取：octet-stream，无此 blob 404（对齐服务端 sync_blob_get）。
+    async fn blob_get(State(mock): State<Shared>, AxPath(sha): AxPath<String>) -> Response {
+        match mock.blobs.lock().unwrap().get(&sha).cloned() {
+            Some(bytes) => (
+                [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+                bytes,
+            )
+                .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    /// blob 上传：校验 sha256 与内容一致、同哈希幂等（对齐服务端 sync_blob_put）。
+    async fn blob_put(
+        State(mock): State<Shared>,
+        AxPath(sha): AxPath<String>,
+        body: Bytes,
+    ) -> Response {
+        if sha_hex(&body) != sha {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "hash mismatch" })),
+            )
+                .into_response();
+        }
+        mock.blobs
+            .lock()
+            .unwrap()
+            .entry(sha)
+            .or_insert_with(|| body.to_vec());
+        (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+    }
+
     async fn spawn_mock() -> (String, Shared) {
         let mock: Shared = Arc::new(Mock {
             notes: Mutex::new(BTreeMap::new()),
             kv: Mutex::new(BTreeMap::new()),
+            blobs: Mutex::new(BTreeMap::new()),
             log: Mutex::new(Vec::new()),
             next_rev: std::sync::atomic::AtomicU64::new(1),
         });
         let app = Router::new()
             .route("/api/sync/changes", get(changes))
-            .route("/api/notes/{*id}", put(put_note))
-            .route("/api/kv/{ns}/{*key}", put(put_kv))
+            .route(
+                "/api/notes/{*id}",
+                put(put_note).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+            )
+            .route(
+                "/api/kv/{ns}/{*key}",
+                put(put_kv).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+            )
+            .route(
+                "/api/sync/blobs/{sha}",
+                get(blob_get)
+                    .put(blob_put)
+                    .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+            )
             .with_state(Arc::clone(&mock));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1090,6 +1241,50 @@ mod tests {
         std::fs::create_dir_all(&vault).unwrap();
         std::fs::create_dir_all(&dsh).unwrap();
         (vault, dsh)
+    }
+
+    /// 大文件（>256KiB 内联阈值）走 blob 通道往返：A 端直传 blob + PUT，
+    /// B 端 changes 行 content=null+contentHash → GET blob 落地。
+    #[tokio::test]
+    async fn 大文件经blob往返同步() {
+        let (base, mock) = spawn_mock().await;
+        let (vault_a, dsh_a) = temp_roots("blob-a");
+        let (vault_b, dsh_b) = temp_roots("blob-b");
+        // ~1.2MB 合法 UTF-8 文本（> MAX_FILE_BYTES=256KiB，< blob 上限）。
+        let big = "长文内容".repeat(100_000);
+        std::fs::write(vault_a.join("big.md"), &big).unwrap();
+
+        let cfg_a = test_cfg(&base, &vault_a, &dsh_a);
+        let cfg_b = test_cfg(&base, &vault_b, &dsh_b);
+        let report_a = run_inner(&cfg_a).await.expect("A 端推送大文件");
+        assert_eq!(report_a.pushed, 1, "大文件应推送成功（blob 通道）");
+
+        let sha = sha_hex(big.as_bytes());
+        assert!(
+            mock.blobs.lock().unwrap().contains_key(&sha),
+            "直传 blob 应已在服务端"
+        );
+
+        let report_b = run_inner(&cfg_b).await.expect("B 端拉取");
+        assert_eq!(report_b.pulled, 1, "B 端应经 blob 取回大文件");
+        assert_eq!(
+            std::fs::read_to_string(vault_b.join("big.md")).unwrap(),
+            big,
+            "blob 往返内容应一致"
+        );
+
+        // 双端各自稳定轮：零动作（B 端 fingerprint 已建立）。
+        let report_a2 = run_inner(&cfg_a).await.expect("A 端稳定轮");
+        assert_eq!(report_a2.pushed, 0);
+        assert_eq!(report_a2.pulled, 0);
+        let report_b2 = run_inner(&cfg_b).await.expect("B 端稳定轮");
+        assert_eq!(report_b2.pushed, 0, "B 端不应把刚拉回的内容重推");
+        assert_eq!(report_b2.pulled, 0);
+
+        let _ = std::fs::remove_dir_all(&vault_a);
+        let _ = std::fs::remove_dir_all(&dsh_a);
+        let _ = std::fs::remove_dir_all(&vault_b);
+        let _ = std::fs::remove_dir_all(&dsh_b);
     }
 
     #[tokio::test]

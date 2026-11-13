@@ -12,6 +12,7 @@
     NetInterface,
     RemoteDevice,
     RemoteStatus,
+    RemoteSyncStatus,
     SelfCheck,
     ServerDevice,
     ServerPairOffer,
@@ -70,8 +71,13 @@
     void refresh();
     void loadInterfaces();
     void refreshServer();
+    void refreshSync();
     const timer = setInterval(() => void refreshServer(), 10_000);
-    return () => clearInterval(timer);
+    const syncTimer = setInterval(() => void refreshSync(), 30_000);
+    return () => {
+      clearInterval(timer);
+      clearInterval(syncTimer);
+    };
   });
 
   // 设置到达后回显（一次性；之后由控件事件维护草稿）。
@@ -241,6 +247,44 @@
     }
   }
 
+  // ---- 远程同步（R4：vault/AGENTS/skills 与服务端共享层）----
+
+  let syncStatus = $state<RemoteSyncStatus | null>(null);
+  let syncBusy = $state(false);
+
+  async function refreshSync(): Promise<void> {
+    try {
+      syncStatus = await call<RemoteSyncStatus>('sync_remote_status');
+    } catch {
+      syncStatus = null;
+    }
+  }
+
+  async function runSyncNow(): Promise<void> {
+    syncBusy = true;
+    try {
+      syncStatus = await call<RemoteSyncStatus>('sync_remote_now');
+    } catch {
+      // 保持旧状态展示即可
+    } finally {
+      syncBusy = false;
+    }
+  }
+
+  const syncStateText: Record<string, string> = {
+    off: '未启用',
+    idle: '已同步',
+    syncing: '同步中',
+    error: '出错',
+  };
+
+  function formatDateTime(ms: number | null): string {
+    if (!ms) return '—';
+    const date = new Date(ms);
+    const pad = (value: number): string => String(value).padStart(2, '0');
+    return `${formatDate(ms)} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
   async function saveServer(): Promise<void> {
     serverError = '';
     serverSaving = true;
@@ -302,6 +346,58 @@
   const serverDevices = $derived((serverStatus?.devices ?? []).filter((d) => !d.revoked));
   /** fleet 克制消费：去掉自己后的其它实例（Rust 侧 fleet 快照就绪后自动出现）。 */
   const peers = $derived((serverStatus?.fleet ?? []).filter((p) => !p.selfInstance));
+
+  // ---- 信箱（R5 克制版：投递 + 收件展示；收到即 ack，本地仅展示）----
+
+  let mailOpen = $state(false);
+  let mailTo = $state('');
+  let mailKind = $state('note');
+  let mailText = $state('');
+  let mailError = $state('');
+  let mailNotice = $state('');
+  let mailSending = $state(false);
+
+  /** 服务端支持信箱（welcome.features 带 "mailbox"）且在线时才显示面板。 */
+  const mailboxSupported = $derived(
+    serverStatus?.state === 'online' && serverStatus.features.includes('mailbox'),
+  );
+  const mails = $derived(serverStatus?.mailbox ?? []);
+
+  async function sendMail(): Promise<void> {
+    mailError = '';
+    mailNotice = '';
+    if (!mailTo) {
+      mailError = '选择目标实例';
+      return;
+    }
+    if (!mailText.trim()) {
+      mailError = '写点内容再投递';
+      return;
+    }
+    mailSending = true;
+    try {
+      await call('mail_send', {
+        to: mailTo,
+        kind: mailKind.trim() || 'note',
+        payload: { text: mailText },
+      });
+      mailNotice = '已投递';
+      mailText = '';
+    } catch (cause) {
+      mailError = cause instanceof Error ? cause.message : String(cause);
+    } finally {
+      mailSending = false;
+    }
+  }
+
+  /** 收件摘要：约定 payload.text 优先，其余 JSON 截断。 */
+  function mailPreview(payload: unknown): string {
+    if (payload && typeof payload === 'object' && 'text' in (payload as Record<string, unknown>)) {
+      const text = String((payload as Record<string, unknown>).text);
+      return text.length > 80 ? `${text.slice(0, 80)}…` : text;
+    }
+    return JSON.stringify(payload).slice(0, 80);
+  }
 </script>
 
 <svelte:window
@@ -436,6 +532,138 @@
         {/if}
       </div>
     {/if}
+
+    <!-- 信箱（R5 克制版）：服务端支持 mailbox 且在线才显示。 -->
+    {#if mailboxSupported}
+      <div class="space-y-2">
+        <div class="flex items-center gap-2">
+          <p class="flex-1 text-xs text-muted">信箱（投递给其它实例，离线由服务端暂存）</p>
+          <button class="qx-btn qx-btn-ghost qx-btn-sm" onclick={() => (mailOpen = !mailOpen)}>
+            {mailOpen ? '收起' : '写一封'}
+          </button>
+        </div>
+        {#if mailOpen}
+          <div class="space-y-2 rounded-xl border border-line bg-surface p-3">
+            <div class="flex gap-3">
+              <label class="min-w-0 flex-1 space-y-1 text-sm">
+                <span class="text-muted">目标实例</span>
+                <select class="qx-input w-full" bind:value={mailTo}>
+                  <option value="" disabled>选择…</option>
+                  {#each peers as peer (peer.instanceId)}
+                    <option value={peer.instanceId}>
+                      {peer.name}{peer.online ? '' : '（离线）'}
+                    </option>
+                  {/each}
+                </select>
+              </label>
+              <label class="w-28 shrink-0 space-y-1 text-sm">
+                <span class="text-muted">类型</span>
+                <input class="qx-input w-full" bind:value={mailKind} spellcheck="false" />
+              </label>
+            </div>
+            <label class="block space-y-1 text-sm">
+              <span class="text-muted">内容</span>
+              <textarea class="qx-input w-full" rows="3" bind:value={mailText}></textarea>
+            </label>
+            <div class="flex items-center gap-2">
+              <button
+                class="qx-btn qx-btn-primary qx-btn-sm"
+                disabled={mailSending || !mailTo || !mailText.trim()}
+                onclick={() => void sendMail()}
+              >
+                {mailSending ? '投递中…' : '投递'}
+              </button>
+              {#if mailError}
+                <span class="min-w-0 flex-1 truncate text-xs text-danger" title={mailError}>
+                  {mailError}
+                </span>
+              {:else if mailNotice}
+                <span class="text-xs text-accent">{mailNotice}</span>
+              {/if}
+            </div>
+          </div>
+        {/if}
+        {#if mails.length === 0}
+          <p class="text-xs text-muted">还没有收到信。</p>
+        {:else}
+          <ul class="divide-y divide-line/60">
+            {#each mails.slice(0, 20) as mail (mail.id)}
+              <li class="py-2">
+                <div class="flex items-center gap-2 text-sm">
+                  <span class="qx-badge bg-surface text-muted shrink-0">{mail.kind}</span>
+                  <span class="min-w-0 flex-1 truncate text-fg">{mailPreview(mail.payload)}</span>
+                  <span class="shrink-0 text-xs text-muted tabular-nums">
+                    {formatDateTime(mail.createdAt)}
+                  </span>
+                </div>
+                <p class="text-xs text-muted">来自 {mail.from}</p>
+              </li>
+            {/each}
+          </ul>
+          {#if mails.length > 20}
+            <p class="text-xs text-muted">仅展示最近 20 封（共 {mails.length} 封）。</p>
+          {/if}
+        {/if}
+      </div>
+    {/if}
+
+    <!-- 远程同步状态（R4）：共享层（笔记/AGENTS/skills）与服务端的同步面貌。 -->
+    <div class="space-y-1">
+      <div class="flex items-center gap-2">
+        <p class="flex-1 text-xs text-muted">远程同步（笔记 / AGENTS.md / skills）</p>
+        {#if syncStatus?.state !== 'off'}
+          <button
+            class="qx-btn qx-btn-ghost qx-btn-sm"
+            disabled={syncBusy || syncStatus?.state === 'syncing'}
+            onclick={() => void runSyncNow()}
+          >
+            {syncBusy || syncStatus?.state === 'syncing' ? '同步中…' : '立即同步'}
+          </button>
+        {/if}
+      </div>
+      {#if syncStatus === null}
+        <p class="text-xs text-muted">读取同步状态失败。</p>
+      {:else if syncStatus.state === 'off'}
+        <p class="text-xs text-muted">
+          未启用：配置服务器连接与笔记库后，每 30 秒自动同步一次。
+        </p>
+      {:else}
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted">
+          <span
+            class="qx-badge {syncStatus.state === 'idle'
+              ? 'bg-accent-soft text-accent'
+              : syncStatus.state === 'error'
+                ? 'text-danger'
+                : 'bg-surface text-muted'}"
+          >
+            {syncStateText[syncStatus.state] ?? syncStatus.state}
+          </span>
+          <span class="tabular-nums">拉取 {formatDateTime(syncStatus.lastPullAt)}</span>
+          <span class="tabular-nums">推送 {formatDateTime(syncStatus.lastPushAt)}</span>
+          <span class="tabular-nums">游标 {syncStatus.cursor}</span>
+        </div>
+        {#if syncStatus.lastReport}
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted">
+            <span class="tabular-nums">上行 {syncStatus.lastReport.pushed}</span>
+            <span class="tabular-nums">下行 {syncStatus.lastReport.pulled}</span>
+            {#if syncStatus.lastReport.conflicts > 0}
+              <span class="text-warning">冲突 {syncStatus.lastReport.conflicts}</span>
+            {/if}
+            {#if syncStatus.lastReport.localConflicts > 0}
+              <span class="text-warning">本地改动 {syncStatus.lastReport.localConflicts}</span>
+            {/if}
+            {#if syncStatus.lastReport.skipped > 0}
+              <span class="tabular-nums">跳过 {syncStatus.lastReport.skipped}</span>
+            {/if}
+          </div>
+        {/if}
+        {#if syncStatus.lastError}
+          <p class="truncate text-xs text-danger" title={syncStatus.lastError}>
+            {syncStatus.lastError}
+          </p>
+        {/if}
+      {/if}
+    </div>
 
     {#if serverStatus && serverStatus.state === 'online'}
       <div class="space-y-1">

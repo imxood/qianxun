@@ -40,6 +40,47 @@ pub struct OnlineStatus {
     /// 最近一次配对码（远程页展示；一次性，展示完即弃）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_pair: Option<PairOffer>,
+    /// 服务端 Welcome 上报的能力位（"fleet"/"mailbox"…；空 = 未上线或旧服务端）。
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// 最近收到的信箱邮件（新在前，截断 [MAX_MAILBOX] 条；收到即 ack，本地仅展示）。
+    #[serde(default)]
+    pub mailbox: Vec<MailEntry>,
+}
+
+/// 信箱里的一封信（前端展示形态；payload 原样透传）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailEntry {
+    pub id: String,
+    pub from: String,
+    pub kind: String,
+    pub payload: serde_json::Value,
+    /// boxed 重投时服务端带创建时间；实时 push 无此字段（取本地时间）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+}
+
+/// 本地邮箱展示上限（超出丢弃最旧；服务端才是持久层）。
+const MAX_MAILBOX: usize = 100;
+
+impl From<qx_server::protocol::MailItem> for MailEntry {
+    fn from(item: qx_server::protocol::MailItem) -> Self {
+        MailEntry {
+            id: item.id,
+            from: item.from,
+            kind: item.kind,
+            payload: item.payload,
+            created_at: Some(item.created_at),
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
 }
 
 /// 供前端展示的配对码快照。
@@ -163,6 +204,8 @@ pub fn sync(app: &AppHandle) {
         detail: None,
         devices: Vec::new(),
         last_pair: None,
+        features: Vec::new(),
+        mailbox: Vec::new(),
     }));
     let ctrl = Arc::new(Mutex::new(None));
     let pair_reply = Arc::new(Mutex::new(None));
@@ -303,9 +346,15 @@ async fn session_once(
     {
         return SessionEnd::Reconnect("发送 hello 失败".into());
     }
-    // 等 welcome（或注册失败错误）。
+    // 等 welcome（或注册失败错误）；features 存档供前端降级。
     match tokio::time::timeout(HELLO_TIMEOUT, ctrl_rx.recv()).await {
-        Ok(Some(Frame::Welcome { .. })) => {}
+        Ok(Some(Frame::Welcome { features, .. })) => {
+            status.send_modify(|current| {
+                let mut next = (**current).clone();
+                next.features = features;
+                *current = Arc::new(next);
+            });
+        }
         Ok(Some(Frame::Error { code, message })) => {
             let detail = message.unwrap_or_else(|| code.clone());
             return SessionEnd::Stop(format!("{code}：{detail}"));
@@ -404,6 +453,32 @@ async fn session_loop(
                     Frame::PairGranted { device_id, name } => {
                         crate::logging::log("info", &format!("[服务器] 新设备已配对：{name}（{device_id}）"));
                     }
+                    // ---- 信箱（R5：收到即 ack，at-least-once 由服务端重投兜底）----
+                    Frame::MailBoxed { items } => {
+                        if !items.is_empty() {
+                            let ids: Vec<String> =
+                                items.iter().map(|item| item.id.clone()).collect();
+                            record_mail(status, items.into_iter().map(Into::into).collect());
+                            if ctrl_tx.send(Frame::MailAck { ids }).await.is_err() {
+                                return SessionEnd::Reconnect("发送 mail.ack 失败".into());
+                            }
+                        }
+                    }
+                    Frame::MailPush { id, from, kind, payload } => {
+                        record_mail(
+                            status,
+                            vec![MailEntry {
+                                id: id.clone(),
+                                from,
+                                kind,
+                                payload,
+                                created_at: Some(now_ms()),
+                            }],
+                        );
+                        if ctrl_tx.send(Frame::MailAck { ids: vec![id] }).await.is_err() {
+                            return SessionEnd::Reconnect("发送 mail.ack 失败".into());
+                        }
+                    }
                     Frame::Error { code, message } => {
                         let detail = message.unwrap_or_default();
                         if code == "bad_token" || code == "unknown_instance" {
@@ -443,6 +518,23 @@ fn resolve_pair(
     if let Some(sender) = slot.lock().unwrap().take() {
         let _ = sender.send(offer);
     }
+}
+
+/// 入箱：按 id 去重（boxed 重投/push 与 boxed 并发），新在前，截断 [MAX_MAILBOX]。
+fn record_mail(status: &watch::Sender<Arc<OnlineStatus>>, entries: Vec<MailEntry>) {
+    status.send_modify(|current| {
+        let mut next = (**current).clone();
+        next.mailbox
+            .truncate(MAX_MAILBOX.saturating_sub(entries.len()));
+        for entry in entries {
+            if !next.mailbox.iter().any(|known| known.id == entry.id) {
+                next.mailbox.insert(0, entry);
+            }
+        }
+        // 批量本身超出上限时兜底截断（保留最新的）。
+        next.mailbox.truncate(MAX_MAILBOX);
+        *current = Arc::new(next);
+    });
 }
 
 fn resolve_devices(
@@ -539,6 +631,36 @@ pub async fn device_list(app: &AppHandle) -> Vec<DeviceInfo> {
     }
 }
 
+/// 投递一封信（mail_send 命令）：经当前会话控制通道发 mail.send。
+/// 无回帧——错误码（unknown_target/mail_full/payload_too_large）经 Error 帧
+/// 异步到达，由会话日志与 detail 观察；本命令只保证「已交给服务端」。
+pub async fn send_mail(
+    app: &AppHandle,
+    to: String,
+    kind: String,
+    payload: serde_json::Value,
+) -> Result<(), String> {
+    let ctrl = {
+        let state = app.state::<crate::AppState>();
+        let running = state
+            .remote
+            .online
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(handle) = running.as_ref() else {
+            return Err("服务端未连接（先填地址与实例凭据）".into());
+        };
+        let taken = handle.ctrl.lock().unwrap().clone();
+        taken
+    };
+    let Some(ctrl) = ctrl else {
+        return Err("服务端连接未就绪".into());
+    };
+    ctrl.send(Frame::MailSend { to, kind, payload })
+        .await
+        .map_err(|_| "发送失败（连接可能已断开）".to_owned())
+}
+
 /// 吊销设备（server_device_revoke 命令）：发指令，清单随后经快照到达。
 pub async fn revoke_device(app: &AppHandle, device_id: &str) -> Result<(), String> {
     let (ctrl, devices_reply) = {
@@ -616,6 +738,50 @@ mod tests {
         assert_ne!(base, online_fingerprint("ws://y", "i1", "t1"));
         assert_ne!(base, online_fingerprint("ws://x", "i2", "t1"));
         assert_ne!(base, online_fingerprint("ws://x", "i1", "t2"));
+    }
+
+    fn mail(id: &str) -> MailEntry {
+        MailEntry {
+            id: id.to_owned(),
+            from: "peer-i".to_owned(),
+            kind: "note".to_owned(),
+            payload: serde_json::json!({ "text": "hi" }),
+            created_at: Some(1),
+        }
+    }
+
+    #[test]
+    fn 信箱入箱去重与截断() {
+        let (tx, _rx) = watch::channel(Arc::new(OnlineStatus::default()));
+
+        record_mail(&tx, vec![mail("m1"), mail("m2")]);
+        let snapshot = (**tx.borrow()).clone();
+        assert_eq!(
+            snapshot
+                .mailbox
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m2", "m1"],
+            "新邮件应排前面"
+        );
+
+        // 同 id 重投（boxed + push 并发）不重复。
+        record_mail(&tx, vec![mail("m1")]);
+        let snapshot = (**tx.borrow()).clone();
+        assert_eq!(snapshot.mailbox.len(), 2);
+
+        // 超上限截断最旧。
+        let flood: Vec<MailEntry> = (0..MAX_MAILBOX + 20)
+            .map(|index| mail(&format!("flood-{index}")))
+            .collect();
+        record_mail(&tx, flood);
+        let snapshot = (**tx.borrow()).clone();
+        assert_eq!(snapshot.mailbox.len(), MAX_MAILBOX);
+        assert_eq!(
+            snapshot.mailbox[0].id,
+            format!("flood-{}", MAX_MAILBOX + 19)
+        );
     }
 
     /// 端到端（docs/19 M1 验收主链路）：内存库起真边缘（qx-server web::serve），

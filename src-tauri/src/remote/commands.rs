@@ -515,6 +515,19 @@ pub async fn server_device_revoke(app: AppHandle, device_id: String) -> Result<(
         .map_err(Error::Remote)
 }
 
+/// 投递一封信到其它实例（mail.send；服务端在线即转、离线暂存）。
+#[tauri::command]
+pub async fn mail_send(
+    app: AppHandle,
+    to: String,
+    kind: String,
+    payload: serde_json::Value,
+) -> Result<()> {
+    remote::online::send_mail(&app, to, kind, payload)
+        .await
+        .map_err(Error::Remote)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

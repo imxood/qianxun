@@ -409,6 +409,7 @@ pub fn run() {
             remote::commands::server_pair_create,
             remote::commands::server_device_list,
             remote::commands::server_device_revoke,
+            remote::commands::mail_send,
             sync::commands::sync_status,
             sync::commands::sync_init,
             sync::commands::sync_pull,

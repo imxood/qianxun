@@ -107,6 +107,7 @@ export const IPC_COMMANDS = [
   'server_pair_create',
   'server_device_list',
   'server_device_revoke',
+  'mail_send',
   'sync_status',
   'sync_init',
   'sync_pull',
@@ -1129,6 +1130,16 @@ export interface FleetPeer {
   selfInstance: boolean;
 }
 
+/** 信箱里的一封信（OnlineStatus.mailbox 条目；payload 原样透传）。 */
+export interface MailEntry {
+  id: string;
+  from: string;
+  kind: string;
+  payload: unknown;
+  /** boxed 重投带服务端创建时间；实时 push 为本机接收时间。 */
+  createdAt: number;
+}
+
 /** server_status 返回：服务端隧道连接状态。 */
 export interface ServerStatus {
   /** off / connecting / online / backoff / invalid_config */
@@ -1140,6 +1151,10 @@ export interface ServerStatus {
   lastPair: ServerPairOffer | null;
   /** 同服务器实例列表（Rust 侧 fleet 快照就绪后出现；未就绪 = undefined）。 */
   fleet?: FleetPeer[];
+  /** 服务端能力位（"fleet"/"mailbox"…；空数组 = 未上线或旧服务端）。 */
+  features: string[];
+  /** 最近收到的信箱邮件（新在前，上限 100；收到即 ack，本地仅展示）。 */
+  mailbox: MailEntry[];
 }
 
 /** 服务端级已配对设备（DeviceSnapshot 条目）。 */
