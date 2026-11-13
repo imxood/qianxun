@@ -397,6 +397,9 @@ struct RemoteChange {
     id: Option<String>,
     #[serde(default)]
     key: Option<String>,
+    /// kv 行的 namespace（服务端 kv 行专用；白名单外不应用）。
+    #[serde(default)]
+    namespace: Option<String>,
     #[serde(default)]
     deleted: bool,
     /// note/kv 统一内容字段（服务端两表都用 `content`；null = 墓碑/超限走 blob）。
@@ -424,6 +427,17 @@ impl RemoteChange {
             .or(self.key.as_deref())
             .unwrap_or_default()
     }
+
+    /// 去重键：kv 行必须带 namespace（裸 key 跨 namespace 会撞——
+    /// `settings/AGENTS.md` 与 `dsh-home/AGENTS.md` 是两把不同的钥匙）。
+    fn dedup_key(&self) -> String {
+        match self.namespace.as_deref() {
+            Some(ns) if !ns.is_empty() => {
+                format!("{ns}\u{1}{}", self.key.as_deref().unwrap_or_default())
+            }
+            _ => self.id().to_owned(),
+        }
+    }
 }
 
 async fn pull(cfg: &SyncConfig, state: &mut SyncState, report: &mut SyncReport) -> Result<()> {
@@ -444,9 +458,11 @@ async fn pull(cfg: &SyncConfig, state: &mut SyncState, report: &mut SyncReport) 
         .map_err(|cause| Error::Sync(format!("响应解析失败：{cause}")))?;
     // 同一 id 可能拉到多条历史变更（含本端自己刚推、下轮回拉的条目），
     // 只有最高 rev 是当前事实——按 id 去重取最新，避免中间态误判冲突。
+    // （服务端按 cursor 升序返回；同键行 rev 与 cursor 同序，rev 最高即末行，
+    // 其 deleted 就是键级现状——change_log 行级 deleted 是历史标志，不可逐行扫。）
     let mut latest: BTreeMap<String, RemoteChange> = BTreeMap::new();
     for change in body.changes {
-        let id = change.id().to_owned();
+        let id = change.dedup_key();
         match latest.get(&id) {
             Some(existing) if existing.rev >= change.rev => {}
             _ => {
@@ -463,6 +479,15 @@ async fn pull(cfg: &SyncConfig, state: &mut SyncState, report: &mut SyncReport) 
                 continue;
             }
         };
+        // kv namespace 白名单：客户端只认领 dsh-home/skills 两个命名空间，
+        // 其它 ns 的变更没有本地落点——跳过（不能按裸 key 串写到本地）。
+        if kind == SyncKind::Kv {
+            let ns = change.namespace.as_deref().unwrap_or_default();
+            if ns != "dsh-home" && ns != "skills" {
+                report.skipped += 1;
+                continue;
+            }
+        }
         let id = change.id().to_owned();
         if id.is_empty() || !valid_rel_id(&id) {
             report.skipped += 1;
@@ -1233,6 +1258,21 @@ mod tests {
         });
     }
 
+    /// 测试注入「另一端」的 kv 变更 log 行（表键 = `{ns}/{key}` 拼接）。
+    fn push_kv_log(mock: &Mock, ns: &str, key: &str, rev: u64, content: &str) {
+        mock.kv
+            .lock()
+            .unwrap()
+            .insert(format!("{ns}/{key}"), (content.to_owned(), rev));
+        mock.log.lock().unwrap().push(LogEntry {
+            kind: "kv",
+            id: format!("{ns}/{key}"),
+            ns: ns.to_owned(),
+            key: key.to_owned(),
+            rev,
+        });
+    }
+
     fn temp_roots(tag: &str) -> (PathBuf, PathBuf) {
         let vault = std::env::temp_dir().join(format!("qx-rsync-{tag}-vault"));
         let dsh = std::env::temp_dir().join(format!("qx-rsync-{tag}-dsh"));
@@ -1241,6 +1281,36 @@ mod tests {
         std::fs::create_dir_all(&vault).unwrap();
         std::fs::create_dir_all(&dsh).unwrap();
         (vault, dsh)
+    }
+
+    /// 跨 namespace 同名 key 隔离：settings/AGENTS.md（白名单外，rev 更高）
+    /// 不得吃掉 dsh-home/AGENTS.md 的去重位、更不得串写本地——
+    /// kv 去重键必须带 namespace；白名单外 ns 的行计 skipped。
+    #[tokio::test]
+    async fn 跨namespace同名键隔离() {
+        let (base, mock) = spawn_mock().await;
+        let (vault, dsh) = temp_roots("kv-ns");
+        // 故意让白名单外 ns 的行 rev 更高：若去重键丢 namespace，
+        // 它会覆盖 dsh-home 行的去重位并把内容串写到本地 AGENTS.md。
+        push_kv_log(&mock, "dsh-home", "AGENTS.md", 1, "dsh-home的值");
+        push_kv_log(&mock, "settings", "AGENTS.md", 2, "别的ns的值");
+
+        let cfg = test_cfg(&base, &vault, &dsh);
+        let report = run_inner(&cfg).await.expect("首轮同步");
+
+        let local = std::fs::read_to_string(dsh.join("AGENTS.md")).unwrap();
+        assert_eq!(local, "dsh-home的值", "白名单外 ns 不得串写本地");
+        assert_eq!(report.skipped, 1, "settings 行应计 skipped");
+        assert_eq!(report.pulled, 1, "dsh-home 行应正常应用");
+
+        // 稳定轮：cursor 已推进，零动作。
+        let report2 = run_inner(&cfg).await.expect("稳定轮");
+        assert_eq!(report2.pushed, 0);
+        assert_eq!(report2.pulled, 0);
+        assert_eq!(report2.skipped, 0);
+
+        let _ = std::fs::remove_dir_all(&vault);
+        let _ = std::fs::remove_dir_all(&dsh);
     }
 
     /// 大文件（>256KiB 内联阈值）走 blob 通道往返：A 端直传 blob + PUT，
