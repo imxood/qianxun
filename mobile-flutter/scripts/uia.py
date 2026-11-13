@@ -15,7 +15,7 @@
 用法：
   python scripts/uia.py dump                 # 打印 UI 层级摘要
   python scripts/uia.py shot .tmp/x.png      # 截图（二进制安全）
-  python scripts/uia.py tap-text "maxu-pc-msi"
+  python scripts/uia.py tap-text "pc-demo-msi"
   python scripts/uia.py tap 600 1200
   python scripts/uia.py log                  # 抓 DSH 相关日志
   python scripts/uia.py web                   # 连我们自己的 WebView，探页面状态

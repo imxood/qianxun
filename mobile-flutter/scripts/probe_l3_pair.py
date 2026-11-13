@@ -37,7 +37,7 @@ from typing import Any
 
 QIANXUN = Path(r"C:\Users\maxu\.qianxun")
 ACCESS = QIANXUN / "dsh-home" / "mobile-access"
-ORIGIN = "https://192.168.20.2:3443"
+from _endpoints import MOBILE_ACCESS as ORIGIN
 DSH_UPSTREAM = "http://127.0.0.1:3080"   # setup.json 的 upstreamOrigin
 
 

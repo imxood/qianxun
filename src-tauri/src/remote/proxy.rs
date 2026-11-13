@@ -666,8 +666,8 @@ mod tests {
         assert_eq!(parse_target("127.0.0.1:0", false), None);
         // 开闸后：RFC1918 / 链路本地 / IPv6 ULA 放行；公网与域名仍拒。
         assert_eq!(
-            parse_target("192.168.20.2:8080", true),
-            Some("192.168.20.2:8080".to_owned())
+            parse_target("192.168.1.9:8080", true),
+            Some("192.168.1.9:8080".to_owned())
         );
         assert_eq!(
             parse_target("10.1.2.3:80", true),
@@ -699,7 +699,7 @@ mod tests {
         let headers = header_map(&[("host", "127.0.0.1:23092")]);
         assert!(loopback_host_on_port(&headers, 23092));
         assert!(!loopback_host_on_port(&headers, 23090), "端口必须精确匹配");
-        let lan_headers = header_map(&[("host", "192.168.20.2:23092")]);
+        let lan_headers = header_map(&[("host", "192.0.2.10:23092")]);
         assert!(
             !loopback_host_on_port(&lan_headers, 23092),
             "LAN Host 不算回环"
@@ -707,15 +707,15 @@ mod tests {
     }
 
     /// 回归（2026-11-04 真机事故）：反代地址曾用 `format!("{lan}:{port}")`
-    /// 拼接已含端口的网关 SocketAddr，产出 `192.168.20.2:23090:23092`，
+    /// 拼接已含端口的网关 SocketAddr，产出 `192.0.2.10:23090:23092`，
     /// parse 失败后 `?` 炸掉整个网关（回环一起挂，DSH 页报
     /// 「回环代理尚未监听」）。推导必须结构化：同 IP、端口 = 网关 + 2。
     #[test]
     fn addr_for_同ip取网关端口加二_端口越界返回none() {
-        let lan: std::net::SocketAddr = "192.168.20.2:23090".parse().unwrap();
+        let lan: std::net::SocketAddr = "192.0.2.10:23090".parse().unwrap();
         assert_eq!(
             ProxyLaunch::addr_for(lan),
-            Some("192.168.20.2:23092".parse().unwrap())
+            Some("192.0.2.10:23092".parse().unwrap())
         );
         // 端口顶格：port_for 返回 None -> addr_for 也是 None（不是绑 2 号端口）。
         let top: std::net::SocketAddr = "10.0.0.1:65535".parse().unwrap();
@@ -741,11 +741,11 @@ mod tests {
     #[test]
     fn origin改写_保路径换authority() {
         assert_eq!(
-            rewrite_authority("http://192.168.20.2:23092/src/main.ts", "127.0.0.1:5173"),
+            rewrite_authority("http://192.0.2.10:23092/src/main.ts", "127.0.0.1:5173"),
             Some("http://127.0.0.1:5173/src/main.ts".to_owned())
         );
         assert_eq!(
-            rewrite_authority("http://192.168.20.2:23092", "127.0.0.1:5173"),
+            rewrite_authority("http://192.0.2.10:23092", "127.0.0.1:5173"),
             Some("http://127.0.0.1:5173".to_owned())
         );
         assert_eq!(rewrite_authority("garbage", "127.0.0.1:5173"), None);

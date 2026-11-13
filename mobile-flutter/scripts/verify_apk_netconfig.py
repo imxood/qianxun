@@ -72,7 +72,9 @@ def main() -> int:
             print(f"    {d}")
 
         # ③ 关键判据：实测地址在不在
-        measured = "192.168.20.2"
+        import _endpoints  # 真实端点见 .local/（gitignore）
+
+        measured = _endpoints.LAN_HOST
         hit = measured in domains
         print(f"\n{'✓' if hit else '✗'} 实测地址 {measured} "
               f"{'在清单里' if hit else '**不在清单里** —— 请求会被系统静默拦截'}")

@@ -12,6 +12,7 @@ p90 才 53%、标题长度差异巨大、cwd 有长路径。假数据会让看�
 只读，不写回宿主。输出 JSON 到 docs/probe/session-list-sample.json。
 """
 from __future__ import annotations
+import _endpoints  # 真实端点见 .local/（gitignore）
 
 import argparse
 import json
@@ -72,7 +73,7 @@ def text_len(text: str) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="192.168.20.2")
+    ap.add_argument("--host", default=_endpoints.LAN_HOST)
     ap.add_argument("--port", type=int, default=23090)
     ap.add_argument("--token", default="", help="64 位 hex；留空则读 QX_PROBE_TOKEN，再留空则向模拟器取")
     ap.add_argument("--sample", type=int, default=14, help="原型里放多少条")

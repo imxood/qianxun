@@ -40,8 +40,8 @@
 ```js
 // 壳在页面就绪后注入
 window.__QX_SHELL__ = {
-  origin: 'https://192.168.20.2:3443',
-  hostname: 'DESKTOP-CLTN8CB',
+  origin: 'https://192.0.2.10:3443',
+  hostname: 'PC-DEMO',
   // 不下发 token —— 页面用 request 已经是认证态
 }
 ```

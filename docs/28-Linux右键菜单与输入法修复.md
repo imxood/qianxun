@@ -117,7 +117,7 @@ runtime style 只有 Alloy/Chrome，**没有 Views**（`webview.rs:842-846`）�
   ⇒ `QIANXUN_IM_MODULE=xim` 对 GTK4 **无效**（要等 CEF/Chromium 真正走 XIM 才有意义）。
 - ⚠️ `none` 会清掉图形会话里已有的 IM 设置；若只是想让「候选窗变小」，别用 `none`。
 
-## 4. 实测结果（远端 192.168.20.3，omarchy/Arch，CEF 154.0.8037.98）
+## 4. 实测结果（远端 192.0.2.20，omarchy/Arch，CEF 154.0.8037.98）
 
 远端构建：`cargo build --features tauri/custom-protocol` **首次编译通过**（cef.rs + linux_im.rs 的 platform 模块都是 Linux-only）。
 

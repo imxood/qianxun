@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 QIANXUN = Path(r"C:\Users\maxu\.qianxun")
-GATEWAY = "http://192.168.20.2:23090"
+from _endpoints import GATEWAY
 
 # 允许出现在 custom.js 里的锚点前缀。class 名一律排除 ——
 # 实测形如 hHd-Xa_ / bhn1Oq_ / YDXeBa_ / pI_x6G_，是构建期哈希。

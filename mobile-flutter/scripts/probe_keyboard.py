@@ -28,7 +28,9 @@ PROBE = r"E:/develop/dsh-workspace/qianxun/.tmp/probe"
 SHOTS = r"E:/develop/dsh-workspace/qianxun/.tmp/shots"
 PKG = "com.qianxun.qianxun_mobile"
 ACT = ".MainActivity"
-PROBE_URL = "http://192.168.20.2:8898/probe"
+from _endpoints import PROBE_HTTP
+
+PROBE_URL = PROBE_HTTP + "/probe"
 # 输入框中心坐标的兜底值（实测稳定；uiautomator 偶尔吐不出 WebView 的
 # a11y 节点，那时用这个兜底）。
 FALLBACK_INPUT_XY = (609, 2406)

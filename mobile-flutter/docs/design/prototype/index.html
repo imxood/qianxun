@@ -292,7 +292,7 @@ nav a.on{background:var(--accent);color:var(--on-accent);border-color:var(--acce
 
 <script>
 /* ══════════════════════════════════════════════════════════════════════
-   真实数据（probe_session_sample.py 从 192.168.20.2 拉取，落盘在
+   真实数据（probe_session_sample.py 从 192.0.2.10 拉取，落盘在
    docs/probe/session-list-sample.json）。这里内联一份是刻意的：
    原型要能离线双击打开，不依赖 fetch。改数据请重跑探针再同步。
    ══════════════════════════════════════════════════════════════════════ */
@@ -372,7 +372,7 @@ function row(item, state, opts={}){
 const SB = `<div class="sb"><span>9:41</span><span>LTE ▮▮▮ 86%</span></div>`;
 const TOP = (title,sub)=>`<div class="top">
   <h2>${title}</h2>
-  <div class="mach"><span class="dot"></span>DESKTOP-CLTN8CB</div>
+  <div class="mach"><span class="dot"></span>PC-DEMO</div>
 </div>`;
 
 /* ══════════ 1. 根屏：看护带 + 列表 ══════════ */

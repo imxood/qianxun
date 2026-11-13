@@ -4,7 +4,7 @@
     "capturedAt": "2026-10-05T16:12:33+00:00",
     "method": "session/list",
     "note": "原始响应未做任何改动。若日后 §0.2 的某条声明被推翻，请重跑 probe_session_list_item.py 并覆盖本文件，同时改 05-product-design.md §0.2 —— 不要只改代码注释。",
-    "origin": "http://192.168.20.2:23090",
+    "origin": "http://192.0.2.10:23090",
     "totalSessionsInResponse": 393
   },
   "item": {

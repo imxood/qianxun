@@ -245,7 +245,7 @@ class WS:
             raise ValueError(f"无法解析 ws url: {url}")
         host, port, path = m.group(1), int(m.group(2)), m.group(3)
         # ⚠️ 20s 在真机上不够：手机走 VPN 隧道到桌面，实测 RTT 230–600ms
-        #    （ping 192.168.20.2）。一个「依次 fetch 三个资源」的探针
+        #    （ping 192.0.2.10）。一个「依次 fetch 三个资源」的探针
         #    光网络就吃掉好几秒，直接 TimeoutError，而栈里看不出是哪一步超时。
         self.sock = socket.create_connection((host, port), timeout=60)
         key = base64.b64encode(os.urandom(16)).decode()

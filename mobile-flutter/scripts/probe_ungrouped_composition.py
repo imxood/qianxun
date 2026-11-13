@@ -30,7 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 QIANXUN = Path(r"C:\Users\maxu\.qianxun")
 DSH_HOME = QIANXUN / "dsh-home"
-GATEWAY = "http://192.168.20.2:23090"
+from _endpoints import GATEWAY
 OUT = ROOT / "docs" / "probe" / "ungrouped-composition.json"
 
 

@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 QIANXUN = Path(r"C:\Users\maxu\.qianxun")
-GATEWAY = "http://192.168.20.2:23090"
+from _endpoints import GATEWAY
 
 
 def token() -> str:
@@ -131,7 +131,7 @@ def main() -> int:
     print("判定")
     if status == 200 and items:
         print("✅ **千寻自有网关的 L3 通道实测成立**，且用的是：")
-        print("   · URL   http://192.168.20.2:23090（千寻自己的远程网关）")
+        print(f"   · URL   {GATEWAY}（千寻自己的远程网关）")
         print("   · 认证   现有 qx_token，无需新配对流程")
         print("   · 入口   window.qxMobile.register（千寻注入）")
         print("   · 文件   <dsh_home>/mobile-access/custom.{js,css}，5 秒热生效")

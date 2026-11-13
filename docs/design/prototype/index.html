@@ -637,7 +637,7 @@ function renderList(){
     const w = { st:'waiting', title:'部署预发环境', second:'Bash  ./deploy.sh --env staging', cwd:'qianxun', turns:7, ctx:365000, ago:'1 分钟前' };
     list = [w, ...SESSIONS.filter(s=>s.st!=='waiting')];
   }
-  return appbar('DESKTOP-CLTN8CB','192.168.20.2:23090',actions) + `
+  return appbar('PC-DEMO','192.0.2.10:23090',actions) + `
     <div class="list">
       ${list.map(row).join('')}
       <div style="height:120px"></div>
@@ -740,7 +740,7 @@ function renderConn(){
           <div style="font-size:12.5px;color:var(--t2);line-height:1.6;margin-bottom:var(--m)">
             在电脑端打开「设置 → 远程访问」，把配对链接粘进来。
           </div>
-          <input type="text" placeholder="http://192.168.20.2:23090/qx-gate?code=…"
+          <input type="text" placeholder="http://192.0.2.10:23090/qx-gate?code=…"
             aria-label="配对链接"
             style="width:100%;background:var(--sunken);border:1px solid var(--hairline);
                    border-radius:var(--r-control);padding:var(--m);color:var(--t1);
@@ -764,9 +764,9 @@ function renderConn(){
 
   const many = v==='multi';
   const rows = [
-    { n:'DESKTOP-CLTN8CB', h:'192.168.20.2:23090', s:'在线', c:'var(--running)' },
+    { n:'PC-DEMO', h:'192.0.2.10:23090', s:'在线', c:'var(--running)' },
     ...(many?[
-      { n:'家里的 NAS', h:'192.168.20.9:23090', s:'离线', c:'var(--t3)' },
+      { n:'家里的 NAS', h:'192.0.2.40:23090', s:'离线', c:'var(--t3)' },
       { n:'公司那台', h:'10.0.0.31:23090', s:'凭据失效', c:'var(--failed)' },
     ]:[]),
   ];
@@ -795,7 +795,7 @@ function renderLogs(){
     {lv:'INFO', c:'var(--t2)', t:'14:56:06', m:'link  ★ 就绪 #1  clientId=2f26…  home=C:\\Users\\maxu'},
     {lv:'INFO', c:'var(--t2)', t:'14:56:06', m:'mux   WS 升级成功（101）'},
     {lv:'WARN', c:'var(--waiting)', t:'14:55:35', m:'link  $events 流结束'},
-    {lv:'INFO', c:'var(--t2)', t:'14:55:31', m:'probe 探测 http://192.168.20.2:23090  凭据=token'},
+    {lv:'INFO', c:'var(--t2)', t:'14:55:31', m:'probe 探测 http://192.0.2.10:23090  凭据=token'},
     {lv:'ERROR',c:'var(--failed)', t:'14:54:02', m:'attach 上传失败 report.pdf：网关返回 413'},
     {lv:'INFO', c:'var(--t2)', t:'14:53:58', m:'app   启动 v0.3.0  sdk_gphone64  Android 16'},
   ].filter(r => !only || r.lv==='ERROR' || r.lv==='WARN');

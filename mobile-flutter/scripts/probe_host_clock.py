@@ -24,6 +24,7 @@
 """
 
 from __future__ import annotations
+import _endpoints  # 真实端点见 .local/（gitignore）
 
 import argparse
 import datetime as dt
@@ -61,7 +62,7 @@ def iso(ms: int) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--token", required=True)
-    ap.add_argument("--host", default="192.168.20.2")
+    ap.add_argument("--host", default=_endpoints.LAN_HOST)
     ap.add_argument("--port", type=int, default=23090)
     ap.add_argument("--serial", default="", help="同时读设备时间")
     args = ap.parse_args()

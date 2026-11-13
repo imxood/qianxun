@@ -1,6 +1,6 @@
 //! Linux 启动期的输入法（IM）与 locale 环境补齐。
 //!
-//! 背景（远端实测 192.168.20.3，omarchy/Arch + Hyprland + fcitx5）：
+//! 背景（远端实测 192.0.2.20，omarchy/Arch + Hyprland + fcitx5）：
 //! 千寻的进程环境是从 tty/SSH 侧继承的，**没有**图形会话的 IM 环境——
 //! `XMODIFIERS`、`GTK_IM_MODULE` 全缺，`LANG`/`LC_*` 也全缺（locale=POSIX）。
 //! 后果：GTK 的 IM 模块没被装载（CEF 日志

@@ -48,7 +48,7 @@ dumpsys window                  →  mDreamingLockscreen=true
 更关键的是**锁屏时 Android 不给 WebView 布局**，实测：
 
 ```json
-{"url":"http://192.168.20.2:23090/","vw":0,"vh":0,"qxMobile":false}
+{"url":"http://192.0.2.10:23090/","vw":0,"vh":0,"qxMobile":false}
 ```
 
 viewport 是 0×0，CSS 一条都算不出来 —— 也就是说真机上的**视觉验证在锁屏期间

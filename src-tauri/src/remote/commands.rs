@@ -528,8 +528,8 @@ mod tests {
         assert!(token.chars().all(|ch| ch.is_ascii_hexdigit()));
         // 配对 URL 只带一次性 code，不带长期 token（docs/18 A4）。
         let code = remote::gateway::global_pair_codes().issue(&token);
-        let url = remote::gateway::pair_url_with_code("10.144.3.2", 17400, &code);
-        assert_eq!(url, format!("http://10.144.3.2:17400/qx-gate?code={code}"));
+        let url = remote::gateway::pair_url_with_code("10.0.0.5", 17400, &code);
+        assert_eq!(url, format!("http://10.0.0.5:17400/qx-gate?code={code}"));
         assert!(!url.contains(&token), "配对 URL 不得内嵌长期 token");
         let id = remote::gateway::new_device_id();
         assert!(id.starts_with("dev-"));

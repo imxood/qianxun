@@ -4,7 +4,7 @@
     "capturedAt": "2026-10-06T01:02:33.699793+00:00",
     "totalSessions": 393,
     "sampled": 14,
-    "origin": "http://192.168.20.2:23090"
+    "origin": "http://192.0.2.10:23090"
   },
   "items": [
     {

@@ -203,11 +203,11 @@ pub async fn issue_verified_cookie(origin: &str) -> Option<String>
 
 ### 6.2 远程 omarchy（CEF 内嵌 Chromium，外部 DSH 模式）
 
-- 环境：192.168.20.3 / Arch / hyprland+XWayland；用户的 `dsh web`（foot 启动，pid 318480，`:3080`）；
+- 环境：192.0.2.20 / Arch / hyprland+XWayland；用户的 `dsh web`（foot 启动，pid 318480，`:3080`）；
   `~/.dsh/.credentials.yaml` 有 32 字节 secret。
 - 结果见 §6.3。
 
-### 6.3 远程实测结果（192.168.20.3，omarchy/Arch，CEF 内嵌 Chromium，外部 DSH 模式）
+### 6.3 远程实测结果（192.0.2.20，omarchy/Arch，CEF 内嵌 Chromium，外部 DSH 模式）
 
 编译：`cargo build --features tauri/custom-protocol` → exit 0（新增 `hmac v0.12.1`）。
 重启（只杀我们自己的进程树，用户的 `dsh web` 不动）：清理后 `ps` 里

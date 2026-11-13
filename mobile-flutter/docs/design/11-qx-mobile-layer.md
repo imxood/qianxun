@@ -67,7 +67,7 @@
 | 入口 | `window.qxMobile.register` | `window.dshMobile.register` / `define` |
 | 上下文 | `{ root, document, window }` | `{ document, request, root, window }` |
 | 文件 | `mobile-access/custom.{js,css}` | `mobile-access/mobile.{js,css}` |
-| 端点 | `192.168.20.2:23090`（千寻网关） | `192.168.20.2:3443`（插件自起 HTTPS） |
+| 端点 | `192.0.2.10:23090`（千寻网关） | `192.0.2.10:3443`（插件自起 HTTPS） |
 | 认证 | 现有 `qx_token` cookie | `dsh_ma_session` + CSRF + Origin + CIDR |
 | TLS | **明文 HTTP，无证书问题** | 自签 CA，需精确 Origin 固定 |
 

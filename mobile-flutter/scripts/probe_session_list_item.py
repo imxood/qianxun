@@ -24,6 +24,7 @@
 """
 
 from __future__ import annotations
+import _endpoints  # 真实端点见 .local/（gitignore）
 
 import argparse
 import json
@@ -72,7 +73,7 @@ def call(host: str, port: int, token: str, method: str, args: dict) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--token", required=True)
-    ap.add_argument("--host", default="192.168.20.2")
+    ap.add_argument("--host", default=_endpoints.LAN_HOST)
     ap.add_argument("--port", type=int, default=23090)
     ap.add_argument("--session", default="", help="只保留这条会话的 item")
     args = ap.parse_args()

@@ -2,7 +2,7 @@
 
 现象
 ----
-`https://192.168.20.2:3443/api/session/list` 连上了（不再是连接失败），
+`https://192.0.2.10:3443/api/session/list` 连上了（不再是连接失败），
 但返回 **403 Forbidden**，且带 `qx_token` cookie。
 
 两个可能：
@@ -29,7 +29,7 @@ from typing import Any
 
 QIANXUN = Path(r"C:\Users\maxu\.qianxun")
 ACCESS = QIANXUN / "dsh-home" / "mobile-access"
-ORIGIN = "https://192.168.20.2:3443"
+from _endpoints import MOBILE_ACCESS as ORIGIN
 CA = ACCESS / "tls" / "ca.pem"
 
 # mobile-access 自己可能有的端点（从 dsh-mobile 源码/README 抄来的）

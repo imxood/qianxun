@@ -26,7 +26,7 @@ import urllib.request
 from pathlib import Path
 
 QIANXUN = Path(r"C:\Users\maxu\.qianxun")
-GATEWAY = "http://192.168.20.2:23090"
+from _endpoints import GATEWAY
 OUT = Path(
     r"E:\develop\dsh-workspace\qianxun\mobile-flutter"
     r"\docs\probe\workspace-chunk.json"

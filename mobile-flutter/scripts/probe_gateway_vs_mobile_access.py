@@ -5,7 +5,7 @@
 方案 B 我原本假设「必须走 mobile-access 的 3443 端点」，
 因为 `dsh-mobile/README.zh-CN.md:5` 说 App 访问的是插件提供的那个地址。
 
-但千寻**自己已经有一个远程网关**：`192.168.20.2:23090`，
+但千寻**自己已经有一个远程网关**：`192.0.2.10:23090`，
 我们此前配对用的就是它（`settings.json` 的 `remote` 段，
 设备 `maxu_android`，token 64 位）。而且实测它能取到全部 394 条会话。
 
@@ -25,7 +25,7 @@
    装的插件应该对它可见…但插件是 per-profile 的，而网关可能是
    另一个 profile 起的服务。
 
-3. **WebView 加载 `http://192.168.20.2:23090/` 能不能进 DSH 界面？**
+3. **WebView 加载 `http://192.0.2.10:23090/` 能不能进 DSH 界面？**
    需不需要额外的 `?token=`？
 
 所以这里逐条实测。结论会直接决定壳层要不要写 TLS 固定。
@@ -40,8 +40,8 @@ from pathlib import Path
 from typing import Any
 
 QIANXUN = Path(r"C:\Users\maxu\.qianxun")
-GATEWAY = "http://192.168.20.2:23090"
-MOBILE_ACCESS = "https://192.168.20.2:3443"
+from _endpoints import GATEWAY
+from _endpoints import MOBILE_ACCESS
 
 
 def token() -> str:

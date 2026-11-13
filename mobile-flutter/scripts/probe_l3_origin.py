@@ -10,7 +10,7 @@
 - 403 = 「带凭据了但 Origin 不对」→ `/api/*`
 
 而 `mobile.js` 里的 `request` 是**页面同源 fetch**，浏览器会自动带
-`Origin: https://192.168.20.2:3443`，`acceptsOrigin` 必然通过。
+`Origin: https://192.0.2.10:3443`，`acceptsOrigin` 必然通过。
 
 ⚠️ 我上一轮探针用 Python 发请求，**不带 Origin 头** → 403。
 那是**探针的缺陷，不是通道的缺陷**。差点误判成「方案 B 的通道不通」。
@@ -30,7 +30,7 @@ import urllib.request
 from pathlib import Path
 
 QIANXUN = Path(r"C:\Users\maxu\.qianxun")
-ORIGIN = "https://192.168.20.2:3443"
+from _endpoints import MOBILE_ACCESS as ORIGIN
 
 
 def call(path: str, token: str, with_origin: bool) -> tuple[int, str]:

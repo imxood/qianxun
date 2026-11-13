@@ -106,3 +106,13 @@ CDP 端口固定 **10222**（release 默认 0，不暴露）。user-data-dir 隔
 - **用户态**写到 `<DSH_HOME>/mobile-access/custom.{css,js}`，**绝不让 agent 直接改这里**——这是用户数据目录，复制/删除由用户决定。
 - **agent 提供的能力**写到 `mobile/examples/<scenario>/custom.{css,js}`，文档 (`docs/05-移动端定制指南.md`) 引导用户复制。
 - 契约：`window.qxMobile.register(({ root }) => { ...; return 清理函数 })`（详见 docs/05 §3）。定制 UI 进 root，**不**直接改 DSH 节点结构（升级易碎、热替换无法回滚）。需要增强 DSH 元素时调它的公开方法（`scrollIntoView` / className / `addEventListener`）即可，**不**做 DOM 插入/移动。
+
+---
+
+## 7. 私有服务器信息与凭据（开源红线）
+
+- 本仓库**开源**：真实服务器地址、端口、SSH 账号密码、配对 token 等**只写** `.local/servers.md`（云端 + 公司内网 + 局域网端点总账，含「脱敏映射表」）与 `.local/dev-endpoints.json`（探针端点真实值）；`.local/` 已 gitignore，绝不入库。
+- 代码 / 测试 / docs / commit 一律禁止出现新的真实端点或凭据；示例与测试用占位：RFC5737 `192.0.2.x`、假值 `192.168.1.9`、`<user>@` 占位账号。仓库占位 ↔ 真实值对照见 `.local/servers.md` 映射表。
+- 连真实服务器 / 网关前**先读** `.local/servers.md`；探针端点可被环境变量覆盖（`QX_GATEWAY` / `QX_MOBILE_ACCESS` / `QX_LAN_HOST` 等，加载器 `mobile-flutter/scripts/_endpoints.py`）。
+- Android release 包白名单 `mobile-flutter/android/app/src/main/res/xml/network_security_config.xml` 只放占位 IP；本机自用打包前临时改回真实 IP，该改动不入库。
+- 历史 commit 中曾入库的网关配对 token 视为已泄露：须在网关侧轮换；今后任何凭据不入库。

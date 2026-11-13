@@ -149,7 +149,9 @@ def main() -> int:
 
     # 5) HTTP 可达性（真机走的就是这个）
     print("\n=== HTTP 可达性 ===", flush=True)
-    for ip in ("192.168.20.2", "192.168.5.24"):
+    import _endpoints  # 真实端点见 .local/（gitignore）
+
+    for ip in (_endpoints.LAN_HOST, _endpoints.LAN_HOST_SECONDARY):
         for apk in sorted(SERVE_DIR.glob("*-arm64.apk")):
             url = f"http://{ip}:8899/{apk.name}"
             try:
@@ -200,7 +202,7 @@ def main() -> int:
             else:
                 print(f"     versionCode={code} >= {MIN_VERSION_CODE}  ✅")
 
-    print("\n下载页: http://192.168.20.2:8899/")
+    print(f"\n下载页: {_endpoints.APK_DOWNLOAD}/")
     return 0 if ok else 1
 
 

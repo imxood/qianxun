@@ -1,15 +1,18 @@
 # 千寻移动壳 E2E（uiautomator2 驱动，按控件文本定位）。
-# 用法：python e2e-u2.py
+# 用法：QX_GATE_URL="http://<局域网IP>:23090/qx-gate?token=<64hex>" python e2e-u2.py
+# 真实地址与 token 见 .local/servers.md（gitignore，不入库；本仓库开源）。
 # 前置：设备已连接 adb；mock 卡片(QX-TEST-PC)已存在（多 PC 场景）。
+import os
 import sys
 import time
+from urllib.parse import urlsplit
 
 import uiautomator2 as u2
 
-REAL_URL = (
-    'http://192.168.20.2:23090/qx-gate?token='
-    'e444322c49188ef225341f372358b2bdaf522e4b89c6c47e4dbad83e479a0388'
-)
+REAL_URL = os.environ.get('QX_GATE_URL', '').strip()
+if 'token=' not in REAL_URL:
+    sys.exit('缺少 QX_GATE_URL（格式 http://<ip>:23090/qx-gate?token=<64hex>），真实值见 .local/servers.md')
+HOST_LABEL = urlsplit(REAL_URL).netloc
 
 d = u2.connect()
 print('device:', d.serial)
@@ -35,18 +38,18 @@ print('[1] 首页 OK，已有连接卡片:', d(text='QX-TEST-PC').exists)
 # 1) 剪贴板粘贴添加「真实网关」连接
 d.set_clipboard(REAL_URL)
 d(text='📋 粘贴链接').click()
-real_card = d(text='192.168.20.2:23090').wait(timeout=8)
+real_card = d(text=HOST_LABEL).wait(timeout=8)
 if not real_card:
     # 剪贴板路径失效时的兜底：直接填输入框
     print('[2] 剪贴板路径未生效，回退输入框…')
     d(className='android.widget.EditText', instance=0).set_text(REAL_URL)
     d(text='添加连接').click()
-    real_card = d(text='192.168.20.2:23090').wait(timeout=8)
+    real_card = d(text=HOST_LABEL).wait(timeout=8)
 print('[2] 真实网关卡片已添加（info 404 → host 回落名，预期行为）:', real_card)
 d.screenshot('shot-10-two-cards.png')
 
 # 2) 打开真实网关的工作台（WebView → /qx-gate 配对 → DSH 页面）
-d(text='192.168.20.2:23090').click()
+d(text=HOST_LABEL).click()
 time.sleep(10)  # DSH SPA 加载
 d.screenshot('shot-11-real-dsh.png')
 must('工作台')
