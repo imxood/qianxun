@@ -9,7 +9,7 @@ use crate::atomic;
 use crate::error::{Error, Result};
 
 /// 笔记元数据（列表项）。
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteMeta {
     /// 相对于库目录的路径（正斜杠）。
@@ -23,11 +23,29 @@ pub struct NoteMeta {
     pub size: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteContent {
     pub meta: NoteMeta,
     pub body: String,
+}
+
+/// notes_save 的返回（乐观并发，tag = "outcome"）：
+/// - `saved`：正常落盘，meta 为新版本；
+/// - `conflict`：磁盘 mtime 与调用方持有的 `expectedUpdated` 不符（典型：
+///   agent 的 note_write 桥工具绕过 IPC 直写文件），拒绝覆盖——用户提交的
+///   内容完整写入同目录冲突副本，`current` 为磁盘上的现内容。
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase", tag = "outcome")]
+pub enum NoteSaveResult {
+    Saved {
+        meta: NoteMeta,
+    },
+    Conflict {
+        current: NoteContent,
+        /// 冲突副本相对库目录的路径（用户编辑内容的完整快照，绝不丢数据）。
+        backup_path: String,
+    },
 }
 
 /// 列出库内全部 Markdown 笔记（walk 一层子目录即可满足当前需求；深层递归也做）。
@@ -64,6 +82,12 @@ pub fn notes_read(vault: String, path: String) -> Result<NoteContent> {
 /// 原子保存：结构化元数据 + 纯正文，由 Rust 统一拼装 frontmatter。
 /// 读（剥）/写（拼）两侧同一实现，杜绝「首存丢元数据」的契约裂缝；
 /// 已有的 created 字段原样保留（用户建笔记日期不因编辑而变）。
+///
+/// 乐观并发（R0 三方覆盖防护）：`expected_updated` 为调用方最后一次读到
+/// 的文件 mtime（毫秒，即 NoteMeta.updated）。传入且与磁盘当前 mtime 不符
+/// 时**拒绝覆盖**：提交内容写入冲突副本，返回磁盘现内容——这是唯一闸口，
+/// 因为 agent 的 note_write 工具绕过 IPC 直接写文件（bridge/assets/index.js），
+/// 前端持有的 mtime 一过期就会被这里拦住。传 None 保持旧行为（直接保存）。
 #[tauri::command]
 pub fn notes_save(
     vault: String,
@@ -71,8 +95,35 @@ pub fn notes_save(
     title: String,
     tags: Vec<String>,
     body: String,
-) -> Result<NoteMeta> {
+    expected_updated: Option<i64>,
+) -> Result<NoteSaveResult> {
     let file = note_path(&vault, &path)?;
+    let root = vault_root(&vault)?;
+    if let Some(expected) = expected_updated {
+        let actual = file_mtime_ms(&file)?;
+        if actual != expected {
+            let text = std::fs::read_to_string(&file)
+                .map_err(|cause| Error::Notes(format!("读笔记失败：{cause}")))?;
+            let current = NoteContent {
+                meta: meta_from_file(&file, &root, &text)?,
+                body: strip_frontmatter(&text).to_owned(),
+            };
+            // 冲突副本与正文同源：created 取磁盘现文件（created 语义不随编辑变）。
+            let created = frontmatter_field(&text, "created");
+            let content = compose_frontmatter(&title, &tags, created.as_deref(), &body);
+            let backup = conflict_backup_path(&file);
+            atomic::write(&backup, content.as_bytes())
+                .map_err(|cause| Error::Notes(format!("写冲突副本失败：{cause}")))?;
+            let backup_path = backup
+                .strip_prefix(&root)
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| backup.to_string_lossy().into_owned());
+            return Ok(NoteSaveResult::Conflict {
+                current,
+                backup_path,
+            });
+        }
+    }
     let created = std::fs::read_to_string(&file)
         .ok()
         .and_then(|text| frontmatter_field(&text, "created"));
@@ -81,7 +132,32 @@ pub fn notes_save(
         .map_err(|cause| Error::Notes(format!("写笔记失败：{cause}")))?;
     let text = std::fs::read_to_string(&file)
         .map_err(|cause| Error::Notes(format!("回读笔记失败：{cause}")))?;
-    meta_from_file(&file, &vault_root(&vault)?, &text)
+    Ok(NoteSaveResult::Saved {
+        meta: meta_from_file(&file, &root, &text)?,
+    })
+}
+
+/// 文件修改时间（毫秒）；语义与 `meta_from_file` 的 updated 一致。
+fn file_mtime_ms(file: &Path) -> Result<i64> {
+    let stat = std::fs::metadata(file)
+        .map_err(|cause| Error::Notes(format!("读文件属性失败：{cause}")))?;
+    Ok(stat
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|span| span.as_millis() as i64)
+        .unwrap_or(0))
+}
+
+/// 冲突副本路径：同目录 `<原文去 .md>-conflict-<yyyymmddHHMMSS>.md`。
+/// 秒级时间戳足够——冲突是低频事件，且副本本身允许同名覆盖前一副本。
+fn conflict_backup_path(file: &Path) -> PathBuf {
+    let stem = file
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "note".to_owned());
+    let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
+    file.with_file_name(format!("{stem}-conflict-{stamp}.md"))
 }
 
 /// 新建笔记：文件名 = 时间戳 slug（防重），带 frontmatter 模板。返回相对路径。
@@ -440,6 +516,89 @@ mod tests {
         assert!(!titles.contains(&"删"), ".trash 必须跳过");
         assert_eq!(out.len(), 2, "只应有 2 篇");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R0 乐观并发：mtime 不符 → 拒绝覆盖 + 冲突副本落地 + 返回磁盘现内容。
+    #[test]
+    fn 保存检测冲突并写副本() {
+        let dir = std::env::temp_dir().join("qx-notes-conflict-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建库目录");
+        let vault = dir.to_string_lossy().into_owned();
+        std::fs::write(dir.join("a.md"), "---\ntitle: A\ntags: []\n---\n\n旧正文").expect("写 A");
+
+        // expected=0 与任何真实 mtime 不符 → 冲突。
+        let result = notes_save(
+            vault.clone(),
+            "a.md".into(),
+            "A-我的编辑".into(),
+            vec!["编辑".into()],
+            "用户提交的正文".into(),
+            Some(0),
+        )
+        .expect("保存应返回而不报错");
+        let NoteSaveResult::Conflict {
+            current,
+            backup_path,
+        } = result
+        else {
+            panic!("应判定冲突，实际 {result:?}");
+        };
+        assert_eq!(current.body, "旧正文", "current 应是磁盘现内容");
+        assert_eq!(current.meta.title, "A");
+
+        let backup_file = dir.join(&backup_path);
+        assert!(backup_path.ends_with(".md") && backup_path.contains("conflict"));
+        let backup_text = std::fs::read_to_string(&backup_file).expect("副本应存在");
+        assert!(
+            backup_text.contains("用户提交的正文") && backup_text.contains("A-我的编辑"),
+            "副本必须完整保留用户提交内容"
+        );
+
+        // 磁盘原文件未被覆盖。
+        let original = std::fs::read_to_string(dir.join("a.md")).expect("读原文件");
+        assert!(original.contains("旧正文"), "冲突时原文件不得被覆盖");
+
+        // 以真实 mtime 再存 → 正常落盘。
+        let updated = file_mtime_ms(&dir.join("a.md")).expect("取 mtime");
+        let result = notes_save(
+            vault,
+            "a.md".into(),
+            "A".into(),
+            vec![],
+            "新正文".into(),
+            Some(updated),
+        )
+        .expect("应保存成功");
+        let NoteSaveResult::Saved { meta } = result else {
+            panic!("应正常保存，实际 {result:?}");
+        };
+        assert!(meta.updated >= updated, "保存后 mtime 应前进");
+        let final_text = std::fs::read_to_string(dir.join("a.md")).expect("读回");
+        assert!(final_text.contains("新正文"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 兼容路径：不传 expectedUpdated 保持旧行为（直接保存）。
+    #[test]
+    fn 保存不带期望时直接落盘() {
+        let dir = std::env::temp_dir().join("qx-notes-save-plain-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建库目录");
+        let vault = dir.to_string_lossy().into_owned();
+        std::fs::write(dir.join("b.md"), "---\ntitle: B\n---\n\nx").expect("写 B");
+        let result = notes_save(
+            vault,
+            "b.md".into(),
+            "B".into(),
+            vec![],
+            "正文".into(),
+            None,
+        )
+        .expect("应保存成功");
+        assert!(matches!(result, NoteSaveResult::Saved { .. }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

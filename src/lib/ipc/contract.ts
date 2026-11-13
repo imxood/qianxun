@@ -111,6 +111,8 @@ export const IPC_COMMANDS = [
   'sync_init',
   'sync_pull',
   'sync_push',
+  'sync_remote_now',
+  'sync_remote_status',
 ] as const;
 
 export type IpcCommand = (typeof IPC_COMMANDS)[number];
@@ -956,6 +958,17 @@ export interface NoteContent {
   body: string;
 }
 
+/**
+ * notes_save 返回（R0 乐观并发，Rust serde tag = "outcome"）：
+ * - `saved`：正常落盘；
+ * - `conflict`：磁盘 mtime 与 expectedUpdated 不符（典型：agent note_write
+ *   绕过 IPC 直写），拒绝覆盖——用户编辑内容已完整写入冲突副本 backupPath，
+ *   current 为磁盘上的现内容，编辑器应载入并提示用户核对合并。
+ */
+export type NoteSaveResult =
+  | { outcome: 'saved'; meta: NoteMeta }
+  | { outcome: 'conflict'; current: NoteContent; backupPath: string };
+
 export interface NotesSettings {
   /** 库目录绝对路径；空串 = 尚未初始化。 */
   vaultDir: string;
@@ -1102,6 +1115,20 @@ export interface SelfCheck {
 // server_*（千寻服务端，docs/19）
 // ---------------------------------------------------------------------------
 
+/** 同服务器的其它实例（fleet 快照条目；Rust OnlineStatus.fleet 条目）。 */
+export interface FleetPeer {
+  instanceId: string;
+  name: string;
+  hostname: string | null;
+  online: boolean;
+  /** 实例上报的千寻版本（未上报 = null）。 */
+  qianxun: string | null;
+  /** 实例上报的 DSH 版本（未上报 = null）。 */
+  dsh: string | null;
+  /** true = 这是本机自己的实例（列表渲染时过滤）。 */
+  selfInstance: boolean;
+}
+
 /** server_status 返回：服务端隧道连接状态。 */
 export interface ServerStatus {
   /** off / connecting / online / backoff / invalid_config */
@@ -1111,6 +1138,8 @@ export interface ServerStatus {
   detail: string | null;
   devices: ServerDevice[];
   lastPair: ServerPairOffer | null;
+  /** 同服务器实例列表（Rust 侧 fleet 快照就绪后出现；未就绪 = undefined）。 */
+  fleet?: FleetPeer[];
 }
 
 /** 服务端级已配对设备（DeviceSnapshot 条目）。 */
@@ -1142,6 +1171,37 @@ export interface SyncStatus {
   ahead: number | null;
   behind: number | null;
   vault: string;
+}
+
+// ---------------------------------------------------------------------------
+// sync_remote_*（远程同步客户端，R4：vault + dsh-home ↔ /api/sync/*）
+// ---------------------------------------------------------------------------
+
+/** 一轮远程同步的结果摘要（sync_remote_status.lastReport）。 */
+export interface SyncRemoteReport {
+  /** 应用的远端变更数（写入或删除）。 */
+  pulled: number;
+  /** 推送成功的文件数。 */
+  pushed: number;
+  /** 推送 409 次数（服务端冲突响应不含内容：基准 rev 推进、本地不动，经下一轮拉取安全网收敛）。 */
+  conflicts: number;
+  /** 拉取撞上本地未同步修改的次数（远端内容落 remote-conflict- 副本）。 */
+  localConflicts: number;
+  /** 跳过数（超限/二进制/读取失败/非法路径）。 */
+  skipped: number;
+  /** 本地已删但远端仍在的条数（首版不推删，仅计数）。 */
+  deletedLocal: number;
+}
+
+/** sync_remote_status / sync_remote_now 返回：远程同步引擎状态。 */
+export interface RemoteSyncStatus {
+  /** off（未配置）/ idle（上次成功）/ syncing（进行中）/ error（上次失败）。 */
+  state: string;
+  lastPullAt: number | null;
+  lastPushAt: number | null;
+  lastError: string | null;
+  cursor: number;
+  lastReport: SyncRemoteReport | null;
 }
 
 /**

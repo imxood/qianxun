@@ -1,7 +1,8 @@
-//! 同步域（S1，第一阶段）：笔记库走 git。
+//! 同步域：本地 git 推拉（commands.rs）+ 远程同步客户端（remote.rs，R4）。
 //!
-//! 范围（ADR-013）：只同步 vault（git 仓）；截图目录、settings 白名单
-//! 属第二阶段；`.credentials.yaml`、sessions **永不**同步。
-//! 千寻不内嵌 git 实现——调用系统 git（存在性探测，缺了给出指引）。
+//! - `commands`：笔记库 git init / pull / push（系统 git，ADR-013）。
+//! - `remote`：与服务端 `/api/sync/*` 对接的 PC 同步客户端
+//!   （vault 笔记 + dsh-home AGENTS.md / skills/**，30s 周期 + 手动触发）。
 
 pub mod commands;
+pub mod remote;

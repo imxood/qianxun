@@ -9,7 +9,7 @@
   import { onMount, tick } from 'svelte';
   import { marked } from 'marked';
   import { call } from '../../lib/ipc';
-  import type { BridgeStatus, NoteContent, NoteMeta } from '../../lib/ipc/contract';
+  import type { BridgeStatus, NoteContent, NoteMeta, NoteSaveResult } from '../../lib/ipc/contract';
   import { settings } from '../../stores/settings.svelte';
   import { harness } from '../../stores/harness.svelte';
   import { theme } from '../../stores/theme.svelte';
@@ -262,13 +262,28 @@
     saving = true;
     errorText = '';
     try {
-      const meta = await call<NoteMeta>('notes_save', {
+      // 乐观并发（R0）：带上打开/上次保存时的 mtime，其它程序（如 agent
+      // note_write 直写）改过文件则拒绝覆盖并返回磁盘现内容。
+      const result = await call<NoteSaveResult>('notes_save', {
         vault,
         path: activeNote.meta.path,
         title: editTitle.trim() || activeNote.meta.title,
         tags: parseTags(editTags),
         body: activeNote.body,
+        expectedUpdated: activeNote.meta.updated,
       });
+      if (result.outcome === 'conflict') {
+        // 用户编辑已在冲突副本里，绝不丢数据；编辑器载入磁盘现内容。
+        errorText = `笔记已被其它程序修改过，你的编辑已保存到副本「${result.backupPath}」。编辑器已载入当前内容，请核对后合并。`;
+        activeNote = result.current;
+        activePath = result.current.meta.path;
+        editTitle = result.current.meta.title;
+        editTags = result.current.meta.tags.join(', ');
+        dirty = false;
+        await refresh();
+        return;
+      }
+      const meta = result.meta;
       activeNote = { ...activeNote, meta };
       editTitle = meta.title;
       editTags = meta.tags.join(', ');
@@ -358,14 +373,19 @@
     if (!organizeResult.trim()) return;
     try {
       const meta = await call<NoteMeta>('notes_create', { vault, title });
-      // frontmatter 由 Rust 拼装：直接给结构化字段。
-      await call('notes_save', {
+      // frontmatter 由 Rust 拼装：直接给结构化字段（带 mtime 契约统一走乐观并发）。
+      const result = await call<NoteSaveResult>('notes_save', {
         vault,
         path: meta.path,
         title,
         tags: ['ai-整理'],
         body: organizeResult,
+        expectedUpdated: meta.updated,
       });
+      if (result.outcome === 'conflict') {
+        organizeError = `整理结果与磁盘内容冲突，已保存到副本「${result.backupPath}」`;
+        return;
+      }
       await refresh();
       organizeOpen = false;
       organizeResult = '';

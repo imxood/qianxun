@@ -270,6 +270,10 @@ pub fn run() {
             // 远程网关：设置里启用过就恢复监听（上游 origin 等 DSH 就绪事件补）。
             tauri::async_runtime::spawn(remote::commands::sync(handle.clone()));
 
+            // 远程同步客户端（R4）：配置齐则周期与 /api/sync/* 对账
+            // （vault 笔记 + dsh-home AGENTS.md / skills/**），未配置时空转。
+            tauri::async_runtime::spawn(sync::remote::service(handle.clone()));
+
             if autostart {
                 // 自启在后台走：窗口先见面，DSH 就绪与否由状态事件汇报。
                 let handle = handle.clone();
@@ -409,6 +413,8 @@ pub fn run() {
             sync::commands::sync_init,
             sync::commands::sync_pull,
             sync::commands::sync_push,
+            sync::remote::sync_remote_now,
+            sync::remote::sync_remote_status,
         ])
         .build(tauri::generate_context!())
         .expect("千寻初始化失败")
