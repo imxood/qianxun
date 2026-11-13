@@ -6,7 +6,7 @@ import 'package:qianxun_mobile/features/dsh/presentation/webview_host_state.dart
 void main() {
   group('凭据解析 —— 真机才暴露的那个坑', () {
     // 实测模拟器上的真实存储（RN 客户端写的）：
-    //   { "url": "http://192.168.20.2:23090/qx-gate?token=<64hex>",
+    //   { "url": "http://192.0.2.10:23090/qx-gate?token=<64hex>",
     //     "qxToken": null }
     //
     // 症状：设备列表显示「在线」（探活走 GatewayClient，它自己会从 url
@@ -16,32 +16,32 @@ void main() {
     test('从 url 的 ?token= 提取（64 位 hex）', () {
       const hex =
           '746f7635ddef778bcfeb8cf0a38e6f0720b8d7d0517a49053d1ae22b9d76f60c';
-      final url = Uri.parse('http://192.168.20.2:23090/qx-gate?token=$hex');
+      final url = Uri.parse('http://192.0.2.10:23090/qx-gate?token=$hex');
       expect(resolveCredential(url, null), hex);
     });
 
     test('qxToken 字段优先于 url（旧数据两者都在时用字段）', () {
       const fromField = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
-      final url = Uri.parse('http://192.168.20.2:23090/qx-gate?token=bbbb');
+      final url = Uri.parse('http://192.0.2.10:23090/qx-gate?token=bbbb');
       expect(resolveCredential(url, fromField), fromField);
     });
 
     test('?code= 是一次性兑换码，提不出 token → 报「重新配对」', () {
       // ⚠️ 不能把 code 当 token 用 —— 它必须真的去 /qx-gate 兑换一次。
       // 拿它当 cookie 发出去会得到 401，且用户完全看不懂为什么。
-      final url = Uri.parse('http://192.168.20.2:23090/qx-gate?code=abc123');
+      final url = Uri.parse('http://192.0.2.10:23090/qx-gate?code=abc123');
       expect(resolveCredential(url, null), isNull);
     });
 
     test('两处都没有 → null', () {
-      final url = Uri.parse('http://192.168.20.2:23090/');
+      final url = Uri.parse('http://192.0.2.10:23090/');
       expect(resolveCredential(url, null), isNull);
       expect(resolveCredential(url, ''), isNull);
     });
 
     test('太短的 token 视为无效', () {
       // 1 位不是 token，硬用会得到一个毫无意义的 401。
-      final url = Uri.parse('http://192.168.20.2:23090/qx-gate?token=x');
+      final url = Uri.parse('http://192.0.2.10:23090/qx-gate?token=x');
       expect(resolveCredential(url, null), isNull);
     });
 
@@ -50,7 +50,7 @@ void main() {
       // 进而进浏览历史。token 只该进 cookie。
       const hex =
           '746f7635ddef778bcfeb8cf0a38e6f0720b8d7d0517a49053d1ae22b9d76f60c';
-      final url = Uri.parse('http://192.168.20.2:23090/qx-gate?token=$hex');
+      final url = Uri.parse('http://192.0.2.10:23090/qx-gate?token=$hex');
       final token = resolveCredential(url, null);
       expect(token, isNotNull);
 
@@ -64,7 +64,7 @@ void main() {
       final stripped = stripCredential(url);
       expect(stripped.query, isEmpty);
       expect(stripped.toString(), isNot(contains(hex)));
-      expect(stripped.resolve('/').toString(), 'http://192.168.20.2:23090/');
+      expect(stripped.resolve('/').toString(), 'http://192.0.2.10:23090/');
     });
   });
 
@@ -75,7 +75,7 @@ void main() {
       const a = Connection(
         id: 'c1',
         name: 'PC',
-        url: 'http://192.168.20.2:23090/qx-gate?token=old',
+        url: 'http://192.0.2.10:23090/qx-gate?token=old',
         addedAt: 1,
         qxToken: 'old',
       );
@@ -174,7 +174,7 @@ void main() {
       // detail 会被 UI 与日志读。若它含 token，就是一次泄漏。
       const state = WebViewHostState(
         phase: DshHostPhase.failed,
-        detail: '连接 192.168.20.2:23090 超时',
+        detail: '连接 192.0.2.10:23090 超时',
       );
       expect(state.statusText, isNot(contains('qx_token')));
     });

@@ -9,17 +9,17 @@ void main() {
       // 配对链接带一次性凭据（?token= / ?code=）。持久化路径等于把凭据存下来，
       // 依据 dsh-mobile README.zh-CN.md:43。
       final target = MobileAccessTarget(
-        origin: Uri.parse('https://192.168.20.2:3443/mobile-access/pair#token=secret'),
+        origin: Uri.parse('https://192.0.2.10:3443/mobile-access/pair#token=secret'),
         caPem: 'x',
       );
-      expect(target.persistKey, 'https://192.168.20.2:3443');
+      expect(target.persistKey, 'https://192.0.2.10:3443');
       expect(target.persistKey.contains('secret'), isFalse);
       expect(target.persistKey.contains('/mobile-access'), isFalse);
     });
 
     test('pageUrl 指向站点根，**不是** API 路径', () {
       final target = MobileAccessTarget(
-        origin: Uri.parse('https://192.168.20.2:3443'),
+        origin: Uri.parse('https://192.0.2.10:3443'),
         caPem: 'x',
       );
       // 首屏必须落在站点根，因为 /mobile-access/pair 那些页在根下
@@ -37,10 +37,10 @@ void main() {
       };
       final target = MobileAccessTarget.fromSetup(
         setup,
-        lanAddress: Uri.parse('http://192.168.20.2'),
+        lanAddress: Uri.parse('http://192.0.2.10'),
         caPem: 'ca',
       );
-      expect(target.origin.toString(), 'https://192.168.20.2:3443');
+      expect(target.origin.toString(), 'https://192.0.2.10:3443');
       expect(target.origin.scheme, 'https');
       // 绝不能用 127.0.0.1：证书 SAN 是按选定网卡签的，用错网卡就不匹配
       expect(target.origin.host, isNot('127.0.0.1'));
@@ -57,11 +57,11 @@ void main() {
 
     test('值相等按 origin 判 —— CA 变了仍算同一台', () {
       final a = MobileAccessTarget(
-        origin: Uri.parse('https://192.168.20.2:3443'),
+        origin: Uri.parse('https://192.0.2.10:3443'),
         caPem: 'ca-old',
       );
       final b = MobileAccessTarget(
-        origin: Uri.parse('https://192.168.20.2:3443'),
+        origin: Uri.parse('https://192.0.2.10:3443'),
         caPem: 'ca-new',
       );
       final c = MobileAccessTarget(
@@ -79,7 +79,7 @@ void main() {
   group('MobileAccessTarget 过期', () {
     test('expiresAt 为 null 时永不过期', () {
       final target = MobileAccessTarget(
-        origin: Uri.parse('https://192.168.20.2:3443'),
+        origin: Uri.parse('https://192.0.2.10:3443'),
         caPem: 'x',
       );
       expect(target.isExpired, isFalse);
@@ -87,7 +87,7 @@ void main() {
 
     test('已过期为 true', () {
       final target = MobileAccessTarget(
-        origin: Uri.parse('https://192.168.20.2:3443'),
+        origin: Uri.parse('https://192.0.2.10:3443'),
         caPem: 'x',
         expiresAt: now() - 1000,
       );

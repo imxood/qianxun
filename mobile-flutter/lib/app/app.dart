@@ -7,6 +7,8 @@ import '../features/connections/application/connections_controller.dart';
 import '../features/connections/presentation/connections_screen.dart';
 import '../features/dsh/presentation/dsh_page.dart';
 import '../features/logs/presentation/logs_screen.dart';
+import '../features/server/application/server_fleet_controller.dart';
+import '../data/store/connection_store.dart';
 import 'theme/qx_theme.dart';
 
 final _router = GoRouter(
@@ -31,7 +33,10 @@ final _router = GoRouter(
           HapticFeedback.selectionClick();
           final container = ProviderScope.containerOf(context, listen: false);
           container.read(selectedConnectionIdProvider.notifier).state = conn.id;
-          container.read(connectionsControllerProvider.notifier).touch(conn.id);
+          // 服务器舰队条目不进 LAN 的 lastUsedAt 存储（它们不落盘）。
+          if (conn.source == ConnSource.lan) {
+            container.read(connectionsControllerProvider.notifier).touch(conn.id);
+          }
           // ⚠️ 必须用 `push` 而不是 `go`：`go` 替换整条路由栈，从 DSH 页
           // 按返回就没有可 pop 的页，Android 直接杀进程。`push` 保留栈。
           context.push('/dsh/${Uri.encodeComponent(conn.id)}');
@@ -85,14 +90,17 @@ class _DshRoute extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final state = ref.watch(connectionsControllerProvider);
     if (state is! ConnectionsReady) return const _DshLoading();
-    for (final c in state.list) {
-      if (c.id == connectionId) return DshPage(connection: c);
-    }
+    // 双来源查找（LAN 持久列表 + 服务器舰队临时条目，M1）。
+    final conn = ref.watch(connectionByIdProvider(connectionId));
+    if (conn != null) return DshPage(connection: conn);
     return const _MissingConnection();
   }
 }
 
 /// deep link 入口：优先「最近用过的那台」，没有就取第一台。
+///
+/// 候选 = LAN 列表 + 服务器舰队（两段式共存，服务器在前——公网可达
+/// 的机器大概率才是用户在外想用的那台）。
 class _DshPickRoute extends ConsumerWidget {
   const _DshPickRoute();
 
@@ -100,12 +108,16 @@ class _DshPickRoute extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final state = ref.watch(connectionsControllerProvider);
     if (state is! ConnectionsReady) return const _DshLoading();
-    if (state.list.isEmpty) return const _MissingConnection();
+    final candidates = [
+      ...ref.watch(fleetConnectionsProvider),
+      ...state.list,
+    ];
+    if (candidates.isEmpty) return const _MissingConnection();
     final selected = ref.watch(selectedConnectionIdProvider);
-    for (final c in state.list) {
+    for (final c in candidates) {
       if (c.id == selected) return DshPage(connection: c);
     }
-    return DshPage(connection: state.list.first);
+    return DshPage(connection: candidates.first);
   }
 }
 

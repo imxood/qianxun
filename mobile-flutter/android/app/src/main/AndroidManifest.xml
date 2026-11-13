@@ -2,6 +2,15 @@
     <!-- 远程连接：HTTP 到千寻网关，WebSocket 到 DSH 流多路复用。 -->
     <uses-permission android:name="android.permission.INTERNET"/>
 
+    <!-- 扫码配对（M2）：mobile_scanner 走 CameraX，需要相机权限；
+         运行时由插件在扫码页首次启动相机时弹授权，拒了就回退粘贴配对码。 -->
+    <uses-permission android:name="android.permission.CAMERA"/>
+    <!-- 相机不是硬需求（可粘贴配对码），声明为 not required：
+         无相机设备仍能在应用商店看到本应用。 -->
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false"/>
+
     <application
         android:label="千寻"
         android:name="${applicationName}"

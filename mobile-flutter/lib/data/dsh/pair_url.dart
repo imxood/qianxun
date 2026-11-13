@@ -126,15 +126,15 @@ class PairUrl {
   String toString() => normalized;
 }
 
-/// 从 URL 中抽出 `qx_token` cookie 的值。
+/// 从 `Set-Cookie` 头里取指定名字 cookie 的值。
 ///
-/// 网关在兑换成功时返回 `Set-Cookie: qx_token=<64hex>; Path=/; ...`。
+/// 网关/qx-server 在兑换成功时返回 `Set-Cookie: <name>=<value>; Path=/; ...`。
 /// Dart 的 `HttpClient` 没有自动 cookie jar（`package:http` 也没有），
 /// 必须自己解析并手工附带——包括 WebSocket 升级请求的头。
 ///
 /// 这是原生客户端相对 WebView 唯一需要补齐的便利设施。
-String? parseQxTokenCookie(Iterable<String> setCookieHeaders) {
-  const marker = '${QxCookie.token}=';
+String? parseSetCookieValue(Iterable<String> setCookieHeaders, String name) {
+  final marker = '$name=';
   for (final header in setCookieHeaders) {
     for (final part in header.split(';')) {
       final trimmed = part.trim();
@@ -146,9 +146,22 @@ String? parseQxTokenCookie(Iterable<String> setCookieHeaders) {
   return null;
 }
 
+/// 从 URL 中抽出 `qx_token` cookie 的值（旧接口，见
+/// [parseSetCookieValue]）。
+String? parseQxTokenCookie(Iterable<String> setCookieHeaders) =>
+    parseSetCookieValue(setCookieHeaders, QxCookie.token);
+
 /// 拼接 `Cookie` 请求头。
-String? cookieHeader(String? qxToken) =>
-    qxToken == null || qxToken.isEmpty ? null : '${QxCookie.token}=$qxToken';
+///
+/// 服务器模式（M3）下一次要带**两条**：`qx_token`（设备登录态）+
+/// `qx_iid`（当前实例）。qx-server 的实例数据面校验的是 `qx_iid`
+/// （web.rs:1016-1054：没有它 302 去 `/qx-fleet`，而 Dart WS 不跟 302），
+/// 所以两者必须同带——只拼 qx_token 的旧写法是 M3 的坑之一。
+String? cookieHeader(String? qxToken, {String? qxIid}) {
+  if (qxToken == null || qxToken.isEmpty) return null;
+  if (qxIid == null || qxIid.isEmpty) return '${QxCookie.token}=$qxToken';
+  return '${QxCookie.token}=$qxToken; qx_iid=$qxIid';
+}
 
 /// 宽松 JSON 解码：网关偶发的空 body / 非 JSON 不应炸掉整条链路。
 Object? tryDecodeJson(String body) {

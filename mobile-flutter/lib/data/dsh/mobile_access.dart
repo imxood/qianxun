@@ -23,7 +23,7 @@ class MobileAccessTarget {
     this.expiresAt,
   });
 
-  /// 归一化后的 origin，例如 `https://192.168.20.2:3443`。无尾斜杠。
+  /// 归一化后的 origin，例如 `https://192.0.2.10:3443`。无尾斜杠。
   final Uri origin;
 
   /// 该 origin 的自签 CA（DER base64 或 PEM 原文，取决于获取方式）。

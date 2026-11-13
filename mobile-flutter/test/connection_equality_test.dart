@@ -15,7 +15,7 @@ void main() {
   Connection c({
     String id = 'c1',
     String name = '我的电脑',
-    String url = 'http://192.168.20.2:23090/qx-gate?token=abc',
+    String url = 'http://192.0.2.10:23090/qx-gate?token=abc',
     String? token = 'abc',
     int lastUsedAt = 0,
   }) =>

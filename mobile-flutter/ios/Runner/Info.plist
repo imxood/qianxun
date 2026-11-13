@@ -49,6 +49,10 @@
 	</dict>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<!-- 扫码配对（M2）：mobile_scanner 用相机扫 PC 端配对二维码。
+	     缺这条 key 直接启动相机即 crash；拒授权回退粘贴配对码。 -->
+	<key>NSCameraUsageDescription</key>
+	<string>用于扫描电脑端「设置 → 远程访问」里的配对二维码。</string>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
 	<key>UIMainStoryboardFile</key>

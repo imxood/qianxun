@@ -28,6 +28,17 @@ import 'dart:convert';
 ///   token 算进去，重新配对后才会重建连接用上新凭据）
 ///
 /// `name` / `lastUsedAt` / `hostname` 只是展示信息，变了不该重建 socket。
+/// 连接来源。
+///
+/// - `lan`：旧有形态，直连局域网网关（配对链接指向 `http://<ip>:23090/qx-gate`）。
+/// - `server`：服务器舰队里的实例（M1），数据经 qx-server 反代
+///   （`https://<域名>/i/{iid}/`）。**不持久化**——舰队是服务器投影，
+///   每次轮询重建，存进 `qx.connections.v1` 只会造成两份真相。
+abstract final class ConnSource {
+  static const String lan = 'lan';
+  static const String server = 'server';
+}
+
 class Connection {
   const Connection({
     required this.id,
@@ -38,6 +49,8 @@ class Connection {
     this.qxToken,
     this.hostname,
     this.appVersion,
+    this.source = ConnSource.lan,
+    this.iid,
   });
 
   @override
@@ -68,6 +81,40 @@ class Connection {
   final String? hostname;
   final String? appVersion;
 
+  /// 来源（[ConnSource]）。旧数据（JSON 里没有这个字段）一律 `lan`。
+  final String source;
+
+  /// 服务器实例 id（`pc-…`）。仅 `source == server` 有值。
+  final String? iid;
+
+  /// 服务器舰队实例的临时连接条目（M1）。
+  ///
+  /// `qxToken` 携带的是 **deviceToken**——DshPage 的服务器分支用它走
+  /// `/api/enter` 换双 cookie，语义与 LAN 的 `qx_token` 不同但字段复用
+  /// （讨论轮定案：不为一次性投影扩存储）。
+  factory Connection.serverInstance({
+    required String server,
+    required String iid,
+    required String name,
+    required String deviceToken,
+  }) {
+    final base = Uri.parse(server);
+    // 不用 `base.origin`：它对缺 host/非 http(s) 的 Uri 会**抛异常**，
+    // 而 server 串来自扫码/存储，宁可慢一步防御。
+    final origin =
+        '${base.scheme}://${base.host}${base.hasPort ? ':${base.port}' : ''}';
+    return Connection(
+      // `srv:` 前缀保证与 LAN id（'c'+base36 时间戳）永不相撞。
+      id: 'srv:$iid',
+      name: name,
+      url: '$origin/i/$iid/',
+      addedAt: 0,
+      qxToken: deviceToken,
+      source: ConnSource.server,
+      iid: iid,
+    );
+  }
+
   factory Connection.fromJson(Map<String, Object?> json) => Connection(
         id: (json['id'] as String?) ?? '',
         name: (json['name'] as String?) ?? '未命名',
@@ -77,6 +124,8 @@ class Connection {
         qxToken: json['qxToken'] as String?,
         hostname: json['hostname'] as String?,
         appVersion: json['appVersion'] as String?,
+        source: (json['source'] as String?) ?? ConnSource.lan,
+        iid: json['iid'] as String?,
       );
 
   Map<String, Object?> toJson() => {
@@ -88,6 +137,9 @@ class Connection {
         'qxToken': qxToken,
         'hostname': hostname,
         'appVersion': appVersion,
+        // source 只在非默认时写出，保持旧 schema 的 JSON 形状可人工核对。
+        if (source != ConnSource.lan) 'source': source,
+        if (iid != null) 'iid': iid,
       };
 
   Connection copyWith({
@@ -97,6 +149,8 @@ class Connection {
     String? qxToken,
     String? hostname,
     String? appVersion,
+    String? source,
+    String? iid,
     bool clearToken = false,
   }) =>
       Connection(
@@ -108,16 +162,22 @@ class Connection {
         qxToken: clearToken ? null : (qxToken ?? this.qxToken),
         hostname: hostname ?? this.hostname,
         appVersion: appVersion ?? this.appVersion,
+        source: source ?? this.source,
+        iid: iid ?? this.iid,
       );
 
   /// 配对链接解析结果。存的是归一化形式，解析应当总是成功。
+  /// 服务器条目的 url 是 `/i/{iid}/`，不是配对链接，恒为 null。
   PairUrl? get pair => PairUrl.tryParse(url);
 
   /// 鉴权用 token：优先存下来的兑换结果。
   String? get effectiveToken => qxToken ?? pair?.token;
 
-  /// 展示用主机。
-  String get displayHost => pair?.displayHost ?? url;
+  /// 展示用主机。服务器条目展示服务器域名。
+  String get displayHost =>
+      source == ConnSource.server
+          ? (Uri.tryParse(url)?.host ?? url)
+          : (pair?.displayHost ?? url);
 
   /// 列表排序用：最近用过优先，其次最近添加。
   static int compareFresh(Connection a, Connection b) {

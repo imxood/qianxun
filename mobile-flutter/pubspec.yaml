@@ -22,7 +22,8 @@ publish_to: "none"
 #
 # 现在把 buildNumber 提到 **30000**：arm64 包 versionCode=32000，
 # 远高于任何历史值，不会再撞降级拦截。以后递增只需把 N 往上加。
-version: 0.3.1+30000
+# （2026-11-14 M1/M2/M3：0.3.2+30001，新增 mobile_scanner。）
+version: 0.3.2+30001
 
 environment:
   sdk: ">=3.5.0 <4.0.0"
@@ -69,6 +70,11 @@ dependencies:
   # WebView 必须接 onShowFileChooser 才会弹框——不接就是静默失败
   # （插件默认返回空列表）。选中的文件回传给页面时需要 URI 列表。
   file_picker: ^11.0.3
+
+  # 扫码配对（M2）：解析 PC 端「设置 → 远程访问」生成的配对二维码。
+  # Android 走 CameraX/ML Kit，iOS 走 AVFoundation/Vision；纯本地识别，
+  # 不引入网络依赖。7.x 要求 Flutter >=3.29.0 / Dart ^3.7.0（本机 3.38.10）。
+  mobile_scanner: ^7.5.0
 
 dev_dependencies:
   flutter_test:

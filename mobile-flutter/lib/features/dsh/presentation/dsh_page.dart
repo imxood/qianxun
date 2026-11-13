@@ -17,6 +17,8 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 import '../../../core/qx_log.dart';
+import '../../../data/dsh/pair_url.dart';
+import '../../../data/server/qx_server_client.dart';
 import '../../../data/store/connection_store.dart';
 import 'dsh_credential.dart';
 import 'webview_file_chooser.dart';
@@ -75,10 +77,16 @@ class _DshPageState extends ConsumerState<DshPage> {
     final connection = widget.connection;
     final url = Uri.parse(connection.url);
 
+    // 服务器模式（M1/M3）走完全不同的凭据链，见 [_initServer]。
+    if (connection.source == ConnSource.server) {
+      await _initServer(connection, url);
+      return;
+    }
+
     // ⚠️ **凭据有两个可能的位置，且旧数据只有第一个。**
     //
     // 实测模拟器上的真实存储（RN 客户端写的）：
-    //   { "url": "http://192.168.20.2:23090/qx-gate?token=<64hex>",
+    //   { "url": "http://192.0.2.10:23090/qx-gate?token=<64hex>",
     //     "qxToken": null }
     // 即 **token 在 url 的 query 里，qxToken 字段是 null**。
     //
@@ -116,6 +124,105 @@ class _DshPageState extends ConsumerState<DshPage> {
       WebViewCookie(name: 'qx_token', value: token, domain: domain),
     );
 
+    final controller = await _buildWebView(url);
+    _controller = controller;
+
+    // ⚠️ 必须剥掉 query —— 旧数据的 url 里带 `?token=<64hex>`，
+    // 直接加载会让它进 WebView 的历史与（万一的）日志。
+    // token 已经进 cookie 了，url 不需要再带一遍。
+    final target = stripCredential(url).resolve('/');
+    qxlog.info('dsh', '加载 $target');
+    await controller.loadRequest(target);
+  }
+
+  /// 服务器模式初始化（M1/M3）。
+  ///
+  /// 数据链：手机 → 公网域名（frps）→ qx-server `/i/{iid}/` 反代 → PC。
+  /// 凭据链与 LAN 完全不同（讨论轮 T3 定案，四步缺一不可）：
+  ///   1. `connection.qxToken` 在服务器条目里存的是 **deviceToken**
+  ///      （见 `Connection.serverInstance`）；
+  ///   2. `POST /api/enter {token, iid}` → 服务端 `Set-Cookie:
+  ///      qx_token(HttpOnly) + qx_iid`（web.rs enter）；
+  ///   3. 两条 cookie **手工**写进 WebViewCookieManager——Dart http.Client
+  ///      的 cookie jar 与 WebView 的 cookie store 是两个世界，互不相通；
+  ///      只带 qx_token 不够：实例数据面校验的是 `qx_iid`，缺它会被
+  ///      302 到 `/qx-fleet`，而 Dart 发起的请求不跟 302；
+  ///   4. `GET /i/{iid}/` 预热：补捡可能由入口下发的 `qx_iid`，并提前
+  ///      验证「设备 → 实例」反代链路，把失败翻译成人话。
+  ///
+  /// 加载目标直接是 `/i/{iid}/`——这条 url 里本来就没有凭据，无需剥 query。
+  Future<void> _initServer(Connection connection, Uri url) async {
+    final deviceToken = connection.qxToken;
+    if (deviceToken == null || deviceToken.isEmpty) {
+      setState(() => _loadError = '缺少服务器设备凭据。请重新扫码配对。');
+      return;
+    }
+    final iid = connection.iid;
+    if (iid == null || iid.isEmpty) {
+      setState(() => _loadError = '这条设备记录缺实例 id，回到设备列表下拉刷新后重试。');
+      return;
+    }
+    // 服务器基址从 url 反推（store 保证 url = <origin>/i/<iid>/）。
+    final server =
+        '${url.scheme}://${url.host}${url.hasPort ? ':${url.port}' : ''}';
+
+    final client = QxServerClient();
+    try {
+      final enter =
+          await client.enter(server: server, token: deviceToken, iid: iid);
+      switch (enter) {
+        case EnterOk(:final cookies):
+          // API 形状同 LAN 分支的注释：WebViewCookieManager + WebViewCookie。
+          final domain = url.host;
+          final cookieManager = WebViewCookieManager();
+          for (final entry in cookies.entries) {
+            await cookieManager.setCookie(WebViewCookie(
+              name: entry.key,
+              value: entry.value,
+              domain: domain,
+            ));
+          }
+          final cookie = cookieHeader(
+            cookies['qx_token'],
+            qxIid: cookies['qx_iid'],
+          );
+          if (cookie == null) {
+            setState(() => _loadError = '服务器没有下发登录 cookie，请重新扫码配对。');
+            return;
+          }
+          final warm = await client.warmInstance(
+            server: server,
+            iid: iid,
+            cookie: cookie,
+          );
+          switch (warm) {
+            case FleetOk():
+              break;
+            case FleetAuthFailed(:final message):
+            case FleetUnreachable(:final message):
+            case FleetBadReply(:final message):
+              if (mounted) setState(() => _loadError = message);
+              return;
+          }
+        case EnterRejected(:final message):
+          if (mounted) setState(() => _loadError = message);
+          return;
+        case EnterUnreachable(:final message):
+          if (mounted) setState(() => _loadError = message);
+          return;
+      }
+    } finally {
+      client.dispose();
+    }
+
+    final controller = await _buildWebView(url);
+    _controller = controller;
+    qxlog.info('dsh', '加载服务器实例 $url');
+    await controller.loadRequest(url);
+  }
+
+  /// 构建并接线 WebView 控制器（LAN 与服务器两条路共用）。
+  Future<WebViewController> _buildWebView(Uri base) async {
     final controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       // 千寻网关是明文 HTTP，需要放开混合内容拦截
@@ -150,7 +257,7 @@ class _DshPageState extends ConsumerState<DshPage> {
             // ⚠️ `request.url` 是 **String**，不是 Uri —— 直接取 `.host`
             // 会报「The getter 'host' isn't defined for the type 'String'」。
             final target = Uri.tryParse(request.url);
-            if (target != null && !isSameOrigin(target, url)) {
+            if (target != null && !isSameOrigin(target, base)) {
               _openExternally(request.url);
               return NavigationDecision.prevent;
             }
@@ -165,35 +272,20 @@ class _DshPageState extends ConsumerState<DshPage> {
         onMessageReceived: (message) => _onShellMessage(message.message),
       );
 
-    _controller = controller;
-
-    // ⚠️ **文件选择器必须在这里接**（不接 = 点了「文件」什么都不发生）。
-    //
-    // DSH 的「+ -> 文件」是页面里的原生 `<input type="file">`
-    // （`dsh-client-ui-conversation` 的 `fileInputRef.current?.click()`）。
-    // Android WebView 上，file input 的弹框**唯一**入口是
-    // `WebChromeClient.onShowFileChooser`：
-    // - webview_flutter 的 Java 侧 `returnValueForOnShowFileChooser` 默认
-    //   **false** -> `onShowFileChooser` 返回 false -> WebView 认为没人处理
-    //   -> **静默不弹框**（不报错，最难查的那种）；
-    // - 只有注册了回调，Java 侧才置 true，并把回调返回的 URI 列表喂给
-    //   页面的 `File` 对象。
-    //
-    // RN 端（`react-native-webview`）内置了这条链路，所以那边一直好用。
-    //
-    // ⚠️ 这是 **Android 专有扩展**（`AndroidWebViewController`），iOS 不存在
-    // —— 所以要按运行平台判断，不能无条件调用。
+    // ⚠️ **文件选择器必须在这里接**（不接 = 点了「文件」什么都不发生），
+    // 机理与坑位详见 [_attachFileChooser] 注释。
     await _attachFileChooser(controller);
-
-    // ⚠️ 必须剥掉 query —— 旧数据的 url 里带 `?token=<64hex>`，
-    // 直接加载会让它进 WebView 的历史与（万一的）日志。
-    // token 已经进 cookie 了，url 不需要再带一遍。
-    final target = stripCredential(url).resolve('/');
-    qxlog.info('dsh', '加载 $target');
-    await controller.loadRequest(target);
+    return controller;
   }
 
   /// 接上原生文件选择器（Android 专有 API，iOS 走系统默认）。
+  ///
+  /// ⚠️ 不接的后果是「静默不弹框」：DSH 的「+ -> 文件」是页面里的
+  /// `<input type="file">`；Android WebView 上它的**唯一**入口是
+  /// `WebChromeClient.onShowFileChooser`，而 webview_flutter 的 Java 侧
+  /// `returnValueForOnShowFileChooser` 默认 **false** → WebView 认为没人
+  /// 处理 → 不报错也不弹框（最难查的那种）。RN 端
+  /// （`react-native-webview`）内置这条链路所以那边一直好用。
   Future<void> _attachFileChooser(WebViewController controller) async {
     if (defaultTargetPlatform != TargetPlatform.android) return;
     // ⚠️ 必须用 `as` 强制转换，**不能**靠 `is` 的类型提升：
@@ -362,9 +454,20 @@ class _DshPageState extends ConsumerState<DshPage> {
     if (_loadError != null) {
       return _ErrorView(
         message: _loadError!,
+        // 「明文 HTTP 要进 network_security_config」只对 LAN 网关成立；
+        // 服务器模式是 https 公网域名，提示要换成链路排查。
+        hint: widget.connection.source == ConnSource.server
+            ? '若一直打不开：回到设备列表下拉刷新，确认这台设备仍在线；'
+                '手机侧检查是否能访问服务器域名。'
+            : null,
         onRetry: () {
           setState(() => _loadError = null);
-          unawaited(_controller?.reload());
+          final controller = _controller;
+          if (controller == null) {
+            unawaited(_init());
+          } else {
+            unawaited(controller.reload());
+          }
         },
       );
     }
@@ -377,10 +480,17 @@ class _DshPageState extends ConsumerState<DshPage> {
 }
 
 class _ErrorView extends StatelessWidget {
-  const _ErrorView({required this.message, required this.onRetry});
+  const _ErrorView({
+    required this.message,
+    required this.onRetry,
+    this.hint,
+  });
 
   final String message;
   final VoidCallback onRetry;
+
+  /// 平台相关的排查提示（null = 不显示）。
+  final String? hint;
 
   @override
   Widget build(BuildContext context) {
@@ -403,14 +513,24 @@ class _ErrorView extends StatelessWidget {
               style: Theme.of(context).textTheme.bodySmall,
               textAlign: TextAlign.center,
             ),
-            const SizedBox(height: 8),
-            Text(
-              '若提示网络被拦：千寻网关是明文 HTTP，'
-              '需要在 network_security_config.xml 里枚举你的实际地址'
-              '（<domain> 不支持网段写法）。',
-              style: Theme.of(context).textTheme.bodySmall,
-              textAlign: TextAlign.center,
-            ),
+            if (hint != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                hint!,
+                style: Theme.of(context).textTheme.bodySmall,
+                textAlign: TextAlign.center,
+              ),
+            ],
+            if (hint == null) ...[
+              const SizedBox(height: 8),
+              Text(
+                '若提示网络被拦：千寻网关是明文 HTTP，'
+                '需要在 network_security_config.xml 里枚举你的实际地址'
+                '（<domain> 不支持网段写法）。',
+                style: Theme.of(context).textTheme.bodySmall,
+                textAlign: TextAlign.center,
+              ),
+            ],
             const SizedBox(height: 16),
             FilledButton(onPressed: onRetry, child: const Text('重试')),
           ],
