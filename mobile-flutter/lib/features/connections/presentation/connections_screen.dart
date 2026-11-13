@@ -193,6 +193,15 @@ class _Header extends StatelessWidget {
             ),
           ),
           _IconAction(
+            icon: Icons.sticky_note_2_outlined,
+            tooltip: '笔记',
+            onPressed: () {
+              HapticFeedback.selectionClick();
+              context.push('/notes');
+            },
+          ),
+          const SizedBox(width: QxSpace.s),
+          _IconAction(
             icon: Icons.receipt_long_outlined,
             tooltip: '运行日志',
             onPressed: () {

@@ -1,0 +1,584 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../../core/qx_log.dart';
+import '../../../data/notes/notes_store.dart';
+import '../../../data/notes/sha256.dart';
+import '../../../data/server/qx_server_config.dart';
+import '../../../data/server/sync_client.dart';
+import '../../server/application/server_fleet_controller.dart';
+
+/// 同步客户端 provider(与 fleet 的 QxServerClient 分开:凭据走 query,超时更宽)。
+final syncClientProvider = Provider<SyncClient>((ref) {
+  final client = SyncClient();
+  ref.onDispose(client.dispose);
+  return client;
+});
+
+/// 笔记同步状态。
+class NotesState {
+  const NotesState({
+    this.loading = false,
+    this.syncing = false,
+    this.error,
+    this.lastSyncAt,
+    this.boundServer = false,
+  });
+
+  /// 首次装载(全量拉取)中。
+  final bool loading;
+
+  /// 增量同步/排空中(列表角标)。
+  final bool syncing;
+  final String? error;
+  final DateTime? lastSyncAt;
+
+  /// 已绑定完整的服务端配置(笔记功能的前提)。
+  final bool boundServer;
+
+  NotesState copyWith({
+    bool? loading,
+    bool? syncing,
+    String? error,
+    bool clearError = false,
+    DateTime? lastSyncAt,
+    bool? boundServer,
+  }) =>
+      NotesState(
+        loading: loading ?? this.loading,
+        syncing: syncing ?? this.syncing,
+        error: clearError ? null : (error ?? this.error),
+        lastSyncAt: lastSyncAt ?? this.lastSyncAt,
+        boundServer: boundServer ?? this.boundServer,
+      );
+}
+
+/// 笔记同步引擎(端到端唯一入口,UI 只跟它说话)。
+///
+/// 循环:
+/// - 本地编辑 → upsert(dirty) → 入队 → kickFlush;
+/// - 定时/手动 [sync] → 排空 outbox → 拉增量(逐批到批次不满为止);
+/// - 排空遇 409 → 冲突收敛(见 [_resolveConflict])。
+///
+/// 冲突策略(**绝不静默丢数据**,notes-analysis §10.4):
+/// 1. 拉服务端现值,与本地基线([NoteEntry.syncedBody])比较;
+/// 2. 服务端正文未动(只动了 meta)→ 以 current.rev 为新 baseRev 重推本地;
+/// 3. 服务端正文已动 → 本地版本**另存为新笔记**(标题加「(本机修改)」,
+///    baseRev=0 全新 id 不会撞 CAS),原条目接受服务器版本;
+/// 4. 重推再遇 409 → 直接走 3(最多重试一次,防风暴)。
+class NotesController extends StateNotifier<NotesState> {
+  NotesController({
+    required this.store,
+    required this.serverStore,
+    required this.client,
+  }) : super(const NotesState());
+
+  final NotesStore store;
+  final QxServerStore serverStore;
+  final SyncClient client;
+
+  Timer? _poll;
+  bool _bootstrapped = false;
+  Completer<void>? _inflight;
+
+  /// 惰性单次引导。**不在构造器里直接跑**:构造器 + [ready] 各触发一次
+  /// 会并发跑两遍 _bootstrap,第二遍的 store.load() 会把第一遍刚拉下来
+  /// 的行冲掉(竞态,单测抓到的真 bug)。
+  late final Future<void> _ready = _bootstrap();
+
+  /// 装载+首次同步完成(测试与需要确定性时序的调用方用)。
+  Future<void> get ready => _ready;
+
+  /// UI 监听:本地投影(含 dirty 条目;排序:本地在编辑的最前,
+  /// 其余按 updatedAt 倒序)。
+  List<NoteEntry> visibleNotes() {
+    final list = store.notes.values
+        .where((n) => !n.deleted)
+        .toList()
+      ..sort((a, b) {
+        if (a.dirty != b.dirty) return a.dirty ? -1 : 1;
+        final at = a.updatedAt > 0 ? a.updatedAt : a.mtimeMs;
+        final bt = b.updatedAt > 0 ? b.updatedAt : b.mtimeMs;
+        return bt.compareTo(at);
+      });
+    return list;
+  }
+
+  Future<void> _bootstrap() async {
+    await store.load();
+    _bootstrapped = true;
+    final config = await serverStore.load();
+    if (config == null) {
+      // 没绑服务器:不轮询,UI 显示引导态。
+      state = state.copyWith(loading: false, boundServer: false);
+      return;
+    }
+    state = state.copyWith(loading: true, boundServer: true);
+    await sync();
+    state = state.copyWith(loading: false);
+    _poll?.cancel();
+    _poll = Timer.periodic(const Duration(seconds: 30), (_) => sync());
+  }
+
+  Future<QxServerConfig?> _config() async {
+    final config = await serverStore.load();
+    return config != null && config.isComplete ? config : null;
+  }
+
+  /// 手动/定时同步:先排空本地待推,再拉增量。并发调用合并成一次。
+  Future<void> sync() {
+    if (!_bootstrapped) return Future.value();
+    final existing = _inflight;
+    if (existing != null) return existing.future;
+    final completer = Completer<void>();
+    _inflight = completer;
+    _doSync().whenComplete(() {
+      _inflight = null;
+      completer.complete();
+    });
+    return completer.future;
+  }
+
+  Future<void> _doSync() async {
+    final config = await _config();
+    if (config == null) return;
+    state = state.copyWith(syncing: true, clearError: true);
+    try {
+      await _flushOutbox(config);
+      await _pull(config);
+      state = state.copyWith(syncing: false, lastSyncAt: DateTime.now());
+    } catch (e) {
+      qxlog.error('notes', 'sync failed: $e');
+      state = state.copyWith(syncing: false, error: '同步失败:$e');
+    }
+  }
+
+  // ── 拉取 ────────────────────────────────────────────────────────
+
+  static const int _batchLimit = 200;
+
+  Future<void> _pull(QxServerConfig config) async {
+    var cursor = store.cursor;
+    var guard = 0;
+    while (guard++ < 50) {
+      final result = await client.fetchChanges(
+        config.server,
+        config.deviceToken,
+        cursor: cursor,
+        limit: _batchLimit,
+      );
+      switch (result) {
+        case ChangesOk():
+          var dirty = false;
+          // 逐行落库;外置正文的条目登记待拉(blob 拉取放循环外,批量省往返)。
+          final external = <String>[];
+          for (final row in result.changes) {
+            if (!row.isNote) continue; // kv 行自滤(notes-analysis §10.5)
+            final applied = await store.applyServerRow(row);
+            if (applied) {
+              dirty = true;
+              if (row.contentExternal) external.add(row.id);
+            }
+          }
+          for (final id in external) {
+            await _fetchExternalBody(config, id);
+          }
+          await store.advanceCursor(result.cursor);
+          cursor = result.cursor;
+          if (dirty) state = state.copyWith(); // 通知 UI
+          if (result.changes.length < _batchLimit) return; // 批次不满=追平
+        case SyncAuthFailed(:final message):
+          state = state.copyWith(syncing: false, error: message);
+          return;
+        case SyncUnreachable(:final message):
+          // 离线队列场景:静默保留 outbox,错误冒泡一次。
+          state = state.copyWith(syncing: false, error: message);
+          return;
+        case SyncBadReply(:final message):
+          state = state.copyWith(syncing: false, error: message);
+          return;
+      }
+    }
+  }
+
+  /// 外置正文拉回 + sha256 校验。失败不炸同步——正文保持外置,下次重试。
+  Future<void> _fetchExternalBody(QxServerConfig config, String id) async {
+    final entry = store.entry(id);
+    if (entry == null || !entry.bodyExternal) return;
+    final hash = entry.contentHash.toLowerCase();
+    if (hash.isEmpty || hash.length != 64) return;
+    final result = await client.fetchBlob(config.server, config.deviceToken, hash);
+    switch (result) {
+      case BlobOk(:final bytes):
+        final actual = sha256Hex(bytes);
+        if (actual != hash) {
+          qxlog.error('notes', 'blob hash mismatch for $id: $actual != $hash');
+          return;
+        }
+        await store.fillExternalBody(
+          id,
+          // allowMalformed:坏字节换 U+FFFD,不让一条损坏正文炸掉列表。
+          body: utf8.decode(bytes, allowMalformed: true),
+          contentHash: hash,
+        );
+        state = state.copyWith(); // 通知 UI
+      case BlobMissing():
+        qxlog.error('notes', 'blob missing for $id ($hash)');
+      case BlobUnreachable(:final message):
+        qxlog.error('notes', 'blob fetch failed for $id: $message');
+    }
+  }
+
+  // ── 本地操作(UI 入口)─────────────────────────────────────────
+
+  /// 新建笔记:本地立即可见 → 入队 → 立即尝试推送。
+  Future<NoteEntry> createNote({String title = '', String body = ''}) async {
+    final id = newNoteId();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final entry = NoteEntry(
+      id: id,
+      title: title,
+      tags: const [],
+      body: body,
+      rev: 0,
+      deleted: false,
+      updatedAt: now,
+      mtimeMs: now,
+      dirty: true,
+    );
+    await store.upsert(entry);
+    await _kick(id, now);
+    return entry;
+  }
+
+  /// 编辑(标题/正文/标签)。本地立即生效并入队;推送节奏交给
+  /// UI 的防抖([flushIdle])与退出兜底([sync])。
+  ///
+  /// 外置正文先拉回再改——否则只改标题会把「正文在服务器」的标记
+  /// 和本地半截状态搅在一起。
+  Future<void> editNote(
+    String id, {
+    String? title,
+    String? body,
+    List<String>? tags,
+  }) async {
+    var entry = store.entry(id);
+    if (entry == null) return;
+    final config = await _config();
+    if (config != null && entry.bodyExternal) {
+      await _fetchExternalBody(config, id);
+      entry = store.entry(id);
+      if (entry == null) return;
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await store.upsert(entry.copyWith(
+      title: title,
+      body: body,
+      tags: tags,
+      // 本地正文成为唯一真相:不再是「正文在 blob」。
+      bodyExternal: body == null ? entry.bodyExternal : false,
+      updatedAt: now,
+      mtimeMs: now,
+      dirty: true,
+    ));
+    await store.enqueue(id, queuedAt: now);
+    state = state.copyWith(); // 通知 UI
+  }
+
+  /// 删除:本地墓碑 → 入队。服务器接受前本地仍存在(dirty+deleted),
+  /// 列表不显示但 409 收敛需要它。
+  Future<void> deleteNote(String id) async {
+    final entry = store.entry(id);
+    if (entry == null) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await store
+        .upsert(entry.copyWith(deleted: true, updatedAt: now, dirty: true));
+    await _kick(id, now);
+  }
+
+  /// 绑定/解绑设备(约定 tag `dev:<deviceId>`)。
+  Future<void> setDeviceTag(String id, String? deviceId) async {
+    final entry = store.entry(id);
+    if (entry == null) return;
+    final tags = entry.tags.where((t) => !t.startsWith('dev:')).toList();
+    if (deviceId != null && deviceId.isNotEmpty) tags.add('dev:$deviceId');
+    await editNote(id, tags: tags);
+  }
+
+  /// UI 防抖回调(停止输入 1.5s)。
+  Future<void> flushIdle() => sync();
+
+  Future<void> _kick(String id, int queuedAt) async {
+    await store.enqueue(id, queuedAt: queuedAt);
+    state = state.copyWith(); // 通知 UI
+    unawaited(sync());
+  }
+
+  // ── 排空 outbox ────────────────────────────────────────────────
+
+  /// 推送一条笔记(含 BUG-1 防御):正文 UTF-8 超 [kNoteInlineMaxBytes]
+  /// 时先 `PUT /api/sync/blobs/{sha256}` 上传,再发带 contentHash 的小
+  /// body——**绝不向 PUT /api/notes/{id} 发 >256KiB body**(会卡死
+  /// 整个 qx-server,notes-analyst 2/2 复现)。
+  ///
+  /// 返回 putNote 结果;blob 上传失败时原样转成对应失败结果。
+  Future<NotePutResult> _putEntry(
+    QxServerConfig config,
+    NoteEntry entry, {
+    required int baseRev,
+    String? id,
+    String? title,
+    bool? deleted,
+  }) async {
+    final putId = id ?? entry.id;
+    final putTitle = title ?? entry.title;
+    final putDeleted = deleted ?? entry.deleted;
+    var contentHash = '';
+    String? inlineBody;
+    if (!putDeleted) {
+      final bytes = utf8.encode(entry.body);
+      if (bytes.length > kNoteInlineMaxBytes) {
+        final hash = sha256Hex(bytes);
+        final up = await client.putBlob(
+            config.server, config.deviceToken, hash, bytes);
+        switch (up) {
+          case BlobPutOk():
+            contentHash = hash;
+          case BlobPutRejected(:final message):
+            return NotePutRejected('大笔记正文上传失败:$message');
+          case BlobPutUnreachable(:final message):
+            return NotePutUnreachable(message);
+        }
+      } else {
+        inlineBody = entry.body;
+      }
+    }
+    return client.putNote(
+      config.server,
+      config.deviceToken,
+      NotePut(
+        id: putId,
+        baseRev: baseRev,
+        title: putTitle,
+        tags: entry.tags,
+        body: inlineBody,
+        contentHash: contentHash,
+        deleted: putDeleted,
+        mtimeMs: entry.mtimeMs,
+      ),
+    );
+  }
+
+  Future<void> _flushOutbox(QxServerConfig config) async {
+    var guard = 0;
+    while (store.outbox.isNotEmpty && guard++ < 100) {
+      final head = store.outbox.first;
+      final entry = store.entry(head.id);
+      if (entry == null) {
+        // 指向已不存在的条目(不应发生):出队防卡死。
+        await store.dequeue(head.id, queuedAt: head.queuedAt);
+        continue;
+      }
+      final result = await _putEntry(
+        config,
+        entry,
+        // dirty 条目的 rev=基线 rev(上次同步点)
+        baseRev: entry.rev,
+      );
+      switch (result) {
+        case NotePutOk(:final rev, :final updatedAt):
+          // 外置推送成功时把指纹也记进基线(后续冲突比对不再二次上传)。
+          final pushedExternal = !entry.deleted &&
+              utf8.encode(entry.body).length > kNoteInlineMaxBytes;
+          await store.markSynced(
+            entry.id,
+            rev: rev,
+            updatedAt: updatedAt,
+            body: entry.deleted ? '' : entry.body,
+            contentHash: pushedExternal ? sha256Hex(utf8.encode(entry.body)) : null,
+          );
+          await store.dequeue(head.id, queuedAt: head.queuedAt);
+          state = state.copyWith(); // 通知 UI
+        case NotePutConflict(:final current):
+          final resolved = await _resolveConflict(config, entry, current);
+          if (resolved) {
+            await store.dequeue(head.id, queuedAt: head.queuedAt);
+          } else {
+            return; // 收敛失败:保留队列,等下次 sync
+          }
+        case NotePutRejected(:final message):
+          // 服务器明确拒绝(凭据失效/形状非法):不能出队也不能空转,
+          // 冒泡给 UI,重新配对后手动同步再试。
+          state = state.copyWith(syncing: false, error: '推送到服务器被拒:$message');
+          return;
+        case NotePutUnreachable(:final message):
+          // 断网:保留 outbox 下次再试(核心离线场景)。
+          state = state.copyWith(syncing: false, error: message);
+          return;
+      }
+    }
+  }
+
+  /// 409 冲突收敛(策略见类注释)。返回 true=本地已收敛(出队),
+  /// false=收敛失败(保留队列)。
+  Future<bool> _resolveConflict(
+    QxServerConfig config,
+    NoteEntry local,
+    ConflictCurrent current,
+  ) async {
+    // 1) 拉服务端现值:先从增量找,找不到就倒回全量再找一次。
+    final serverRow = await _findServerRow(config, local.id);
+    if (serverRow == null) {
+      state = state.copyWith(
+          error: '笔记「${local.title}」冲突,但拿不到服务器版本,已保留本地修改。');
+      return false;
+    }
+    final ourBaseBody = local.syncedBody;
+    // 服务端现值:内联取 content;外置行用 contentHash 与本地基线指纹比对
+    // (外置没拉回时基线是空串,直接比文本会误判「服务端已改」)。
+    var serverBody = serverRow.deleted ? '' : (serverRow.content ?? '');
+    var serverExternalUnchanged = false;
+    if (!serverRow.deleted &&
+        serverRow.content == null &&
+        serverRow.contentHash.isNotEmpty) {
+      serverExternalUnchanged =
+          sha256Hex(utf8.encode(ourBaseBody)) == serverRow.contentHash;
+      serverBody = serverExternalUnchanged ? ourBaseBody : '(外置正文)';
+    }
+    // 外置正文没拉回来时,基线是空串≠服务端内联正文,会被判「服务端已改」——
+    // 保守方向(宁复制不覆盖),但先试一下直接按 current.rev 重推,
+    // 服务端只是改了 meta 时这条路就够。
+    final serverTextChanged = serverBody != ourBaseBody;
+
+    // 2) 服务端正文未动 → 以 current.rev 重推本地。
+    if (!serverTextChanged) {
+      final retryResult = await _putEntry(
+        config,
+        local,
+        baseRev: current.rev,
+      );
+      if (retryResult is NotePutOk) {
+        await store.markSynced(
+          local.id,
+          rev: retryResult.rev,
+          updatedAt: retryResult.updatedAt,
+          body: local.deleted ? '' : local.body,
+        );
+        return true;
+      }
+      // 重推仍冲突 → 落到分支 3(另存副本)。
+    }
+
+    // 3) 服务端正文已动 → 本地版本另存为新笔记(baseRev=0,全新 id)。
+    //    本地正文为空(外置没拉回)时副本无意义,直接接受服务器版。
+    final localBodyEmpty = local.bodyExternal && local.body.isEmpty;
+    final suffix = local.deleted ? '(本机删除未生效)' : '(本机修改)';
+    if (localBodyEmpty) {
+      // 本地没有可保的正文(外置没拉回),直接采用服务器版。
+      await store.applyServerRow(serverRow, force: true);
+      state = state.copyWith(
+          error: '笔记「${local.title}」两端都有改动,已采用服务器版本。');
+      return true;
+    }
+    final dupId = newNoteId();
+    final dupTitle = '${local.title.isEmpty ? '未命名' : local.title}$suffix';
+    final dupResult = await _putEntry(
+      config,
+      local,
+      baseRev: 0,
+      id: dupId,
+      title: dupTitle,
+      deleted: false, // 副本永远是存活笔记(墓碑不复制)
+    );
+    if (dupResult is! NotePutOk) {
+      state = state.copyWith(
+          error: '笔记「${local.title}」冲突,且副本保存失败,本地修改已保留,请稍后重试。');
+      return false;
+    }
+    // 原条目让位给服务器版本(本地修改已另存为副本,force 跳过 dirty 守卫);
+    // 副本落库(即使本地想删也存成存活副本)。
+    await store.applyServerRow(serverRow, force: true);
+    await store.upsert(NoteEntry(
+      id: dupId,
+      title: dupTitle,
+      tags: local.tags,
+      body: local.body,
+      rev: dupResult.rev,
+      deleted: false,
+      updatedAt: dupResult.updatedAt,
+      mtimeMs: local.mtimeMs,
+      dirty: false,
+    ));
+    state = state.copyWith(
+        error: '笔记「${local.title}」两端都有改动,你的版本已保存为新笔记。');
+    return true;
+  }
+
+  /// 在增量里找某笔记的服务端行;找不到→倒回 cursor 全量再找一次。
+  Future<SyncChange?> _findServerRow(QxServerConfig config, String id) async {
+    Future<SyncChange?> scan(int from) async {
+      var c = from;
+      var guard = 0;
+      while (guard++ < 100) {
+        final result = await client.fetchChanges(
+          config.server,
+          config.deviceToken,
+          cursor: c,
+          limit: _batchLimit,
+        );
+        if (result is! ChangesOk) return null;
+        for (final row in result.changes) {
+          if (row.isNote && row.id == id) return row;
+        }
+        c = result.cursor;
+        if (result.changes.length < _batchLimit) return null;
+      }
+      return null;
+    }
+
+    final found = await scan(store.cursor);
+    if (found == null && store.cursor > 0) {
+      await store.rewindCursor();
+      return scan(0);
+    }
+    return found;
+  }
+
+  /// 换绑/清除服务器时调用:本地缓存与队列全部作废。
+  Future<void> resetForServerChange() async {
+    _poll?.cancel();
+    await store.clearAll();
+    state = const NotesState();
+    await _bootstrap();
+  }
+
+  /// UI 直接判断「有没有服务器」用(列表引导态/FAB)。
+  bool get hasServer => state.boundServer;
+
+  @override
+  void dispose() {
+    _poll?.cancel();
+    super.dispose();
+  }
+}
+
+/// 笔记同步控制器 provider。
+final notesControllerProvider =
+    StateNotifierProvider<NotesController, NotesState>((ref) {
+  return NotesController(
+    store: ref.watch(notesStoreProvider),
+    serverStore: ref.watch(serverStoreProvider),
+    client: ref.watch(syncClientProvider),
+  );
+});
+
+/// NotesStore provider(与 ConnectionsStore 同风格:无参构造,内部懒加载 prefs)。
+final notesStoreProvider = Provider<NotesStore>((ref) => NotesStore());
+
+/// 列表投影 provider(监听控制器状态变化重算排序)。
+final visibleNotesProvider = Provider<List<NoteEntry>>((ref) {
+  ref.watch(notesControllerProvider);
+  return ref.watch(notesControllerProvider.notifier).visibleNotes();
+});

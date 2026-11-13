@@ -7,6 +7,8 @@ import '../features/connections/application/connections_controller.dart';
 import '../features/connections/presentation/connections_screen.dart';
 import '../features/dsh/presentation/dsh_page.dart';
 import '../features/logs/presentation/logs_screen.dart';
+import '../features/notes/presentation/note_editor_page.dart';
+import '../features/notes/presentation/notes_screen.dart';
 import '../features/server/application/server_fleet_controller.dart';
 import '../data/store/connection_store.dart';
 import 'theme/qx_theme.dart';
@@ -71,6 +73,19 @@ final _router = GoRouter(
     GoRoute(
       path: '/logs',
       builder: (context, state) => const LogsScreen(),
+    ),
+    // 笔记(R4):列表 + 编辑。编辑页嵌套在列表下——与 DSH 同理,
+    // 返回键弹回列表而不是退出 App。
+    GoRoute(
+      path: '/notes',
+      builder: (context, state) => const NotesScreen(),
+      routes: [
+        GoRoute(
+          path: 'edit/:noteId',
+          builder: (context, state) =>
+              NoteEditorPage(noteId: state.pathParameters['noteId'] ?? ''),
+        ),
+      ],
     ),
   ],
 );

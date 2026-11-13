@@ -1,0 +1,495 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:http/http.dart' as http;
+
+import '../../core/qx_log.dart';
+
+/// qx-server 同步数据面(R4)客户端。
+///
+/// 协议权威:`src-tauri/crates/qx-server/src/web.rs:125-139` 与
+/// `.local/plan/notes-analysis.md` §10.2/§10.3。路由注意:
+/// - 笔记 PUT 是 **`/api/notes/{id}`**(没有 /sync 前缀,web.rs:127);
+/// - changes 与 blobs 挂在 `/api/sync/` 下;
+/// - 鉴权统一走 query `?token=<deviceToken>`(sync_subject web.rs:448-466:
+///   device_auth 接受 cookie 或 query;Bearer 路径会把设备写误记成实例,
+///   所以设备凭据刻意不用 Bearer)。
+class SyncRoutes {
+  static const String changes = '/api/sync/changes';
+  static const String notePutPrefix = '/api/notes/';
+  static const String blobPrefix = '/api/sync/blobs/';
+}
+
+/// 服务端单条变更(`change_json`,web.rs:516-550)。
+///
+/// note 与 kv 共用行结构,客户端按 [isNote] 自滤——服务端 v1 没有
+/// namespace 过滤(notes-analysis §10.5),kv 行照收但丢弃。
+class SyncChange {
+  const SyncChange({
+    required this.cursor,
+    required this.kind,
+    required this.id,
+    required this.rev,
+    required this.deleted,
+    required this.updatedAt,
+    this.title = '',
+    this.tags = const [],
+    this.mtimeMs = 0,
+    this.size = 0,
+    this.contentHash = '',
+    this.content,
+    this.namespace = '',
+    this.key = '',
+  });
+
+  final int cursor;
+  final String kind;
+
+  /// note 行 = 笔记 id;kv 行为空(键在 [key])。
+  final String id;
+  final int rev;
+  final bool deleted;
+  final int updatedAt;
+  final String title;
+  final List<String> tags;
+  final int mtimeMs;
+  final int size;
+  final String contentHash;
+
+  /// 正文内联(≤256KiB 且未删除);超限/墓碑为 null,走 blob。
+  final String? content;
+  final String namespace;
+  final String key;
+
+  bool get isNote => kind == 'note';
+
+  /// 正文是否外置(须 GET /api/sync/blobs/{contentHash})。
+  bool get contentExternal =>
+      !deleted && content == null && contentHash.isNotEmpty;
+
+  factory SyncChange.fromJson(Map<String, Object?> json) {
+    final tagsRaw = json['tags'];
+    return SyncChange(
+      cursor: (json['cursor'] as num?)?.toInt() ?? 0,
+      kind: (json['kind'] as String?) ?? '',
+      id: (json['id'] as String?) ?? '',
+      rev: (json['rev'] as num?)?.toInt() ?? 0,
+      deleted: json['deleted'] == true,
+      updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
+      title: (json['title'] as String?) ?? '',
+      tags: [
+        if (tagsRaw is List)
+          for (final t in tagsRaw)
+            if (t is String) t,
+      ],
+      mtimeMs: (json['mtimeMs'] as num?)?.toInt() ?? 0,
+      size: (json['size'] as num?)?.toInt() ?? 0,
+      contentHash: (json['contentHash'] as String?) ?? '',
+      content: json['content'] as String?,
+      namespace: (json['namespace'] as String?) ?? '',
+      key: (json['key'] as String?) ?? '',
+    );
+  }
+}
+
+/// 宽松 JSON 解析:失败/非对象返回 null(响应体可能是 HTML 错误页)。
+Map<String, Object?>? _tryDecodeJson(String raw) {
+  try {
+    final v = jsonDecode(raw);
+    if (v is Map<String, Object?>) return v;
+    if (v is Map) return v.cast<String, Object?>();
+    return null;
+  } on FormatException {
+    return null;
+  }
+}
+
+/// 解析 `GET /api/sync/changes` 响应体 `{cursor, changes:[…]}`。
+///
+/// 纯函数(可单测);形状不对抛 [FormatException]——那说明对面不是
+/// qx-server 或版本不兼容。坏条目跳过,不炸整批。
+/// 返回 `(nextCursor, changes)`。
+(int, List<SyncChange>) parseChangesBody(String body) {
+  final decoded = _tryDecodeJson(body);
+  if (decoded == null) {
+    throw const FormatException('changes 响应不是 JSON 对象');
+  }
+  final cursor = (decoded['cursor'] as num?)?.toInt();
+  final items = decoded['changes'];
+  if (cursor == null || items is! List) {
+    throw const FormatException('changes 响应缺 cursor/changes');
+  }
+  final changes = <SyncChange>[];
+  for (final item in items) {
+    if (item is! Map) continue;
+    final change = SyncChange.fromJson(item.cast<String, Object?>());
+    if (change.kind.isNotEmpty) changes.add(change);
+  }
+  return (cursor, changes);
+}
+
+/// 服务端内联正文阈值(SYNC_INLINE_MAX=256KiB,web.rs:30 附近常量)。
+///
+/// ⚠ BUG-1(notes-analyst 2/2 复现):向 PUT /api/notes/{id} 发
+/// >256KiB 的 body 会**卡死整个 qx-server**,只能 restart。
+/// 客户端铁律:正文超过这个阈值时,必须先
+/// `PUT /api/sync/blobs/{sha256}`(见 [SyncClient.putBlob]),
+/// 再发带 [NotePut.contentHash] 的小 body(content 留空)。
+const int kNoteInlineMaxBytes = 256 * 1024;
+
+/// `PUT /api/notes/{id}` 请求体(web.rs:566-575,字段名 `body` 不是 content)。
+///
+/// 二选一不变量:[body] 内联(≤[kNoteInlineMaxBytes])**或**
+/// [contentHash] 非空指向已上传的 blob——绝不两者同时,也绝不
+/// 发 >256KiB 的 body(BUG-1)。
+class NotePut {
+  const NotePut({
+    required this.id,
+    required this.baseRev,
+    required this.title,
+    this.body,
+    this.contentHash = '',
+    this.tags = const [],
+    this.deleted = false,
+    required this.mtimeMs,
+  });
+
+  final String id;
+  final int baseRev;
+  final String title;
+  final List<String> tags;
+
+  /// 内联正文;外置(contentHash 非空)时为 null。
+  final String? body;
+
+  /// 外置正文指纹(hex;非空 ⇒ [body] 为 null)。
+  final String contentHash;
+  final bool deleted;
+  final int mtimeMs;
+
+  Map<String, Object?> toJson() => {
+        'baseRev': baseRev,
+        'title': title,
+        'tags': tags,
+        if (contentHash.isNotEmpty) 'contentHash': contentHash else
+          'body': body ?? '',
+        'deleted': deleted,
+        'mtimeMs': mtimeMs,
+      };
+}
+
+/// `PUT /api/notes/{id}` 的 CAS 冲突信息(409,web.rs:618-629)。
+class ConflictCurrent {
+  const ConflictCurrent({
+    required this.rev,
+    required this.updatedAt,
+    required this.contentHash,
+  });
+
+  final int rev;
+  final int updatedAt;
+  final String contentHash;
+}
+
+/// 拉取结果。
+sealed class ChangesResult {
+  const ChangesResult();
+}
+
+final class ChangesOk extends ChangesResult {
+  const ChangesOk(this.cursor, this.changes);
+  final int cursor;
+  final List<SyncChange> changes;
+}
+
+final class SyncAuthFailed extends ChangesResult {
+  const SyncAuthFailed(this.message);
+  final String message;
+}
+
+final class SyncUnreachable extends ChangesResult {
+  const SyncUnreachable(this.message);
+  final String message;
+}
+
+final class SyncBadReply extends ChangesResult {
+  const SyncBadReply(this.message);
+  final String message;
+}
+
+/// 笔记写入结果(CAS)。
+sealed class NotePutResult {
+  const NotePutResult();
+}
+
+final class NotePutOk extends NotePutResult {
+  const NotePutOk({required this.rev, required this.updatedAt});
+  final int rev;
+  final int updatedAt;
+}
+
+final class NotePutConflict extends NotePutResult {
+  const NotePutConflict(this.current);
+  final ConflictCurrent current;
+}
+
+/// 服务器明确拒绝(401/403 凭据、400 形状非法等)。**不是冲突**,本地数据保留。
+final class NotePutRejected extends NotePutResult {
+  const NotePutRejected(this.message);
+  final String message;
+}
+
+final class NotePutUnreachable extends NotePutResult {
+  const NotePutUnreachable(this.message);
+  final String message;
+}
+
+/// blob 拉取结果。
+sealed class BlobResult {
+  const BlobResult();
+}
+
+final class BlobOk extends BlobResult {
+  const BlobOk(this.bytes);
+  final Uint8List bytes;
+}
+
+/// 404:服务端没有这个指纹(≤256KiB 的笔记不镜像 blob)。
+final class BlobMissing extends BlobResult {
+  const BlobMissing();
+}
+
+final class BlobUnreachable extends BlobResult {
+  const BlobUnreachable(this.message);
+  final String message;
+}
+
+/// blob 上传结果(BUG-1 大正文通道)。
+sealed class BlobPutResult {
+  const BlobPutResult();
+}
+
+final class BlobPutOk extends BlobPutResult {
+  const BlobPutOk();
+}
+
+final class BlobPutRejected extends BlobPutResult {
+  const BlobPutRejected(this.message);
+  final String message;
+}
+
+final class BlobPutUnreachable extends BlobPutResult {
+  const BlobPutUnreachable(this.message);
+  final String message;
+}
+
+/// qx-server 同步 HTTP 客户端。
+///
+/// 只含 changes / note PUT / blob GET 三条路由,与
+/// [QxServerClient](配对/fleet)分开:凭据语义不同(设备 token 走 query,
+/// 不需要 cookie jar),超时也更宽(一次拉 200 条笔记正文,公网链路慢)。
+class SyncClient {
+  SyncClient({http.Client? client}) : _client = client ?? http.Client();
+
+  final http.Client _client;
+
+  static const Duration _timeout = Duration(seconds: 15);
+
+  void dispose() => _client.close();
+
+  Map<String, String> get _headers => const {
+        'Accept': 'application/json',
+        'User-Agent': 'QianxunMobile (Flutter)',
+      };
+
+  Uri _uri(String server, String path, String token,
+      [Map<String, String>? query]) {
+    final base = Uri.parse(server);
+    return base.replace(
+      path: '${base.path}$path',
+      queryParameters: {...?query, 'token': token},
+    );
+  }
+
+  /// 增量拉取。`cursor` 传上次消费值(首次 0);`limit` 服务端 clamp 1-500。
+  Future<ChangesResult> fetchChanges(
+    String server,
+    String token, {
+    int cursor = 0,
+    int limit = 200,
+  }) async {
+    final uri = _uri(server, SyncRoutes.changes, token, {
+      'cursor': '$cursor',
+      'limit': '$limit',
+    });
+    qxlog.debug('sync', 'GET $uri');
+    try {
+      final res = await _client.get(uri, headers: _headers).timeout(_timeout);
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        try {
+          final (next, changes) = parseChangesBody(res.body);
+          return ChangesOk(next, changes);
+        } on FormatException catch (e) {
+          return SyncBadReply('服务器响应不认识:${e.message}');
+        }
+      }
+      if (res.statusCode == 401 || res.statusCode == 403) {
+        return const SyncAuthFailed('设备凭据无效,请重新扫码配对。');
+      }
+      return SyncUnreachable(_statusText(res.statusCode, res.body));
+    } on TimeoutException {
+      return const SyncUnreachable('连接服务器超时(公网链路可能拥塞)。');
+    } on SocketException catch (e) {
+      return SyncUnreachable('无法连接服务器(${e.osError?.message ?? e.message})。');
+    } on http.ClientException catch (e) {
+      return SyncUnreachable('网络错误:${e.message}');
+    }
+  }
+
+  /// CAS 写笔记。200 `{rev,updatedAt}` / 409 `{error:"conflict",current:…}` /
+  /// 401/403/400 rejected。
+  ///
+  /// ⚠ 调用方(NotesController)必须保证外置正文已先 [putBlob] 上传,
+  /// 且 [NotePut] 满足「内联 body ≤[kNoteInlineMaxBytes] 或 contentHash 外置」
+  /// 二选一——这里只做传输,不做大小防御(>256KiB body 会卡死服务端,
+  /// BUG-1,notes-analyst 2/2 复现)。
+  Future<NotePutResult> putNote(
+    String server,
+    String token,
+    NotePut note,
+  ) async {
+    final uri = _uri(server, '${SyncRoutes.notePutPrefix}${note.id}', token);
+    qxlog.debug('sync', 'PUT /api/notes/${note.id}');
+    try {
+      final res = await _client
+          .put(uri,
+              headers: {..._headers, 'Content-Type': 'application/json'},
+              // 必须 jsonEncode——Map body 会撞 Request.bodyFields=(见
+              // qx_server_client.dart _post 的教训)。
+              body: jsonEncode(note.toJson()))
+          .timeout(_timeout);
+      final body = _tryDecodeJson(res.body);
+      if (body == null) {
+        return NotePutRejected(_statusText(res.statusCode, res.body));
+      }
+      final rev = (body['rev'] as num?)?.toInt();
+      if (res.statusCode >= 200 &&
+          res.statusCode < 300 &&
+          rev != null) {
+        return NotePutOk(
+          rev: rev,
+          updatedAt: (body['updatedAt'] as num?)?.toInt() ?? 0,
+        );
+      }
+      // 409:current:{rev,updatedAt,contentHash}
+      final current = body['current'];
+      if (current is Map) {
+        final c = current.cast<String, Object?>();
+        final currentRev = (c['rev'] as num?)?.toInt();
+        if (currentRev != null) {
+          return NotePutConflict(ConflictCurrent(
+            rev: currentRev,
+            updatedAt: (c['updatedAt'] as num?)?.toInt() ?? 0,
+            contentHash: (c['contentHash'] as String?) ?? '',
+          ));
+        }
+      }
+      return NotePutRejected(
+          _errorText(body) ?? _statusText(res.statusCode, res.body));
+    } on TimeoutException {
+      return const NotePutUnreachable('连接服务器超时(公网链路可能拥塞)。');
+    } on SocketException catch (e) {
+      return NotePutUnreachable('无法连接服务器(${e.osError?.message ?? e.message})。');
+    } on http.ClientException catch (e) {
+      return NotePutUnreachable('网络错误:${e.message}');
+    }
+  }
+
+  /// 取外置正文。返回 bytes,由调用方校验 sha256 == contentHash。
+  Future<BlobResult> fetchBlob(
+      String server, String token, String sha256) async {
+    // 大小写都当合法输入收(测试/旧数据可能给大写),但 URL 统一小写。
+    final hash = sha256.toLowerCase();
+    final ok = hash.length == 64 &&
+        hash.codeUnits.every((c) =>
+            (c >= 0x30 && c <= 0x39) ||
+            (c >= 0x61 && c <= 0x66) ||
+            (c >= 0x41 && c <= 0x46));
+    if (!ok) {
+      return const BlobUnreachable('blob 指纹不是合法 sha256。');
+    }
+    final uri = _uri(server, '${SyncRoutes.blobPrefix}$hash', token);
+    qxlog.debug('sync', 'GET blob $hash');
+    try {
+      final res = await _client.get(uri, headers: _headers).timeout(_timeout);
+      if (res.statusCode == 200) return BlobOk(res.bodyBytes);
+      if (res.statusCode == 404) return const BlobMissing();
+      return BlobUnreachable(_statusText(res.statusCode, res.body));
+    } on TimeoutException {
+      return const BlobUnreachable('连接服务器超时(公网链路可能拥塞)。');
+    } on SocketException catch (e) {
+      return BlobUnreachable('无法连接服务器(${e.osError?.message ?? e.message})。');
+    } on http.ClientException catch (e) {
+      return BlobUnreachable('网络错误:${e.message}');
+    }
+  }
+
+  /// 上传外置正文(BUG-1 的写通道):raw bytes、octet-stream、幂等
+  /// (同指纹重复 PUT 返回同一 {ok:true})。指纹 hex 大写输入统一转小写。
+  Future<BlobPutResult> putBlob(
+    String server,
+    String token,
+    String sha256,
+    Uint8List bytes,
+  ) async {
+    final hash = sha256.toLowerCase();
+    final ok = hash.length == 64 &&
+        hash.codeUnits.every((c) =>
+            (c >= 0x30 && c <= 0x39) ||
+            (c >= 0x61 && c <= 0x66) ||
+            (c >= 0x41 && c <= 0x46));
+    if (!ok) {
+      return const BlobPutRejected('blob 指纹不是合法 sha256。');
+    }
+    final uri = _uri(server, '${SyncRoutes.blobPrefix}$hash', token);
+    qxlog.debug('sync', 'PUT blob $hash (${bytes.length}B)');
+    try {
+      final res = await _client
+          .put(uri,
+              headers: const {
+                'Content-Type': 'application/octet-stream',
+              },
+              body: bytes)
+          .timeout(_timeout);
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        return const BlobPutOk();
+      }
+      if (res.statusCode == 401 || res.statusCode == 403) {
+        return const BlobPutRejected('设备凭据无效,请重新扫码配对。');
+      }
+      return BlobPutRejected(_statusText(res.statusCode, res.body));
+    } on TimeoutException {
+      return const BlobPutUnreachable('连接服务器超时(公网链路可能拥塞)。');
+    } on SocketException catch (e) {
+      return BlobPutUnreachable(
+          '无法连接服务器(${e.osError?.message ?? e.message})。');
+    } on http.ClientException catch (e) {
+      return BlobPutUnreachable('网络错误:${e.message}');
+    }
+  }
+
+  static String? _errorText(Map<String, Object?> json) {
+    final error = json['error'];
+    if (error is String && error.isNotEmpty) return error;
+    final message = json['message'];
+    if (message is String && message.isNotEmpty) return message;
+    return null;
+  }
+
+  static String _statusText(int status, String body) {
+    final clip = body.length > 120 ? '${body.substring(0, 120)}…' : body;
+    return '服务器返回 $status:$clip';
+  }
+}
