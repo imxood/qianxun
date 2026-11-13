@@ -11,9 +11,9 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::crypto;
-use crate::db::{Db, InstanceRow};
+use crate::db::{Db, InstanceRow, MailError};
 use crate::governance::{GovConfig, Governance};
-use crate::protocol::{Frame, InstanceMeta, Role};
+use crate::protocol::{Frame, InstanceMeta, MailItem, Role};
 use crate::transport::TunnelChannels;
 
 /// 隧道侧最长静默（心跳 20s，60s 未见任何帧即判定断线）。
@@ -219,6 +219,73 @@ impl Hub {
         self.notify_pair_granted(&device_id, name);
         Ok((device_id, token))
     }
+
+    /// 投递一封信（R5 信箱入口）：先落 outbox（校验/容量/写入在 db 层原子完成），
+    /// 目标在线则即时 push 并标记已投递；离线静默暂存，等目标上线 boxed。
+    /// 返回信件 id（错误转 Error 帧的 code 由会话循环处理）。
+    pub fn mail_send(
+        &self,
+        from: &str,
+        to: &str,
+        kind: &str,
+        payload: &serde_json::Value,
+    ) -> Result<String, MailError> {
+        // 栅栏在写库前就拉起：序列化文本长度即入库长度（容量口径一致）。
+        let text = payload.to_string();
+        let id = self.db.mail_send(from, to, kind, &text)?;
+        if let Some(item) = self.mail_try_push(&id, from, to, kind, payload) {
+            self.db.mail_mark_delivered(&[item.id]);
+        }
+        Ok(id)
+    }
+
+    /// 在线即推：目标连接的控制队列 `try_send` 一帧 MailPush。队列满/掉线都
+    /// 返回 None——那封信留在 outbox 里，靠下次上线的 boxed 重投兜底。
+    fn mail_try_push(
+        &self,
+        id: &str,
+        from: &str,
+        to: &str,
+        kind: &str,
+        payload: &serde_json::Value,
+    ) -> Option<MailItem> {
+        let frame = Frame::MailPush {
+            id: id.to_owned(),
+            from: from.to_owned(),
+            kind: kind.to_owned(),
+            payload: payload.clone(),
+        };
+        let inner = self.inner.lock().expect("hub 锁");
+        inner
+            .online
+            .get(to)?
+            .ctrl
+            .try_send(frame)
+            .ok()
+            .map(|_| MailItem {
+                id: id.to_owned(),
+                from: from.to_owned(),
+                kind: kind.to_owned(),
+                payload: payload.clone(),
+                created_at: crate::db::unix_now(),
+            })
+    }
+
+    /// 上线投递：把目标全部未 ack 存量信以一帧 boxed 发出，并标记已投递。
+    /// 无信时不发帧。返回投出的件数（测试断言用）。
+    async fn deliver_mailbox(&self, to: &str, ctrl: &mpsc::Sender<Frame>) -> usize {
+        let items = self.db.mail_unacked(to);
+        if items.is_empty() {
+            return 0;
+        }
+        let count = items.len();
+        let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
+        let frame = Frame::MailBoxed { items };
+        if ctrl.send(frame).await.is_ok() {
+            self.db.mail_mark_delivered(&ids);
+        }
+        count
+    }
 }
 
 /// 实例会话：hello 校验 → 注册 → 控制帧/数据流循环 → 断线或被抢占退出。
@@ -305,9 +372,13 @@ pub async fn run_instance_session(hub: Arc<Hub>, channels: TunnelChannels) {
             features: vec![
                 crate::protocol::features::FLEET.into(),
                 crate::protocol::features::SYNC.into(),
+                crate::protocol::features::MAILBOX.into(),
             ],
         })
         .await;
+
+    // 上线投递：把欠着未 ack 的存量信一次 boxed 交付（at-least-once 的第一半）。
+    hub.deliver_mailbox(&id, &ctrl_tx).await;
 
     // 3) 会话循环。
     //
@@ -364,6 +435,34 @@ pub async fn run_instance_session(hub: Arc<Hub>, channels: TunnelChannels) {
                     }
                     Frame::FleetGet => {
                         let _ = ctrl_tx.send(Frame::FleetSnapshot { instances: hub.fleet() }).await;
+                    }
+                    Frame::MailSend { to, kind, payload } => {
+                        if let Err(cause) = hub.mail_send(&id, &to, &kind, &payload) {
+                            let message = match &cause {
+                                MailError::UnknownTarget => {
+                                    Some(format!("目标实例 {to} 不在预置表"))
+                                }
+                                MailError::Full => {
+                                    Some(format!("目标 {to} 的未 ack 信件已达上限"))
+                                }
+                                MailError::PayloadTooLarge => Some(format!(
+                                    "payload 超过 {} 字节上限；大件请走 blob",
+                                    crate::db::MAIL_PAYLOAD_MAX
+                                )),
+                                MailError::Db(detail) => Some(detail.clone()),
+                            };
+                            let _ = ctrl_tx
+                                .send(Frame::Error {
+                                    code: cause.error_code().to_owned(),
+                                    message,
+                                })
+                                .await;
+                        }
+                        // 成功静默：在线方已收到 push，发送方无须确认帧。
+                    }
+                    Frame::MailAck { ids } => {
+                        // 静默成功：只写 acked_at，无回帧（docs/19 §4 克制原则）。
+                        hub.db().mail_ack(&ids);
                     }
                     // 其余帧（device 侧/未用）忽略：向前兼容。
                     _ => {}

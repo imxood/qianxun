@@ -1415,3 +1415,194 @@ async fn request_with_session(
         .to_bytes();
     (status, headers, bytes)
 }
+
+// ---- R5 信箱（mail.*）----
+
+/// 等 Welcome 并丢弃之前的帧，返回 welcome.features（信箱测试要确认 mailbox 在列）。
+async fn wait_welcome(instance: &mut FakeInstance) -> Vec<String> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match instance.ctrl_rx.recv().await {
+                Some(Frame::Welcome { features, .. }) => return features,
+                Some(_) => continue,
+                None => panic!("隧道断开"),
+            }
+        }
+    })
+    .await
+    .expect("等 welcome")
+}
+
+/// 收一帧并断言是 MailPush，返回 (id, from, kind)。
+async fn wait_mail_push(instance: &mut FakeInstance) -> (String, String, String) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match instance.ctrl_rx.recv().await {
+                Some(Frame::MailPush { id, from, kind, .. }) => return (id, from, kind),
+                Some(_) => continue,
+                None => panic!("隧道断开"),
+            }
+        }
+    })
+    .await
+    .expect("等 MailPush")
+}
+
+/// 断言乙机重连后短暂窗口内没有补投帧（已 ack/已 delivered 的件不重投）。
+async fn assert_no_redelivery(instance: &mut FakeInstance) {
+    let leak =
+        tokio::time::timeout(Duration::from_millis(500), instance.ctrl_rx.recv()).await;
+    assert!(
+        leak.is_err(),
+        "不应收到补投帧，收到 {leak:?}"
+    );
+}
+
+/// 收一帧并断言是 MailBoxed，返回 items。
+async fn wait_mail_boxed(instance: &mut FakeInstance) -> Vec<qx_server::protocol::MailItem> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match instance.ctrl_rx.recv().await {
+                Some(Frame::MailBoxed { items }) => return items,
+                Some(_) => continue,
+                None => panic!("隧道断开"),
+            }
+        }
+    })
+    .await
+    .expect("等 MailBoxed")
+}
+
+/// 轮询直到目标信箱清空（服务端已处理 ack），2s 上限。
+async fn wait_mailbox_drained(db: &Db, to: &str) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !db.mail_unacked(to).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("ack 未在 2s 内落库");
+}
+
+#[tokio::test]
+async fn mail在线投递ack与重连不重投() {
+    let edge = start_edge().await;
+    let token_b = register_instance(&edge.db, "pc-b", "乙机").await;
+
+    let mut b = fake_instance(&edge, "pc-b", "乙机", &token_b, None).await;
+    let features = wait_welcome(&mut b).await;
+    assert!(
+        features.iter().any(|f| f == "mailbox"),
+        "welcome.features 应含 mailbox，实际 {features:?}"
+    );
+
+    let token_a = register_instance(&edge.db, "pc-a", "甲机").await;
+    let mut a = fake_instance(&edge, "pc-a", "甲机", &token_a, None).await;
+    let _ = wait_welcome(&mut a).await;
+
+    // 甲机在线发信 → 乙机在线 → 应即时 MailPush（不是 Boxed）。
+    a.ctrl_tx
+        .send(Frame::MailSend {
+            to: "pc-b".into(),
+            kind: "chat".into(),
+            payload: serde_json::json!({ "text": "你好" }),
+        })
+        .await
+        .expect("发 mail.send");
+    let (id, from, kind) = wait_mail_push(&mut b).await;
+    assert_eq!(from, "pc-a");
+    assert_eq!(kind, "chat");
+
+    // 乙机 ack → 等服务端落库（ack 是异步帧，不能假定发完即生效）。
+    b.ctrl_tx
+        .send(Frame::MailAck { ids: vec![id] })
+        .await
+        .expect("发 mail.ack");
+    wait_mailbox_drained(&edge.db, "pc-b").await;
+    // 重连后已 ack 的件不应重投。
+    b.ctrl_rx.close();
+    drop(b);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut b2 = fake_instance(&edge, "pc-b", "乙机", &token_b, None).await;
+    let _ = wait_welcome(&mut b2).await;
+    assert_no_redelivery(&mut b2).await;
+}
+
+#[tokio::test]
+async fn mail离线暂存重连boxed重投直到ack() {
+    let edge = start_edge().await;
+    let token_b = register_instance(&edge.db, "pc-b", "乙机").await;
+
+    // 乙机不在线，甲机发信 → 落 outbox 暂存。
+    let token_a = register_instance(&edge.db, "pc-a", "甲机").await;
+    let mut a = fake_instance(&edge, "pc-a", "甲机", &token_a, None).await;
+    let _ = wait_welcome(&mut a).await;
+    a.ctrl_tx
+        .send(Frame::MailSend {
+            to: "pc-b".into(),
+            kind: "task".into(),
+            payload: serde_json::json!({ "title": "离线件" }),
+        })
+        .await
+        .expect("发 mail.send");
+
+    // 乙机上线 → welcome 后应立即收到 MailBoxed 补投。
+    let mut b = fake_instance(&edge, "pc-b", "乙机", &token_b, None).await;
+    let boxed = wait_mail_boxed(&mut b).await;
+    assert_eq!(boxed.len(), 1, "离线期间恰好一封");
+    assert_eq!(boxed[0].from, "pc-a");
+    assert_eq!(boxed[0].kind, "task");
+
+    // 未 ack 就断线重连：at-least-once——同一封必须再投（不丢信）。
+    b.ctrl_rx.close();
+    drop(b);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut b2 = fake_instance(&edge, "pc-b", "乙机", &token_b, None).await;
+    let boxed2 = wait_mail_boxed(&mut b2).await;
+    assert_eq!(boxed2.len(), 1, "未 ack 的件重连必须重投");
+    assert_eq!(boxed2[0].id, boxed[0].id, "重投的是同一封");
+
+    // 这次 ack 并等落库 → 再重连不再投。
+    b2.ctrl_tx
+        .send(Frame::MailAck {
+            ids: vec![boxed2[0].id.clone()],
+        })
+        .await
+        .expect("发 mail.ack");
+    wait_mailbox_drained(&edge.db, "pc-b").await;
+    b2.ctrl_rx.close();
+    drop(b2);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut b3 = fake_instance(&edge, "pc-b", "乙机", &token_b, None).await;
+    let _ = wait_welcome(&mut b3).await;
+    assert_no_redelivery(&mut b3).await;
+}
+
+#[tokio::test]
+async fn mail未知目标回error帧() {
+    let edge = start_edge().await;
+    let token_a = register_instance(&edge.db, "pc-a", "甲机").await;
+    let mut a = fake_instance(&edge, "pc-a", "甲机", &token_a, None).await;
+    let _ = wait_welcome(&mut a).await;
+
+    a.ctrl_tx
+        .send(Frame::MailSend {
+            to: "no-such".into(),
+            kind: "chat".into(),
+            payload: serde_json::json!({}),
+        })
+        .await
+        .expect("发 mail.send");
+    let err = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match a.ctrl_rx.recv().await {
+                Some(Frame::Error { code, .. }) => return code,
+                Some(_) => continue,
+                None => panic!("隧道断开"),
+            }
+        }
+    })
+    .await
+    .expect("等 Error");
+    assert_eq!(err, "unknown_target");
+}

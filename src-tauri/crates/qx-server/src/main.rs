@@ -120,7 +120,14 @@ fn run_serve(args: &[String]) -> i32 {
         public_proto: flags.public_proto,
         limiter: Arc::new(qx_server::web::AttemptLimiter::default()),
     });
-    let runtime = match tokio::runtime::Runtime::new() {
+    // 显式多 worker：unit CPUQuota=30% 时 available_parallelism()=1，
+    // Runtime::new() 只起 1 个 worker——任何一次阻塞调用（如 SQLite 大写）
+    // 卡死唯一 worker 即整机 hang（BUG-1 放大器，实测 20.3 THREADS=2）。
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(cause) => {
             eprintln!("启动 tokio 失败：{cause}");

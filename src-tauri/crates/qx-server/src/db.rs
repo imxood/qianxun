@@ -111,6 +111,38 @@ pub struct SyncChange {
     pub content: Option<Vec<u8>>,
 }
 
+/// 信箱投递的失败原因（R5）。hub 层按 `error_code` 回 Error 帧。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MailError {
+    /// 目标实例未在预置表（fail-closed，无自动注册）。
+    UnknownTarget,
+    /// 目标的未 ack 信件已达容量上限。
+    Full,
+    /// payload 序列化后超限（信箱只放通知/引用，大件走 blob）。
+    PayloadTooLarge,
+    Db(String),
+}
+
+impl MailError {
+    /// Error 帧的 code 字段（docs/19 §4 的错误码风格）。
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::UnknownTarget => "unknown_target",
+            Self::Full => "mail_full",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::Db(_) => "mail_db_error",
+        }
+    }
+}
+
+/// 信箱里的一封存量信（mail_unacked 的行；hub 层转 protocol::MailItem）。
+/// 读路径直接复用 protocol::MailItem（同 DeviceInfo 先例），字段见 protocol.rs。
+/// 信箱容量：每个目标实例最多同时挂多少封未 ack 信。满则拒收（mail_full）——
+/// 语义是「收件方欠账太多」，压回发送方，而不是让服务端无限垫账。
+pub const MAILBOX_CAP: usize = 200;
+/// 单封 payload 的序列化长度上限；大件走 R4 blob，信箱只放通知/引用。
+pub const MAIL_PAYLOAD_MAX: usize = 64 * 1024;
+
 /// 凭据前缀 + 掩码：让运维在两台机器的凭据列表里一眼认出同一枚。
 pub fn credential_hint(plain: &str) -> String {
     let head: String = plain.chars().take(6).collect();
@@ -248,6 +280,20 @@ const MIGRATIONS: &[&str] = &[
         content BLOB NOT NULL,
         created_at INTEGER NOT NULL
     );",
+    // v5：PC↔PC 信箱（R5，pc-analysis Q3）。outbox 持久化投递：delivered_at 记最近一次
+    // 投递时间（boxed/push 发出即算），acked_at 为客户端对账确认；at-least-once 的
+    // 重投判据只有 acked_at IS NULL——已投未 ack 的断线后会随下次上线再 boxed。
+    "CREATE TABLE outbox (
+        id TEXT PRIMARY KEY,
+        from_instance TEXT NOT NULL,
+        to_instance TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        delivered_at INTEGER,
+        acked_at INTEGER
+    );
+    CREATE INDEX idx_outbox_target ON outbox(to_instance, acked_at);",
 ];
 
 fn now() -> i64 {
@@ -823,6 +869,10 @@ impl Db {
         mtime_ms: Option<i64>,
         updated_by: &str,
     ) -> Result<SyncWrite, String> {
+        // blob 镜像必须延后到 conn 守卫 drop 之后执行：blob_put 内部会再拿同一把
+        // std Mutex（不可重入），守卫存活时调用=同线程二次加锁，永久死锁
+        // （实测 BUG-1：notes PUT body>256KiB → 整进程 hang）。
+        let mut blob_mirror: Option<(String, &[u8])> = None;
         let conn = self.lock();
         let current: Option<(i64, i64, String)> = conn
             .query_row(
@@ -886,7 +936,7 @@ impl Db {
             )
             .map_err(|e| e.to_string())?;
             if body.len() > SYNC_INLINE_MAX {
-                self.blob_put(&hash, body)?;
+                blob_mirror = Some((hash, body));
             }
         }
         conn.execute(
@@ -895,6 +945,10 @@ impl Db {
             params![id, rev, i64::from(deleted), updated_by, at],
         )
         .map_err(|e| e.to_string())?;
+        drop(conn);
+        if let Some((hash, body)) = blob_mirror {
+            self.blob_put(&hash, body)?;
+        }
         Ok(SyncWrite::Applied {
             rev,
             updated_at: at,
@@ -936,6 +990,10 @@ impl Db {
         let rev = cur_rev + 1;
         let at = now();
         let stored: Option<&[u8]> = if deleted { None } else { value };
+        // 同 note_put:blob 镜像延后到锁外(BUG-1 同款死锁)。
+        let mut blob_mirror = stored
+            .filter(|bytes| bytes.len() > SYNC_INLINE_MAX)
+            .map(|bytes| (crypto::sha256_hex(bytes), bytes));
         conn.execute(
             "INSERT INTO kv (namespace, key, rev, deleted, value, updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -955,7 +1013,7 @@ impl Db {
         .map_err(|e| e.to_string())?;
         if let Some(bytes) = stored {
             if bytes.len() > SYNC_INLINE_MAX {
-                self.blob_put(&crypto::sha256_hex(bytes), bytes)?;
+                blob_mirror = Some((crypto::sha256_hex(bytes), bytes));
             }
         }
         conn.execute(
@@ -964,6 +1022,10 @@ impl Db {
             params![namespace, key, rev, i64::from(deleted), updated_by, at],
         )
         .map_err(|e| e.to_string())?;
+        drop(conn);
+        if let Some((hash, bytes)) = blob_mirror {
+            self.blob_put(&hash, bytes)?;
+        }
         Ok(SyncWrite::Applied {
             rev,
             updated_at: at,
@@ -1095,6 +1157,146 @@ impl Db {
             .optional()
             .map_err(|e| e.to_string())?;
         Ok(row)
+    }
+
+    // ---- 信箱（R5：PC↔PC 异步消息，pc-analysis Q3）----
+
+    /// 投递一封信：payload 上限 → 目标存在性 → 容量 → 写入，全程同一把锁内
+    /// 完成（单连接串行，天然原子——不会出现「刚过容量检查就被并发写爆」）。
+    /// 返回服务端分配的信件 id（客户端 ack 的对账键）。
+    pub fn mail_send(
+        &self,
+        from: &str,
+        to: &str,
+        kind: &str,
+        payload: &str,
+    ) -> Result<String, MailError> {
+        if payload.len() > MAIL_PAYLOAD_MAX {
+            return Err(MailError::PayloadTooLarge);
+        }
+        let conn = self.lock();
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM instances WHERE id = ?1",
+                params![to],
+                |row| row.get(0),
+            )
+            .map_err(|e| MailError::Db(e.to_string()))?;
+        if exists == 0 {
+            return Err(MailError::UnknownTarget);
+        }
+        let pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE to_instance = ?1 AND acked_at IS NULL",
+                params![to],
+                |row| row.get(0),
+            )
+            .map_err(|e| MailError::Db(e.to_string()))?;
+        if pending >= MAILBOX_CAP as i64 {
+            return Err(MailError::Full);
+        }
+        let id = format!("m-{}", crypto::random_hex(8));
+        conn.execute(
+            "INSERT INTO outbox (id, from_instance, to_instance, kind, payload, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, from, to, kind, payload, now()],
+        )
+        .map_err(|e| MailError::Db(e.to_string()))?;
+        Ok(id)
+    }
+
+    /// 目标的未 ack 存量信（上线 boxed 投递用）：按投递时间序，一次最多
+    /// MAILBOX_CAP 封——容量上限兜住存量，清单本身不会失控。
+    pub fn mail_unacked(&self, to: &str) -> Vec<crate::protocol::MailItem> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, from_instance, kind, payload, created_at FROM outbox \
+                 WHERE to_instance = ?1 AND acked_at IS NULL \
+                 ORDER BY created_at, id LIMIT ?2",
+            )
+            .expect("列清单固定");
+        let rows = stmt
+            .query_map(params![to, MAILBOX_CAP as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .expect("列清单固定");
+        rows.filter_map(Result::ok)
+            .map(|(id, from, kind, payload, created_at)| {
+                // payload 只会由 mail_send 写入（hub 层序列化过的 JSON 文本），
+                // 正常必然可解析；万一历史数据损坏，投 Null 而不是让整箱信卡死。
+                let payload = serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null);
+                crate::protocol::MailItem {
+                    id,
+                    from,
+                    kind,
+                    payload,
+                    created_at,
+                }
+            })
+            .collect()
+    }
+
+    /// 一批 id 的 IN 占位串（`?,?,…`）。调用方负责 clamp 批量（≤ MAILBOX_CAP）。
+    fn in_placeholders(count: usize) -> String {
+        vec!["?"; count.max(1)].join(",")
+    }
+
+    /// 标记已投递（boxed/push 发出即算）。at-least-once 的判据是 acked_at，
+    /// delivered_at 只是观测字段——已投未 ack 的断线后照样重投。
+    pub fn mail_mark_delivered(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let sql = format!(
+            "UPDATE outbox SET delivered_at = ? WHERE id IN ({}) AND delivered_at IS NULL",
+            Self::in_placeholders(ids.len())
+        );
+        let mut bound = vec![rusqlite::types::Value::Integer(now())];
+        bound.extend(
+            ids.iter()
+                .map(|id| rusqlite::types::Value::Text(id.clone())),
+        );
+        let _ = self
+            .lock()
+            .execute(&sql, rusqlite::params_from_iter(bound.iter()));
+    }
+
+    /// 确认收到：只写 acked_at，返回本轮新确认的件数（幂等——重复 ack 不重复计数）。
+    pub fn mail_ack(&self, ids: &[String]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let ids = &ids[..ids.len().min(MAILBOX_CAP)];
+        let sql = format!(
+            "UPDATE outbox SET acked_at = ? WHERE id IN ({}) AND acked_at IS NULL",
+            Self::in_placeholders(ids.len())
+        );
+        let mut bound = vec![rusqlite::types::Value::Integer(now())];
+        bound.extend(
+            ids.iter()
+                .map(|id| rusqlite::types::Value::Text(id.clone())),
+        );
+        self.lock()
+            .execute(&sql, rusqlite::params_from_iter(bound.iter()))
+            .unwrap_or(0)
+    }
+
+    /// 目标当前未 ack 信数（控制台/运维视图）。
+    pub fn mail_count_unacked(&self, to: &str) -> i64 {
+        self.lock()
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE to_instance = ?1 AND acked_at IS NULL",
+                params![to],
+                |row| row.get(0),
+            )
+            .unwrap_or(0)
     }
 
     /// Bearer 令牌 → 写入者标识（updated_by）：先查设备再查实例（实例 ≤ 预置数，无索引）。

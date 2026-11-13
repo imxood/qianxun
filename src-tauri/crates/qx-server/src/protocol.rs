@@ -123,12 +123,49 @@ pub enum Frame {
     DeviceRevoke {
         device_id: String,
     },
+    // ---- 信箱（PC↔PC 异步消息；pc-analysis Q3 定稿）----
+    /// 千寻→服务端：投递一封信（入 outbox；目标在线即转 push，离线暂存）。
+    #[serde(rename = "mail.send")]
+    MailSend {
+        to: String,
+        kind: String,
+        payload: serde_json::Value,
+    },
+    /// 服务端→千寻：上线投递未 ack 的存量信（at-least-once）。
+    #[serde(rename = "mail.boxed")]
+    MailBoxed {
+        items: Vec<MailItem>,
+    },
+    /// 千寻→服务端：确认收到（静默成功，只写 acked_at）。
+    #[serde(rename = "mail.ack")]
+    MailAck {
+        ids: Vec<String>,
+    },
+    /// 服务端→千寻：目标在线时的实时推。带 id——客户端 ack 的对账键。
+    #[serde(rename = "mail.push")]
+    MailPush {
+        id: String,
+        from: String,
+        kind: String,
+        payload: serde_json::Value,
+    },
     /// 错误（含注册失败码）。
     Error {
         code: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
+}
+
+/// 信箱里的一封信（boxed.items 的元素）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailItem {
+    pub id: String,
+    pub from: String,
+    pub kind: String,
+    pub payload: serde_json::Value,
+    pub created_at: i64,
 }
 
 impl Frame {
@@ -153,6 +190,8 @@ pub mod features {
     pub const FLEET: &str = "fleet";
     /// 共享数据同步（R4：/api/sync/* + notes/kv CAS + blob，HTTP 直连）。
     pub const SYNC: &str = "sync";
+    /// PC↔PC 信箱（R5：mail.send/boxed/ack/push，at-least-once）。
+    pub const MAILBOX: &str = "mailbox";
 }
 
 #[cfg(test)]
@@ -212,6 +251,29 @@ mod tests {
             Frame::DeviceRevoke {
                 device_id: "d1".into(),
             },
+            Frame::MailSend {
+                to: "pc-b".into(),
+                kind: "note.changed".into(),
+                payload: serde_json::json!({"id": "n1"}),
+            },
+            Frame::MailBoxed {
+                items: vec![crate::protocol::MailItem {
+                    id: "m-abcd1234".into(),
+                    from: "pc-a".into(),
+                    kind: "note.changed".into(),
+                    payload: serde_json::json!({"id": "n1"}),
+                    created_at: 1_789_000_000,
+                }],
+            },
+            Frame::MailAck {
+                ids: vec!["m-abcd1234".into()],
+            },
+            Frame::MailPush {
+                id: "m-abcd1234".into(),
+                from: "pc-a".into(),
+                kind: "note.changed".into(),
+                payload: serde_json::json!({"id": "n1"}),
+            },
             Frame::Error {
                 code: "bad_token".into(),
                 message: Some("凭据无效".into()),
@@ -240,6 +302,30 @@ mod tests {
             .encode()
             .contains("\"type\":\"edge.auth\""));
         assert!(Frame::FleetGet.encode().contains("\"type\":\"fleet.get\""));
+        assert!(Frame::MailSend {
+            to: "pc-b".into(),
+            kind: "ping".into(),
+            payload: serde_json::json!({}),
+        }
+        .encode()
+        .contains("\"type\":\"mail.send\""));
+        assert!(Frame::MailPush {
+            id: "m-1".into(),
+            from: "pc-a".into(),
+            kind: "ping".into(),
+            payload: serde_json::json!({}),
+        }
+        .encode()
+        .contains("\"type\":\"mail.push\""));
+        // MailPush 的 id 是 ack 的对账键，序列化名必须是 camelCase 的 id 字段。
+        let push = Frame::MailPush {
+            id: "m-1".into(),
+            from: "pc-a".into(),
+            kind: "ping".into(),
+            payload: serde_json::json!({}),
+        }
+        .encode();
+        assert!(push.contains("\"id\":\"m-1\""), "{push}");
     }
 
     #[test]
