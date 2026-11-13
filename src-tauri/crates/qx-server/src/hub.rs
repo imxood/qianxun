@@ -302,7 +302,10 @@ pub async fn run_instance_session(hub: Arc<Hub>, channels: TunnelChannels) {
         .send(Frame::Welcome {
             server_version: crate::version().to_owned(),
             heartbeat_ms: 20_000,
-            features: vec![crate::protocol::features::FLEET.into()],
+            features: vec![
+                crate::protocol::features::FLEET.into(),
+                crate::protocol::features::SYNC.into(),
+            ],
         })
         .await;
 

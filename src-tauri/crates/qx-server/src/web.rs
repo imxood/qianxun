@@ -8,11 +8,12 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{ConnectInfo, Query, RawQuery, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
@@ -119,6 +120,23 @@ pub fn router(state: Arc<EdgeState>) -> Router {
         .route("/api/enter", post(device_enter))
         .route("/qx-fleet", get(fleet_page))
         .route("/api/fleet", get(fleet_api))
+        // ---- 同步（R4 共享数据面：手机/PC 直连 HTTP；设备凭据或 Bearer 实例凭据，
+        // docs/19 §7 最小落地，协议定稿见 .local/plan/notes-analysis.md §3/§6）----
+        .route("/api/sync/changes", get(sync_changes_api))
+        .route(
+            "/api/notes/{id}",
+            put(sync_note_put).layer(DefaultBodyLimit::max(MAX_BODY)),
+        )
+        .route(
+            "/api/kv/{namespace}/{key}",
+            put(sync_kv_put).layer(DefaultBodyLimit::max(MAX_BODY)),
+        )
+        .route(
+            "/api/sync/blobs/{sha}",
+            get(sync_blob_get)
+                .put(sync_blob_put)
+                .layer(DefaultBodyLimit::max(MAX_BODY)),
+        )
         // ---- 管理面（/console，预置用户登录，docs/19 v5.5）----
         // 壳与静态产物由内嵌资产提供（docs/20 §7.4）；/qx-pair 永久零构建。
         .route("/login", get(crate::assets::serve_index))
@@ -420,6 +438,363 @@ async fn fleet_api(
 
 async fn fleet_page() -> Response {
     axum::response::Html(FLEET_HTML).into_response()
+}
+
+// ---- 同步（R4 共享数据面：手机/PC 直连 HTTP，不走 /i/{iid} 反代）----
+
+/// 同步入口统一鉴权：设备凭据（cookie `qx_token` / `?token=`，fleet 同款）或
+/// `Authorization: Bearer <instance_token>`（PC↔服务器直连）。返回 (subject, 是否设备)；
+/// 设备命中顺带 touch；实例命中在 token_subject 里刷 last_seen_at。
+fn sync_subject(state: &EdgeState, headers: &HeaderMap, query: &str) -> Option<(String, bool)> {
+    if let Some(device) = device_auth(state, headers, query) {
+        state.hub.db().touch_device(&device.id);
+        return Some((device.id, true));
+    }
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    if bearer.is_empty() {
+        return None;
+    }
+    state
+        .hub
+        .db()
+        .token_subject(bearer)
+        .map(|subject| (subject, false))
+}
+
+fn sync_unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "无效设备凭据" })),
+    )
+        .into_response()
+}
+
+/// 路径上的 sha256：64 位十六进制（blob 键统一小写，大小写不符按 404 处理）。
+fn sha256_path(sha: &str) -> bool {
+    sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// GET /api/sync/changes?cursor=&limit= —— cursor 之后至多 limit（默认 100，1-500）条。
+/// 返回 `{ cursor, changes: [...] }`；cursor 传客户端上次消费到的值（首次 0）。
+async fn sync_changes_api(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let query = query.unwrap_or_default();
+    let Some(_subject) = sync_subject(&state, &headers, &query) else {
+        return sync_unauthorized();
+    };
+    let cursor = query_param(&query, "cursor")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
+    let limit = query_param(&query, "limit")
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(100)
+        .clamp(1, 500);
+    match state.hub.db().sync_changes(cursor, limit) {
+        Ok(changes) => {
+            let next = changes.last().map(|c| c.cursor).unwrap_or(cursor);
+            let items: Vec<serde_json::Value> = changes.iter().map(change_json).collect();
+            Json(json!({ "cursor": next, "changes": items })).into_response()
+        }
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// 增量行 → JSON：正文按 UTF-8 内联（超限/墓碑为 null，走 blob 指纹）。
+/// note 带列表元数据（title/tags/mtimeMs），kv 带 namespace。
+fn change_json(change: &crate::db::SyncChange) -> serde_json::Value {
+    let content = change
+        .content
+        .as_deref()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok().map(str::to_owned));
+    if change.kind == "note" {
+        json!({
+            "cursor": change.cursor,
+            "kind": change.kind,
+            "id": change.key,
+            "rev": change.rev,
+            "deleted": change.deleted,
+            "updatedAt": change.updated_at,
+            "title": change.title,
+            "tags": change.tags,
+            "mtimeMs": change.mtime_ms,
+            "size": change.size,
+            "contentHash": change.content_hash,
+            "content": content,
+        })
+    } else {
+        json!({
+            "cursor": change.cursor,
+            "kind": change.kind,
+            "namespace": change.namespace,
+            "key": change.key,
+            "rev": change.rev,
+            "deleted": change.deleted,
+            "updatedAt": change.updated_at,
+            "size": change.size,
+            "contentHash": change.content_hash,
+            "content": content,
+        })
+    }
+}
+
+/// PUT /api/sync 成功后的审计来源（设备走 device_id，实例走 instance_id）。
+fn sync_audit(state: &EdgeState, subject: &(String, bool), event: &str, detail: serde_json::Value) {
+    let (subject_id, is_device) = subject;
+    let (instance_id, device_id) = if *is_device {
+        (None, Some(subject_id.as_str()))
+    } else {
+        (Some(subject_id.as_str()), None)
+    };
+    state
+        .hub
+        .db()
+        .audit(event, instance_id, device_id, &detail.to_string());
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct NotePutBody {
+    base_rev: i64,
+    title: String,
+    tags: Vec<String>,
+    body: String,
+    deleted: bool,
+    mtime_ms: Option<i64>,
+}
+
+/// PUT /api/notes/{id} —— CAS 写。200 `{rev, updatedAt}` / 409
+/// `{error:"conflict", current:{rev, updatedAt, contentHash}}`。
+async fn sync_note_put(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(payload): Json<NotePutBody>,
+) -> Response {
+    let query = query.unwrap_or_default();
+    let Some(subject) = sync_subject(&state, &headers, &query) else {
+        return sync_unauthorized();
+    };
+    let id = id.trim();
+    if id.is_empty() || id.len() > 128 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "id 必填且 ≤ 128 字符" })),
+        )
+            .into_response();
+    }
+    let tags = serde_json::to_string(&payload.tags).unwrap_or_else(|_| "[]".into());
+    match state.hub.db().note_put(
+        id,
+        payload.base_rev,
+        &payload.title,
+        &tags,
+        payload.body.as_bytes(),
+        payload.deleted,
+        payload.mtime_ms,
+        &subject.0,
+    ) {
+        Ok(crate::db::SyncWrite::Applied { rev, updated_at }) => {
+            sync_audit(
+                &state,
+                &subject,
+                "sync.note_put",
+                json!({ "id": id, "rev": rev }),
+            );
+            Json(json!({ "rev": rev, "updatedAt": updated_at })).into_response()
+        }
+        Ok(crate::db::SyncWrite::Conflict {
+            rev,
+            updated_at,
+            content_hash,
+        }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "conflict",
+                "current": { "rev": rev, "updatedAt": updated_at, "contentHash": content_hash }
+            })),
+        )
+            .into_response(),
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct KvPutBody {
+    base_rev: i64,
+    value: Option<serde_json::Value>,
+    deleted: bool,
+}
+
+/// PUT /api/kv/{namespace}/{key} —— 配置/元数据 CAS 写（全局规则、skills manifest 走这里）。
+/// value 为任意 JSON；删除带 `deleted=true`（value 可省）。namespace 约束：
+/// 非空 ≤64 字符，字母数字与 `. _ -`（白名单语义在客户端配置，服务端只挡明显误用）。
+async fn sync_kv_put(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    axum::extract::Path((namespace, key)): axum::extract::Path<(String, String)>,
+    Json(payload): Json<KvPutBody>,
+) -> Response {
+    let query = query.unwrap_or_default();
+    let Some(subject) = sync_subject(&state, &headers, &query) else {
+        return sync_unauthorized();
+    };
+    let namespace = namespace.trim();
+    let key = key.trim();
+    let namespace_ok = !namespace.is_empty()
+        && namespace.len() <= 64
+        && namespace
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !namespace_ok || key.is_empty() || key.len() > 512 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "namespace/key 非法" })),
+        )
+            .into_response();
+    }
+    if !payload.deleted && payload.value.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "value 必填（删除请带 deleted=true）" })),
+        )
+            .into_response();
+    }
+    let value = match payload.value.as_ref().map(serde_json::to_vec) {
+        Some(Ok(bytes)) => Some(bytes),
+        Some(Err(cause)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("value 序列化失败：{cause}") })),
+            )
+                .into_response()
+        }
+        None => None,
+    };
+    let stored = if payload.deleted {
+        None
+    } else {
+        value.as_deref()
+    };
+    match state.hub.db().kv_put(
+        namespace,
+        key,
+        payload.base_rev,
+        stored,
+        payload.deleted,
+        &subject.0,
+    ) {
+        Ok(crate::db::SyncWrite::Applied { rev, updated_at }) => {
+            sync_audit(
+                &state,
+                &subject,
+                "sync.kv_put",
+                json!({ "namespace": namespace, "key": key, "rev": rev }),
+            );
+            Json(json!({ "rev": rev, "updatedAt": updated_at })).into_response()
+        }
+        Ok(crate::db::SyncWrite::Conflict {
+            rev,
+            updated_at,
+            content_hash,
+        }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "conflict",
+                "current": { "rev": rev, "updatedAt": updated_at, "contentHash": content_hash }
+            })),
+        )
+            .into_response(),
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/sync/blobs/{sha256} —— 内容寻址大件（正文超限/技能差量包）。
+async fn sync_blob_get(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    axum::extract::Path(sha): axum::extract::Path<String>,
+) -> Response {
+    let query = query.unwrap_or_default();
+    let Some(_subject) = sync_subject(&state, &headers, &query) else {
+        return sync_unauthorized();
+    };
+    if !sha256_path(&sha) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "sha256 必须是 64 位十六进制" })),
+        )
+            .into_response();
+    }
+    match state.hub.db().blob_get(&sha) {
+        Ok(Some(content)) => (
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            content,
+        )
+            .into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "无此 blob" }))).into_response(),
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// PUT /api/sync/blobs/{sha256} —— 预上传大件（sha256 必须与内容一致，同 hash 幂等）。
+async fn sync_blob_put(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    axum::extract::Path(sha): axum::extract::Path<String>,
+    body: Bytes,
+) -> Response {
+    let query = query.unwrap_or_default();
+    let Some(subject) = sync_subject(&state, &headers, &query) else {
+        return sync_unauthorized();
+    };
+    if !sha256_path(&sha) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "sha256 必须是 64 位十六进制" })),
+        )
+            .into_response();
+    }
+    match state.hub.db().blob_put(&sha, &body) {
+        Ok(()) => {
+            sync_audit(
+                &state,
+                &subject,
+                "sync.blob_put",
+                json!({ "sha256": sha, "size": body.len() }),
+            );
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(cause) => (StatusCode::BAD_REQUEST, Json(json!({ "error": cause }))).into_response(),
+    }
 }
 
 // ---- 管理面（/console）：预置用户登录 → 会话 Cookie → 舰队/设备治理 ----

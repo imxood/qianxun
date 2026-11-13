@@ -151,7 +151,7 @@ impl Frame {
 pub mod features {
     /// 舰队查询（M1）。
     pub const FLEET: &str = "fleet";
-    /// 配置同步（M2 预留）。
+    /// 共享数据同步（R4：/api/sync/* + notes/kv CAS + blob，HTTP 直连）。
     pub const SYNC: &str = "sync";
 }
 

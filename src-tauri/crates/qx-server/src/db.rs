@@ -74,6 +74,43 @@ pub struct DeviceRow {
 /// 设备凭据有效期：30 天（预览口径「签发至 11-08」）。
 pub const DEVICE_CREDENTIAL_TTL: i64 = 30 * 86400;
 
+/// 增量内联上限：≤ 此字节数的笔记正文/键值随 /api/sync/changes 直接返回；
+/// 超出的改走 blob（按 content_hash 取 /api/sync/blobs/{sha256}）。
+pub const SYNC_INLINE_MAX: usize = 256 * 1024;
+
+/// 同步写结果：CAS 命中返回新版本；base_rev 不匹配返回服务端当前态（HTTP 层转 409）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncWrite {
+    Applied {
+        rev: i64,
+        updated_at: i64,
+    },
+    Conflict {
+        rev: i64,
+        updated_at: i64,
+        content_hash: String,
+    },
+}
+
+/// 一条增量（/api/sync/changes 的行）。kind = "note" | "kv"；content 仅在
+/// 未删除且 ≤ SYNC_INLINE_MAX 时内联，否则取 blob。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncChange {
+    pub cursor: i64,
+    pub kind: String,
+    pub namespace: String,
+    pub key: String,
+    pub rev: i64,
+    pub deleted: bool,
+    pub updated_at: i64,
+    pub title: String,
+    pub tags: String,
+    pub mtime_ms: i64,
+    pub size: usize,
+    pub content_hash: String,
+    pub content: Option<Vec<u8>>,
+}
+
 /// 凭据前缀 + 掩码：让运维在两台机器的凭据列表里一眼认出同一枚。
 pub fn credential_hint(plain: &str) -> String {
     let head: String = plain.chars().take(6).collect();
@@ -167,6 +204,50 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX idx_metrics_device ON metrics_hourly(device_id, bucket);
     CREATE INDEX idx_metrics_bucket ON metrics_hourly(bucket);",
+    // v4：共享数据面（R4，docs/19 §7 最小落地）。notes/kv 为正文与键值（CAS 走 rev），
+    // change_log 只存元数据（cursor 单调，客户端增量拉取），blobs 为 sha256 内容寻址的
+    // 大件仓（≤ SYNC_INLINE_MAX 的正文随增量内联，超出在此取）。
+    "CREATE TABLE notes (
+        id TEXT PRIMARY KEY,
+        rev INTEGER NOT NULL,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        title TEXT NOT NULL DEFAULT '',
+        tags TEXT NOT NULL DEFAULT '[]',
+        mtime_ms INTEGER NOT NULL DEFAULT 0,
+        size INTEGER NOT NULL DEFAULT 0,
+        content_hash TEXT NOT NULL DEFAULT '',
+        content BLOB,
+        updated_by TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX idx_notes_list ON notes(deleted, mtime_ms DESC);
+    CREATE TABLE kv (
+        namespace TEXT NOT NULL,
+        key TEXT NOT NULL,
+        rev INTEGER NOT NULL,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        value BLOB,
+        updated_by TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (namespace, key)
+    );
+    CREATE TABLE change_log (
+        cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        namespace TEXT NOT NULL DEFAULT '',
+        key TEXT NOT NULL DEFAULT '',
+        rev INTEGER NOT NULL,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        updated_by TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX idx_change_log_key ON change_log(namespace, key, rev);
+    CREATE TABLE blobs (
+        sha256 TEXT PRIMARY KEY,
+        size INTEGER NOT NULL,
+        content BLOB NOT NULL,
+        created_at INTEGER NOT NULL
+    );",
 ];
 
 fn now() -> i64 {
@@ -725,6 +806,332 @@ impl Db {
         }
     }
 
+    // ---- 同步（R4 共享数据面：notes/kv CAS 写 + cursor 增量 + sha256 blob）----
+
+    /// 笔记 CAS 写：base_rev 必须等于服务端当前 rev（新建传 0）。命中则 rev+1 并追加一条
+    /// change_log；正文超过 SYNC_INLINE_MAX 时镜像进 blobs（增量里只给 content_hash）。
+    /// 删除为墓碑：保留 title/tags/mtime 供列表展示，正文清空。
+    #[allow(clippy::too_many_arguments)]
+    pub fn note_put(
+        &self,
+        id: &str,
+        base_rev: i64,
+        title: &str,
+        tags_json: &str,
+        body: &[u8],
+        deleted: bool,
+        mtime_ms: Option<i64>,
+        updated_by: &str,
+    ) -> Result<SyncWrite, String> {
+        let conn = self.lock();
+        let current: Option<(i64, i64, String)> = conn
+            .query_row(
+                "SELECT rev, updated_at, content_hash FROM notes WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let (cur_rev, cur_at, cur_hash) = current.unwrap_or((0, 0, String::new()));
+        if cur_rev != base_rev {
+            return Ok(SyncWrite::Conflict {
+                rev: cur_rev,
+                updated_at: cur_at,
+                content_hash: cur_hash,
+            });
+        }
+        let rev = cur_rev + 1;
+        let at = now();
+        let mtime = mtime_ms.unwrap_or(at * 1000);
+        if deleted {
+            if cur_rev == 0 {
+                // 从未见过的键直接带墓碑落库（客户端删除本地新建的笔记），否则
+                // UPDATE 打空会让 change_log 留下解析不到正文的悬推行。
+                conn.execute(
+                    "INSERT INTO notes (id, rev, deleted, title, tags, mtime_ms, size,
+                     content_hash, content, updated_by, updated_at)
+                     VALUES (?1, ?2, 1, ?3, ?4, ?5, 0, '', NULL, ?6, ?7)",
+                    params![id, rev, title, tags_json, mtime, updated_by, at],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                conn.execute(
+                    "UPDATE notes SET rev = ?2, deleted = 1, size = 0, content_hash = '',
+                     content = NULL, updated_by = ?3, updated_at = ?4 WHERE id = ?1",
+                    params![id, rev, updated_by, at],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        } else {
+            let hash = crypto::sha256_hex(body);
+            conn.execute(
+                "INSERT INTO notes (id, rev, deleted, title, tags, mtime_ms, size, content_hash,
+                 content, updated_by, updated_at) VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET rev = excluded.rev, deleted = 0, title = excluded.title,
+                 tags = excluded.tags, mtime_ms = excluded.mtime_ms, size = excluded.size,
+                 content_hash = excluded.content_hash, content = excluded.content,
+                 updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+                params![
+                    id,
+                    rev,
+                    title,
+                    tags_json,
+                    mtime,
+                    body.len() as i64,
+                    hash,
+                    body,
+                    updated_by,
+                    at
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            if body.len() > SYNC_INLINE_MAX {
+                self.blob_put(&hash, body)?;
+            }
+        }
+        conn.execute(
+            "INSERT INTO change_log (kind, namespace, key, rev, deleted, updated_by, updated_at)
+             VALUES ('note', '', ?1, ?2, ?3, ?4, ?5)",
+            params![id, rev, i64::from(deleted), updated_by, at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(SyncWrite::Applied {
+            rev,
+            updated_at: at,
+        })
+    }
+
+    /// 键值 CAS 写：语义同 note_put；value=None + deleted=false 视为置 NULL（存空值），
+    /// deleted=true 走墓碑（清 value）。值超过 SYNC_INLINE_MAX 时同样镜像进 blobs。
+    pub fn kv_put(
+        &self,
+        namespace: &str,
+        key: &str,
+        base_rev: i64,
+        value: Option<&[u8]>,
+        deleted: bool,
+        updated_by: &str,
+    ) -> Result<SyncWrite, String> {
+        let conn = self.lock();
+        let current: Option<(i64, i64, Option<Vec<u8>>)> = conn
+            .query_row(
+                "SELECT rev, updated_at, value FROM kv WHERE namespace = ?1 AND key = ?2",
+                params![namespace, key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let (cur_rev, cur_at, cur_value) = current.unwrap_or((0, 0, None));
+        if cur_rev != base_rev {
+            let cur_hash = cur_value
+                .as_deref()
+                .map(crypto::sha256_hex)
+                .unwrap_or_default();
+            return Ok(SyncWrite::Conflict {
+                rev: cur_rev,
+                updated_at: cur_at,
+                content_hash: cur_hash,
+            });
+        }
+        let rev = cur_rev + 1;
+        let at = now();
+        let stored: Option<&[u8]> = if deleted { None } else { value };
+        conn.execute(
+            "INSERT INTO kv (namespace, key, rev, deleted, value, updated_by, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(namespace, key) DO UPDATE SET rev = excluded.rev,
+             deleted = excluded.deleted, value = excluded.value,
+             updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            params![
+                namespace,
+                key,
+                rev,
+                i64::from(deleted),
+                stored,
+                updated_by,
+                at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(bytes) = stored {
+            if bytes.len() > SYNC_INLINE_MAX {
+                self.blob_put(&crypto::sha256_hex(bytes), bytes)?;
+            }
+        }
+        conn.execute(
+            "INSERT INTO change_log (kind, namespace, key, rev, deleted, updated_by, updated_at)
+             VALUES ('kv', ?1, ?2, ?3, ?4, ?5, ?6)",
+            params![namespace, key, rev, i64::from(deleted), updated_by, at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(SyncWrite::Applied {
+            rev,
+            updated_at: at,
+        })
+    }
+
+    /// 增量拉取：cursor 之后至多 limit 条（cursor 单调递增，客户端持久化最后的 cursor）。
+    /// 返回的是各行当前内容；若同一键后来又变更，后续 change 行会再次覆盖，按 cursor 顺序
+    /// 重放即收敛（change_log 只存元数据，不存历史正文）。
+    pub fn sync_changes(&self, after_cursor: i64, limit: u32) -> Result<Vec<SyncChange>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT cursor, kind, namespace, key, rev, deleted, updated_at FROM change_log
+                 WHERE cursor > ?1 ORDER BY cursor LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![after_cursor, limit], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)? != 0,
+                    row.get::<_, i64>(6)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (cursor, kind, namespace, key, rev, deleted, updated_at) =
+                row.map_err(|e| e.to_string())?;
+            let (title, tags, mtime_ms, size, content_hash, content) = if kind == "note" {
+                let row = conn
+                    .query_row(
+                        "SELECT title, tags, mtime_ms, size, content_hash, content
+                         FROM notes WHERE id = ?1",
+                        params![key],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, i64>(2)?,
+                                row.get::<_, i64>(3)?,
+                                row.get::<_, String>(4)?,
+                                row.get::<_, Option<Vec<u8>>>(5)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                match row {
+                    Some(v) => (v.0, v.1, v.2, v.3.max(0) as usize, v.4, v.5),
+                    None => continue,
+                }
+            } else {
+                let row = conn
+                    .query_row(
+                        "SELECT value FROM kv WHERE namespace = ?1 AND key = ?2",
+                        params![namespace, key],
+                        |row| row.get::<_, Option<Vec<u8>>>(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                let value = match row {
+                    Some(v) => v,
+                    None => continue,
+                };
+                let hash = value.as_deref().map(crypto::sha256_hex).unwrap_or_default();
+                (
+                    String::new(),
+                    String::new(),
+                    0,
+                    value.as_deref().map(<[u8]>::len).unwrap_or(0),
+                    hash,
+                    value,
+                )
+            };
+            let inline = if deleted || size > SYNC_INLINE_MAX {
+                None
+            } else {
+                content
+            };
+            out.push(SyncChange {
+                cursor,
+                kind,
+                namespace,
+                key,
+                rev,
+                deleted,
+                updated_at,
+                title,
+                tags,
+                mtime_ms,
+                size,
+                content_hash,
+                content: inline,
+            });
+        }
+        Ok(out)
+    }
+
+    /// 写入 blob（内容寻址）：sha256 必须与内容一致；同 hash 重复写幂等。
+    pub fn blob_put(&self, sha256: &str, content: &[u8]) -> Result<(), String> {
+        if crypto::sha256_hex(content) != sha256 {
+            return Err("sha256 与内容不匹配".into());
+        }
+        self.lock()
+            .execute(
+                "INSERT OR IGNORE INTO blobs (sha256, size, content, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![sha256, content.len() as i64, content, now()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 取 blob 内容（按 sha256）；无此 hash 返回 None。
+    pub fn blob_get(&self, sha256: &str) -> Result<Option<Vec<u8>>, String> {
+        let row = self
+            .lock()
+            .query_row(
+                "SELECT content FROM blobs WHERE sha256 = ?1",
+                params![sha256],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(row)
+    }
+
+    /// Bearer 令牌 → 写入者标识（updated_by）：先查设备再查实例（实例 ≤ 预置数，无索引）。
+    /// 命中实例顺带刷新 last_seen_at（与 WS hello 同效）。
+    pub fn token_subject(&self, token: &str) -> Option<String> {
+        let conn = self.lock();
+        let hash = crypto::sha256_hex(token.as_bytes());
+        let device: Option<String> = conn
+            .query_row(
+                "SELECT id FROM devices WHERE token_hash = ?1 AND revoked = 0",
+                params![hash],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if device.is_some() {
+            return device;
+        }
+        let instance: Option<String> = conn
+            .query_row(
+                "SELECT id FROM instances WHERE token_hash = ?1",
+                params![hash],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(id) = &instance {
+            let _ = conn.execute(
+                "UPDATE instances SET last_seen_at = ?2 WHERE id = ?1",
+                params![id, now()],
+            );
+        }
+        instance
+    }
+
     // ---- 审计 ----
 
     pub fn audit(
@@ -1271,5 +1678,190 @@ mod tests {
             .expect("导入");
         assert_eq!(token, "legacy-token");
         assert!(db.device_auth("legacy-token").is_some());
+    }
+
+    #[test]
+    fn 同步四表随迁移建齐() {
+        let db = db();
+        let names: Vec<String> = db
+            .conn
+            .lock()
+            .unwrap()
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for table in ["notes", "kv", "change_log", "blobs"] {
+            assert!(names.iter().any(|n| n == table), "缺表 {table}");
+        }
+    }
+
+    #[test]
+    fn 笔记CAS创建更新冲突与墓碑() {
+        let db = db();
+        let put = |base, body: &[u8], deleted| {
+            db.note_put("n-1", base, "标题", "[]", body, deleted, None, "dev-1")
+        };
+        // 新建：baseRev=0 → rev 1。
+        match put(0, b"v1", false).expect("创建") {
+            SyncWrite::Applied { rev, .. } => assert_eq!(rev, 1),
+            SyncWrite::Conflict { rev, .. } => panic!("新键不该冲突：{rev}"),
+        }
+        // 旧 baseRev 再写 → 冲突，返回服务端当前态（前端可据此做三路合并）。
+        match put(0, b"v2", false).expect("写库") {
+            SyncWrite::Conflict {
+                rev, content_hash, ..
+            } => {
+                assert_eq!(rev, 1);
+                assert_eq!(
+                    content_hash,
+                    crypto::sha256_hex(b"v1"),
+                    "冲突带当前正文指纹"
+                );
+            }
+            SyncWrite::Applied { .. } => panic!("旧 baseRev 竟然写进去了"),
+        }
+        // 匹配 baseRev → rev 2；再拿旧值 → 冲突。
+        match put(1, b"v2", false).expect("更新") {
+            SyncWrite::Applied { rev, .. } => assert_eq!(rev, 2),
+            SyncWrite::Conflict { .. } => panic!("baseRev=1 应命中"),
+        }
+        assert!(matches!(
+            put(1, b"v3", false).unwrap(),
+            SyncWrite::Conflict { rev: 2, .. }
+        ));
+        // 墓碑：rev 递增、正文清空、标题保留（列表还要展示）。
+        match put(2, b"", true).expect("删除") {
+            SyncWrite::Applied { rev, .. } => assert_eq!(rev, 3),
+            SyncWrite::Conflict { .. } => panic!("baseRev=2 应命中"),
+        }
+        let changes = db.sync_changes(0, 100).expect("增量");
+        let tomb = changes.last().expect("至少一条");
+        assert!(tomb.deleted && tomb.content.is_none() && tomb.title == "标题");
+    }
+
+    #[test]
+    fn 增量游标单调可续读() {
+        let db = db();
+        db.note_put("a", 0, "甲", "[]", b"1", false, None, "dev")
+            .unwrap();
+        db.kv_put(
+            "qianxun.settings",
+            "theme",
+            0,
+            Some(br#""dark""#),
+            false,
+            "dev",
+        )
+        .unwrap();
+        db.note_put("b", 0, "乙", "[]", b"2", false, None, "dev")
+            .unwrap();
+        let all = db.sync_changes(0, 500).expect("全量");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].key, "a");
+        assert_eq!(all[1].kind, "kv");
+        assert_eq!(all[2].key, "b");
+        assert!(
+            all.windows(2).all(|w| w[0].cursor < w[1].cursor),
+            "cursor 单调"
+        );
+        // 从第二条的 cursor 续读 → 只剩第三条；读完 → 空。
+        let rest = db.sync_changes(all[1].cursor, 500).expect("续读");
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].key, "b");
+        assert!(db
+            .sync_changes(all[2].cursor, 500)
+            .expect("读完")
+            .is_empty());
+        // limit 生效：cursor=0 只给 1 条。
+        assert_eq!(db.sync_changes(0, 1).expect("限页").len(), 1);
+    }
+
+    #[test]
+    fn kvCAS与墓碑() {
+        let db = db();
+        let put = |base, value: Option<&[u8]>, deleted| {
+            db.kv_put("qianxun.settings", "theme", base, value, deleted, "dev")
+        };
+        match put(0, Some(br#""dark""#), false).expect("创建") {
+            SyncWrite::Applied { rev, .. } => assert_eq!(rev, 1),
+            SyncWrite::Conflict { .. } => panic!("新键不该冲突"),
+        }
+        match put(0, Some(br#""light""#), false).expect("再写") {
+            SyncWrite::Conflict {
+                rev, content_hash, ..
+            } => {
+                assert_eq!(rev, 1);
+                assert_eq!(content_hash, crypto::sha256_hex(br#""dark""#));
+            }
+            SyncWrite::Applied { .. } => panic!("旧 baseRev 竟然写进去了"),
+        }
+        match put(1, Some(br#""light""#), false).expect("更新") {
+            SyncWrite::Applied { rev, .. } => assert_eq!(rev, 2),
+            SyncWrite::Conflict { .. } => panic!("baseRev=1 应命中"),
+        }
+        // 墓碑：rev 递增，增量行带 deleted 标记且值清空。
+        match put(2, None, true).expect("删除") {
+            SyncWrite::Applied { rev, .. } => assert_eq!(rev, 3),
+            SyncWrite::Conflict { .. } => panic!("baseRev=2 应命中"),
+        }
+        let changes = db.sync_changes(0, 500).expect("增量");
+        let tomb = changes.last().expect("至少一条");
+        assert!(tomb.deleted && tomb.content.is_none());
+        assert_eq!(tomb.namespace, "qianxun.settings");
+    }
+
+    #[test]
+    fn blob内外置分界与哈希校验() {
+        let db = db();
+        // 小正文内联；大正文只给指纹，内容走 blob。
+        db.note_put("small", 0, "小", "[]", b"tiny", false, None, "dev")
+            .unwrap();
+        let big = vec![b'a'; SYNC_INLINE_MAX + 1];
+        db.note_put("big", 0, "大", "[]", &big, false, None, "dev")
+            .unwrap();
+        let changes = db.sync_changes(0, 500).expect("增量");
+        let small = changes.iter().find(|c| c.key == "small").unwrap();
+        assert_eq!(small.content.as_deref(), Some(&b"tiny"[..]));
+        let large = changes.iter().find(|c| c.key == "big").unwrap();
+        assert_eq!(large.content, None, "超限不内联");
+        assert_eq!(large.content_hash, crypto::sha256_hex(&big));
+        assert_eq!(
+            db.blob_get(&large.content_hash)
+                .expect("读 blob")
+                .as_deref(),
+            Some(&big[..]),
+            "超限正文已镜像进 blobs"
+        );
+        // blob_put：哈希不符拒绝；相符幂等。
+        assert!(db.blob_put("deadbeef", b"x").is_err());
+        let hash = crypto::sha256_hex(b"x");
+        db.blob_put(&hash, b"x").expect("写入");
+        db.blob_put(&hash, b"x").expect("重复写幂等");
+        assert_eq!(db.blob_get(&hash).unwrap().as_deref(), Some(&b"x"[..]));
+        assert_eq!(db.blob_get(&"0".repeat(64)).unwrap(), None, "未知指纹为空");
+    }
+
+    #[test]
+    fn token_subject设备优先于实例() {
+        let db = db();
+        let device_token = db.import_device("手机", Some("dev-tok")).expect("导入");
+        let device = db.device_auth(&device_token).unwrap();
+        let instance_token = db.add_instance("inst-1", "书房主机").expect("建档");
+        assert_eq!(
+            db.token_subject("dev-tok").as_deref(),
+            Some(device.id.as_str()),
+            "设备凭据命中设备 id"
+        );
+        assert_eq!(
+            db.token_subject(&instance_token).as_deref(),
+            Some("inst-1"),
+            "实例 token 命中实例 id（PC 直连用）"
+        );
+        assert_eq!(db.token_subject("no-such").as_deref(), None);
+        db.revoke_device(&device.id, "test").expect("撤销");
+        assert_eq!(db.token_subject("dev-tok").as_deref(), None, "撤销即时生效");
     }
 }
