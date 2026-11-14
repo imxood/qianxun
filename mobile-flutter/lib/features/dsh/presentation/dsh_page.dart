@@ -2,7 +2,12 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+// BUG-B:语音输入的运行时权限。WebView 的 onPermissionRequest 回调里
+// 要先拿到 RECORD_AUDIO 的运行时授权才允许 grant(缺授权时 grant 也
+// 只是把请求放行给系统,系统会因无 manifest 权限直接拒)。
+import 'package:permission_handler/permission_handler.dart';
 // ⚠️ `Cookie` / `CookieManager` / `UriRequest` 都来自这个包，
 // **不是** `dart:io`。dart:io 也有一个 `Cookie`，两者签名不同
 // （dart:io 的有 path/httpOnly，webview 的只有 name/value/domain），
@@ -239,6 +244,10 @@ class _DshPageState extends ConsumerState<DshPage> {
           },
           onPageFinished: (uri) async {
             qxlog.info('dsh', '页面加载完成 ${Uri.tryParse(uri)?.path ?? uri}');
+            // BUG-A:页面加载完后探测键盘通道,页面侧定制层(minimal-input
+            // 的 custom.js,部署在 <DSH_HOME>/mobile-access/custom.js)没
+            // 生效时注入壳自带的兜底。机理见 [_ensureKeyboardFallback]。
+            await _ensureKeyboardFallback();
           },
           onWebResourceError: (error) {
             // ⚠️ 只上报**主文档**错误。子资源（字体/图片）失败在移动网络上
@@ -275,6 +284,9 @@ class _DshPageState extends ConsumerState<DshPage> {
     // ⚠️ **文件选择器必须在这里接**（不接 = 点了「文件」什么都不发生），
     // 机理与坑位详见 [_attachFileChooser] 注释。
     await _attachFileChooser(controller);
+    // BUG-B:麦克风权限桥(不接 = DSH 语音按钮永远「麦克风权限未开启」,
+    // 因为 WebView 对 getUserMedia 的默认回应是拒绝)。
+    await _attachPermissionRequest(controller);
     return controller;
   }
 
@@ -308,6 +320,110 @@ class _DshPageState extends ConsumerState<DshPage> {
       );
     });
     qxlog.info('dsh', '文件选择器已接线');
+  }
+
+  /// 接上 WebView 的权限请求桥(BUG-B)。
+  ///
+  /// ⚠️ 不接的后果:DSH 页面的麦克风按钮(getUserMedia audio)发出的
+  /// `WebChromeClient.onPermissionRequest` 没有宿主回应,WebView 默认
+  /// **拒绝**——页面侧表现为「麦克风权限未开启」,而且这跟 Android 系统
+  /// 权限无关(即使 manifest 已声明 RECORD_AUDIO 也不会自动弹授权)。
+  /// 接线后:请求含麦克风 → 先走系统运行时授权 → 授权了才 grant;
+  /// 其余资源(相机等)按最小权限默认 deny。
+  ///
+  /// ⚠️ 顺带:gUM 只在**安全上下文**(https)可用,服务器模式(公网域名)
+  /// 是主路径;LAN 明文 HTTP 页面上浏览器根本不发权限请求,这是
+  /// Chromium 的限制,不是壳能修的。
+  Future<void> _attachPermissionRequest(WebViewController controller) async {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    // 与 _attachFileChooser 相同的坑:`is` 判断后仍按基类解析,
+    // 必须 `as` 强转才能调 AndroidWebViewController 的方法。
+    if (controller is! AndroidWebViewController) return;
+    final androidController = controller as AndroidWebViewController;
+    await androidController.setOnPlatformPermissionRequest((request) {
+      // 回调签名是同步 void;系统权限弹窗是异步的,包一层。
+      unawaited(_handlePermissionRequest(request));
+    });
+    qxlog.info('dsh', '权限请求桥已接线(麦克风)');
+  }
+
+  Future<void> _handlePermissionRequest(
+      PlatformWebViewPermissionRequest request) async {
+    if (!request.types.contains(WebViewPermissionResourceType.microphone)) {
+      qxlog.info('dsh',
+          '权限请求(非麦克风)默认拒绝:${request.types.map((t) => t.name).join(',')}');
+      await request.deny();
+      return;
+    }
+    qxlog.info('dsh', '页面请求麦克风权限,弹系统授权');
+    final status = await Permission.microphone.request();
+    final granted = status.isGranted || status.isLimited;
+    if (granted) {
+      await request.grant();
+    } else {
+      await request.deny();
+    }
+    qxlog.info('dsh', '麦克风权限${granted ? '已授予' : '被拒绝'}($status)');
+  }
+
+  /// BUG-A:键盘跟手兜底的探测与注入。
+  ///
+  /// 链路分两层:
+  ///   1. **页面侧定制层**(首选):minimal-input 的 custom.js 部署在
+  ///      `<DSH_HOME>/mobile-access/custom.js`(用户数据目录,agent 不碰),
+  ///      由网关 bootstrap 注入页面,定义 `window.__qxKb`;
+  ///   2. **壳自带兜底**(本方法):定制层没部署/没生效时(实测本机该文件
+  ///      不存在,`__qxKb` 未定义 → 壳的桥接调用是 no-op →
+  ///      `resizeToAvoidBottomInset=false` 又无补偿 → 键盘直接盖住输入框),
+  ///      注入 `assets/qx_keyboard_fallback.js`。
+  ///
+  /// 时序:延迟 ~1200ms —— 网关 bootstrap 挂 custom.js 晚于 onPageFinished,
+  /// 探测太早会把「还没挂上」误判成「没部署」,导致双份补偿叠加。
+  /// 注入成功后把当前 inset 补发一次:壳此前发的帧在 `__qxKb` 未定义时
+  /// 全部被 `window.__qxKb&&...` 短路丢弃,不补发的话键盘开着时注入,
+  /// 页面不知道当前键盘高度(直到下一次 inset 变化)。
+  Future<void> _ensureKeyboardFallback() async {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    final controller = _controller;
+    if (controller == null) return;
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
+    if (!mounted || _controller != controller) return;
+
+    bool hasKb = false;
+    try {
+      final raw = await controller.runJavaScriptReturningResult(
+        '!!window.__qxKb',
+      );
+      hasKb = decodeJsBool(raw);
+    } catch (error) {
+      // 页面导航走了/控制器释放,探测作废;下一轮 onPageFinished 再来。
+      qxlog.warn('dsh', '键盘通道探测失败,跳过兜底注入:$error');
+      return;
+    }
+    if (hasKb) {
+      qxlog.info('dsh', '页面已自带键盘通道(__qxKb),跳过兜底注入');
+      return;
+    }
+    try {
+      final js = await rootBundle.loadString('assets/qx_keyboard_fallback.js');
+      await controller.runJavaScript(js);
+      qxlog.info('dsh', '已注入键盘兜底 qx_keyboard_fallback.js');
+    } catch (error) {
+      qxlog.warn('dsh', '键盘兜底注入失败:$error');
+      return;
+    }
+    if (!mounted) return;
+    final double kbInset = MediaQuery.viewInsetsOf(context).bottom;
+    if ((kbInset - _lastForwardedKb).abs() >= 0.5) {
+      _lastForwardedKb = kbInset;
+      unawaited(
+        controller
+            .runJavaScript(
+              'window.__qxKb(${kbInset.toStringAsFixed(1)})',
+            )
+            .catchError((Object _) {}),
+      );
+    }
   }
 
   bool isSameOrigin(Uri candidate, Uri base) {
@@ -475,6 +591,19 @@ class _DshPageState extends ConsumerState<DshPage> {
     if (controller == null) {
       return const Center(child: CircularProgressIndicator());
     }
+    // 渲染模式定版:TLHC(默认)。
+    // 2026-11-14 真机 A/B 实测矩阵(平板 MRX-W29):
+    //   TLHC: EditText DOM 焦点 ✓,软键盘 ✗,input text ✗
+    //   HC  : EditText DOM 焦点 ✓,软键盘 ✗,input text ✗ —— HC 无增益
+    // 且同日手机(Xiaomi,TLHC)软键盘本来就弹(用户投诉即证)。平板键盘
+    // 不弹的真因在华为 IME 栈与实体键盘抑制(show_ime_with_hard_keyboard
+    // 解锁后 hwschromium 仍不调 showSoftInput,mShowRequested=false),
+    // 与渲染模式无关。HC 让平台视图跑 UI 线程,纯成本无收益 → 回退 TLHC,
+    // 保持最小 diff。若未来某机型 TLHC 真不弹键盘,再按此注释恢复:
+    // WebViewWidget.fromPlatform(platform: AndroidWebViewWidget(
+    //   AndroidWebViewWidgetCreationParams(
+    //     controller: controller.platform,
+    //     displayWithHybridComposition: true)));
     return WebViewWidget(controller: controller);
   }
 }

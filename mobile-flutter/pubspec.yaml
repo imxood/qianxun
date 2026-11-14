@@ -23,7 +23,8 @@ publish_to: "none"
 # 现在把 buildNumber 提到 **30000**：arm64 包 versionCode=32000，
 # 远高于任何历史值，不会再撞降级拦截。以后递增只需把 N 往上加。
 # （2026-11-14 M1/M2/M3：0.3.2+30001，新增 mobile_scanner。）
-version: 0.3.2+30001
+# （2026-11-14 BUG-A/BUG-B：0.3.3+30002，键盘兜底资产+麦克风权限。）
+version: 0.3.3+30002
 
 environment:
   sdk: ">=3.5.0 <4.0.0"
@@ -76,6 +77,11 @@ dependencies:
   # 不引入网络依赖。7.x 要求 Flutter >=3.29.0 / Dart ^3.7.0（本机 3.38.10）。
   mobile_scanner: ^7.5.0
 
+  # 运行时权限（BUG-B）：WebView 的 getUserMedia（语音输入）在
+  # WebChromeClient.onPermissionRequest 里要先拿到 RECORD_AUDIO 的
+  # 运行时授权才允许 grant。11.x 要求 compileSdk 34+（本工程 36）。
+  permission_handler: ^11.4.0
+
 dev_dependencies:
   flutter_test:
     sdk: flutter
@@ -83,6 +89,11 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    # 键盘跟手兜底（BUG-A）：页面侧定制层（mobile-access/custom.js 的
+    # minimal-input）未部署/未生效时由壳注入（dsh_page.dart 探测
+    # `window.__qxKb` 失败后 loadString+runJavaScript）。
+    - assets/qx_keyboard_fallback.js
   fonts:
     # 自带 JetBrains Mono 子集：工具输出与代码块用，不依赖运行时网络。
     - family: QxMono

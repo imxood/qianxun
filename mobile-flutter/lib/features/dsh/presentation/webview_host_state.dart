@@ -44,6 +44,21 @@ DshBackAction decideBackAction({
   return onDeviceListRoot ? DshBackAction.exit : DshBackAction.deviceList;
 }
 
+/// 解析 `runJavaScriptReturningResult` 的返回值为 bool。
+///
+/// 纯函数,可单测。**返回值类型按平台不同**:
+/// - Android(pigeon 通道):JS 的 `true/false` 直接映射为 Dart `bool`;
+/// - 老 AndroidJS 通道/iOS 某些版本:返回 String `'true'/'false'`;
+/// - JS 抛异常或通道失败时调用方会 catch,这里只需处理「拿到了值」。
+///
+/// 用于 BUG-A 的探测 `!!window.__qxKb`:判错会走错分支——
+/// 把「页面已自带键盘通道」误判成「需要注入兜底」,两套补偿叠加。
+bool decodeJsBool(Object? raw) {
+  if (raw is bool) return raw;
+  if (raw is num) return raw != 0;
+  return raw.toString().toLowerCase() == 'true';
+}
+
 /// 宿主的当前阶段。给 UI 区分「三种白屏」用。
 enum DshHostPhase {
   /// 正在注入 cookie 与加载。

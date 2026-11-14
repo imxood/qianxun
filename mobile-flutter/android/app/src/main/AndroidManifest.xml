@@ -11,6 +11,13 @@
         android:name="android.hardware.camera"
         android:required="false"/>
 
+    <!-- 语音输入（BUG-B）：DSH 页面的麦克风按钮走 getUserMedia，
+         WebView 的 WebChromeClient.onPermissionRequest 只有在宿主
+         已有 RECORD_AUDIO 运行时授权时才能 grant——缺这两条 manifest
+         权限时授权弹窗根本不会出现，页面侧表现为「麦克风权限未开启」。 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+
     <application
         android:label="千寻"
         android:name="${applicationName}"
