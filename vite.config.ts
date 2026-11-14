@@ -25,6 +25,12 @@ export default defineConfig({
         '**/src-tauri/target/**',
         '**/.*.tmpdir/**',
         '**/.tmp/**',
+        // Flutter 子工程不在 PC 前端模块图里；flutter test/build 会锁
+        // build/test_cache 下的文件，chokidar fs.watch 撞 EBUSY 直接崩掉
+        // dev server（实测 2026-11-14：flutter 构建期间 Vite watch
+        // mobile-flutter/build/test_cache → EBUSY → beforeDevCommand 退出）。
+        '**/mobile-flutter/**',
+        '**/build/**',
         // 文档不在前端模块图里，但 Vite 见到变更会回退整页 reload，打断
         // 人工验证（实测 2026-11-12：改 docs/04 后 1 秒 page reload）。
         // Tauri watcher 只监听 src-tauri/，docs 变更本就不触发 Rust 重编。
