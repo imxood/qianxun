@@ -27,6 +27,8 @@ import '../../../data/server/qx_server_client.dart';
 import '../../../data/store/connection_store.dart';
 import 'dsh_credential.dart';
 import 'webview_file_chooser.dart';
+// 原生 WebSocket 桥（华为 WebView send() 丢帧 bug 的绕行，§16）。
+// 原生 WS 桥门控(§16):仅华为系设备启用桥;非华为走标准 WebView WS。
 // 返回键三级递进的判定（`decideBackAction` / `DshBackAction`）在
 // `webview_host_state.dart` 里——那是纯函数，测试直接钉它。
 import 'webview_host_state.dart';
@@ -66,6 +68,13 @@ class _DshPageState extends ConsumerState<DshPage> {
   WebViewController? _controller;
 
   String? _loadError;
+
+  // 老 WebView API 补丁(§16.8 华为 114 内核缺 Promise.withResolvers/
+  // AbortSignal.any/URL.canParse,client 每次连接尝试即崩)。通用注入:
+  // 所有设备都注入,每个 polyfill 自带 typeof 守卫,现代内核零副作用
+  // (§16.9:桥已退役,这是唯一保留的 WS 相关件)。
+  Future<String>? _polyfillJs;
+
 
   @override
   void initState() {
@@ -132,7 +141,7 @@ class _DshPageState extends ConsumerState<DshPage> {
     final controller = await _buildWebView(url);
     _controller = controller;
 
-    // ⚠️ 必须剥掉 query —— 旧数据的 url 里带 `?token=<64hex>`，
+    // ⚠️ 必须剥掉 query —— 旧数据的 url 里带 `?token=<64hex>`,
     // 直接加载会让它进 WebView 的历史与（万一的）日志。
     // token 已经进 cookie 了，url 不需要再带一遍。
     final target = stripCredential(url).resolve('/');
@@ -171,6 +180,9 @@ class _DshPageState extends ConsumerState<DshPage> {
     final server =
         '${url.scheme}://${url.host}${url.hasPort ? ':${url.port}' : ''}';
 
+    // wsCookie 提到方法级:try/finally 结束后 case 内的局部变量不可见,
+    // 而 _buildWebView 在 finally 之后才调用。
+    String? wsCookie;
     final client = QxServerClient();
     try {
       final enter =
@@ -187,18 +199,18 @@ class _DshPageState extends ConsumerState<DshPage> {
               domain: domain,
             ));
           }
-          final cookie = cookieHeader(
+          wsCookie = cookieHeader(
             cookies['qx_token'],
             qxIid: cookies['qx_iid'],
           );
-          if (cookie == null) {
+          if (wsCookie == null) {
             setState(() => _loadError = '服务器没有下发登录 cookie，请重新扫码配对。');
             return;
           }
           final warm = await client.warmInstance(
             server: server,
             iid: iid,
-            cookie: cookie,
+            cookie: wsCookie,
           );
           switch (warm) {
             case FleetOk():
@@ -241,6 +253,12 @@ class _DshPageState extends ConsumerState<DshPage> {
             qxlog.info(
                 'dsh', '页面开始加载 ${parsed?.host ?? '?'}${parsed?.path ?? ''}');
             if (mounted) setState(() => _loadError = null);
+            // 老 WebView polyfill(§16.8):通用注入,先于页面 bundle。
+            // 用 State 字段而非局部变量:链式构造期局部变量还没声明。
+            final live = _controller;
+            if (live != null) {
+              unawaited(_injectWebviewPolyfill(live));
+            }
           },
           onPageFinished: (uri) async {
             qxlog.info('dsh', '页面加载完成 ${Uri.tryParse(uri)?.path ?? uri}');
@@ -423,6 +441,22 @@ class _DshPageState extends ConsumerState<DshPage> {
             )
             .catchError((Object _) {}),
       );
+    }
+  }
+
+  /// 注入老 WebView polyfill(§16.8 华为 114 缺
+  /// Promise.withResolvers/AbortSignal.any/URL.canParse)。
+  ///
+  /// 与桥/shim 完全解耦:所有平台所有设备都注入(每个 polyfill 都带
+  /// `typeof X === 'function'` 前置守卫,现代内核零副作用)。onPageStarted
+  /// 每次导航触发,先于 shim 与页面 bundle。
+  Future<void> _injectWebviewPolyfill(WebViewController controller) async {
+    try {
+      _polyfillJs ??= rootBundle.loadString('assets/qx_webview_polyfill.js');
+      await controller.runJavaScript(await _polyfillJs!);
+    } catch (error) {
+      // 页面导航走了/控制器释放:下一次 onPageStarted 再注入。
+      qxlog.warn('dsh', 'polyfill 注入失败:$error');
     }
   }
 

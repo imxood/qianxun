@@ -24,8 +24,17 @@ publish_to: "none"
 # 远高于任何历史值，不会再撞降级拦截。以后递增只需把 N 往上加。
 # （2026-11-14 M1/M2/M3：0.3.2+30001，新增 mobile_scanner。）
 # （2026-11-14 BUG-A/BUG-B：0.3.3+30002，键盘兜底资产+麦克风权限。）
-version: 0.3.3+30002
-
+# （2026-11-14 原生 WS 桥：0.3.4+30003；华为门控版：0.3.5+30004。）
+# （2026-11-14 WS 诊断版：0.3.6+30005，桥补 close#N 日志(存活时长取证)。）
+# （2026-11-14 WS socket 级取证版：0.3.6+30006，done#N+closeCode+15s ping。）
+# （2026-11-14 WS send 路由取证版：0.3.6+30007，shim send 遥测+桥丢帧日志。）
+# (2026-11-14 WS 全局替换版:0.3.6+30008,shim 替换 window.WebSocket,mux 回退也走桥。)
+# (2026-11-14 WsLog 观测版:0.3.6+30009,shim ev/drop 上报落 qxlog。)
+# (2026-11-14 三信号观测版:0.3.6+30010,shim 安装回执+ctor 日志+emit 日志。)
+# (2026-11-14 5 参直传版:0.3.6+30011,emit 按分发器签名逐位传参。)
+# (2026-11-14 id 契约版:0.3.6+30012,id>0 守卫只限 open/send/close,log(id=0)放行。)
+# (30013: fire() 插桩 listener 计数+异常 slog,定位 S5=0。)
+version: 0.3.9+30022
 environment:
   sdk: ">=3.5.0 <4.0.0"
 
@@ -94,6 +103,7 @@ flutter:
     # minimal-input）未部署/未生效时由壳注入（dsh_page.dart 探测
     # `window.__qxKb` 失败后 loadString+runJavaScript）。
     - assets/qx_keyboard_fallback.js
+    - assets/qx_webview_polyfill.js
   fonts:
     # 自带 JetBrains Mono 子集：工具输出与代码块用，不依赖运行时网络。
     - family: QxMono
