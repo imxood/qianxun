@@ -1120,7 +1120,6 @@ export interface SelfCheck {
 export interface FleetPeer {
   instanceId: string;
   name: string;
-  hostname: string | null;
   online: boolean;
   /** 实例上报的千寻版本（未上报 = null）。 */
   qianxun: string | null;

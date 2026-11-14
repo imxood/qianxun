@@ -521,10 +521,14 @@
                   {peer.online ? '在线' : '离线'}
                 </span>
                 <span class="min-w-0 flex-1 truncate text-fg">
-                  {peer.name}{peer.hostname ? `（${peer.hostname}）` : ''}
+                  {peer.name}
+                  <span class="text-xs text-muted">{peer.instanceId}</span>
                 </span>
                 {#if peer.qianxun}
                   <span class="shrink-0 text-xs text-muted tabular-nums">千寻 {peer.qianxun}</span>
+                {/if}
+                {#if peer.dsh}
+                  <span class="shrink-0 text-xs text-muted tabular-nums">DSH {peer.dsh}</span>
                 {/if}
               </li>
             {/each}

@@ -21,6 +21,8 @@ const BACKOFF_START: Duration = Duration::from_millis(500);
 const BACKOFF_CAP: Duration = Duration::from_secs(32);
 /// 心跳周期（服务端 welcome 约定 20s；千寻单侧发起）。
 const HEARTBEAT: Duration = Duration::from_secs(20);
+/// 舰队快照兜底刷新周期（FleetChanged 广播会立即触发额外刷新）。
+const FLEET_INTERVAL: Duration = Duration::from_secs(30);
 /// 等 hello 应答 / 配对码应答的超时。
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const PAIR_REPLY_TIMEOUT: Duration = Duration::from_secs(6);
@@ -46,6 +48,9 @@ pub struct OnlineStatus {
     /// 最近收到的信箱邮件（新在前，截断 [MAX_MAILBOX] 条；收到即 ack，本地仅展示）。
     #[serde(default)]
     pub mailbox: Vec<MailEntry>,
+    /// 服务端实例舰队快照（FleetGet/FleetSnapshot，30s 刷新；FleetChanged 立即刷）。
+    #[serde(default)]
+    pub fleet: Vec<FleetPeer>,
 }
 
 /// 信箱里的一封信（前端展示形态；payload 原样透传）。
@@ -63,6 +68,20 @@ pub struct MailEntry {
 
 /// 本地邮箱展示上限（超出丢弃最旧；服务端才是持久层）。
 const MAX_MAILBOX: usize = 100;
+
+/// 舰队里的一台实例（前端展示形态；`selfInstance` = 自己，前端过滤用）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetPeer {
+    pub instance_id: String,
+    pub name: String,
+    pub online: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qianxun: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dsh: Option<String>,
+    pub self_instance: bool,
+}
 
 impl From<qx_server::protocol::MailItem> for MailEntry {
     fn from(item: qx_server::protocol::MailItem) -> Self {
@@ -206,6 +225,7 @@ pub fn sync(app: &AppHandle) {
         last_pair: None,
         features: Vec::new(),
         mailbox: Vec::new(),
+        fleet: Vec::new(),
     }));
     let ctrl = Arc::new(Mutex::new(None));
     let pair_reply = Arc::new(Mutex::new(None));
@@ -419,6 +439,12 @@ async fn session_loop(
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await; // 首个立即 tick 跳过。
+                            // 舰队快照：上线即拉一次，此后按 [FLEET_INTERVAL] 兜底刷新。
+    if ctrl_tx.send(Frame::FleetGet).await.is_err() {
+        return SessionEnd::Reconnect("请求舰队快照失败".into());
+    }
+    let mut fleet_tick = tokio::time::interval(FLEET_INTERVAL);
+    fleet_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = shutdown.changed() => return SessionEnd::Stop("停机".into()),
@@ -452,6 +478,15 @@ async fn session_loop(
                     }
                     Frame::PairGranted { device_id, name } => {
                         crate::logging::log("info", &format!("[服务器] 新设备已配对：{name}（{device_id}）"));
+                    }
+                    // ---- 舰队（R5：快照整体替换；变更广播立即补拉）----
+                    Frame::FleetSnapshot { instances } => {
+                        record_fleet(status, instances);
+                    }
+                    Frame::FleetChanged => {
+                        if ctrl_tx.send(Frame::FleetGet).await.is_err() {
+                            return SessionEnd::Reconnect("请求舰队快照失败".into());
+                        }
                     }
                     // ---- 信箱（R5：收到即 ack，at-least-once 由服务端重投兜底）----
                     Frame::MailBoxed { items } => {
@@ -507,6 +542,11 @@ async fn session_loop(
                     return SessionEnd::Reconnect("发送心跳失败".into());
                 }
             }
+            _ = fleet_tick.tick() => {
+                if ctrl_tx.send(Frame::FleetGet).await.is_err() {
+                    return SessionEnd::Reconnect("请求舰队快照失败".into());
+                }
+            }
         }
     }
 }
@@ -544,6 +584,30 @@ fn resolve_devices(
     if let Some(sender) = slot.lock().unwrap().take() {
         let _ = sender.send(devices);
     }
+}
+
+/// 舰队快照落状态：整体替换（快照语义）；`selfInstance` 按 instance_id 标记。
+fn record_fleet(
+    status: &watch::Sender<Arc<OnlineStatus>>,
+    instances: Vec<qx_server::protocol::FleetInstance>,
+) {
+    let me = status.borrow().instance_id.clone();
+    let peers: Vec<FleetPeer> = instances
+        .into_iter()
+        .map(|instance| FleetPeer {
+            self_instance: instance.id == me,
+            instance_id: instance.id,
+            name: instance.name,
+            online: instance.online,
+            qianxun: instance.qianxun,
+            dsh: instance.dsh,
+        })
+        .collect();
+    status.send_modify(|current| {
+        let mut next = (**current).clone();
+        next.fleet = peers;
+        *current = Arc::new(next);
+    });
 }
 
 // ---- IPC 侧 API ----
@@ -782,6 +846,44 @@ mod tests {
             snapshot.mailbox[0].id,
             format!("flood-{}", MAX_MAILBOX + 19)
         );
+    }
+
+    #[test]
+    fn 舰队快照入状态与自身标记() {
+        use qx_server::protocol::FleetInstance;
+
+        let (tx, _rx) = watch::channel(Arc::new(OnlineStatus {
+            instance_id: "pc-f5692e40".into(),
+            ..OnlineStatus::default()
+        }));
+        let instance = |id: &str, name: &str, online: bool, dsh: Option<&str>| FleetInstance {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            online,
+            qianxun: None,
+            dsh: dsh.map(str::to_owned),
+        };
+
+        record_fleet(
+            &tx,
+            vec![
+                instance("pc-f5692e40", "本机", true, None),
+                instance("mail-a", "mail-a", true, Some("1.2.3")),
+                instance("mail-b", "mail-b", false, None),
+            ],
+        );
+        let snapshot = (**tx.borrow()).clone();
+        assert_eq!(snapshot.fleet.len(), 3);
+        assert!(snapshot.fleet[0].self_instance, "自己应被标记 selfInstance");
+        assert!(!snapshot.fleet[1].self_instance && !snapshot.fleet[2].self_instance);
+        assert!(snapshot.fleet[1].online);
+        assert_eq!(snapshot.fleet[1].dsh.as_deref(), Some("1.2.3"));
+
+        // 快照语义：下一轮整体替换（消失的实例不残留）。
+        record_fleet(&tx, vec![instance("mail-a", "mail-a", false, None)]);
+        let snapshot = (**tx.borrow()).clone();
+        assert_eq!(snapshot.fleet.len(), 1);
+        assert!(!snapshot.fleet[0].online);
     }
 
     /// 端到端（docs/19 M1 验收主链路）：内存库起真边缘（qx-server web::serve），

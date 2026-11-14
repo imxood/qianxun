@@ -121,6 +121,11 @@ struct SyncState {
     revs: BTreeMap<String, u64>,
     /// 上次同步确认的内容指纹 sha256（按同步 id）——dirty 判定基准。
     fingerprints: BTreeMap<String, String>,
+    /// 服务端随机 id（无 .md 后缀，如 flutter 端笔记）→ 本地文件名（含 .md）。
+    /// 同步 id 恒为服务端原始 id（revs/fingerprints/URL 都用它），映射只决定
+    /// 落盘文件名；首次拉取生成、此后复用（幂等），title 碰撞追加序号消歧。
+    #[serde(default)]
+    note_names: BTreeMap<String, String>,
 }
 
 /// 一次同步的结果摘要（IPC 可见）。
@@ -252,10 +257,16 @@ async fn tick(app: &tauri::AppHandle) {
                 s.last_report = Some(report);
             });
         }
-        Err(cause) => set_status(|s| {
-            s.state = "error".into();
-            s.last_error = Some(cause.to_string());
-        }),
+        Err(cause) => {
+            // 忙（上一轮还在跑）不算错误：保留原状态，不被「进行中」覆盖。
+            if cause.to_string().contains(BUSY_MSG) {
+                return;
+            }
+            set_status(|s| {
+                s.state = "error".into();
+                s.last_error = Some(cause.to_string());
+            });
+        }
     }
 }
 
@@ -276,13 +287,16 @@ pub fn sync_remote_status() -> RemoteSyncStatus {
 // 同步主流程
 // ---------------------------------------------------------------------------
 
+/// BUSY 抢占失败的哨兵消息（tick 识别为「忙」而非错误，不覆盖既有状态）。
+const BUSY_MSG: &str = "上一轮同步仍在进行中";
+
 /// 一轮完整同步：先拉（远端变更落地，减少无谓冲突）后推（CAS 上传变更）。
 pub async fn run_once(cfg: &SyncConfig) -> Result<SyncReport> {
     if BUSY
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return Err(Error::Sync("上一轮同步仍在进行中".into()));
+        return Err(Error::Sync(BUSY_MSG.into()));
     }
     let result = run_inner(cfg).await;
     BUSY.store(false, Ordering::SeqCst);
@@ -291,6 +305,7 @@ pub async fn run_once(cfg: &SyncConfig) -> Result<SyncReport> {
 
 async fn run_inner(cfg: &SyncConfig) -> Result<SyncReport> {
     let mut state = load_state(cfg);
+    migrate_legacy_note_files(cfg, &mut state);
     let mut report = SyncReport::default();
     let mut errors: Vec<String> = Vec::new();
 
@@ -301,8 +316,11 @@ async fn run_inner(cfg: &SyncConfig) -> Result<SyncReport> {
 
     // ---- 推：白名单扫描 + sha256 变更检测 + baseRev CAS ----
     let entries = collect_entries(cfg, &mut report.skipped);
-    let live: std::collections::BTreeSet<String> =
-        entries.iter().map(|entry| entry.id.clone()).collect();
+    // 本地删除检测按「同步 id」口径（映射后的原 id）对齐 fp 记账键。
+    let live: std::collections::BTreeSet<String> = entries
+        .iter()
+        .map(|entry| sync_id_for(&state, entry.kind, &entry.id))
+        .collect();
     // 本地删除检测：上次已同步、现在白名单里没有了（首版不推删，仅计数）。
     report.deleted_local = state
         .fingerprints
@@ -325,9 +343,13 @@ async fn run_inner(cfg: &SyncConfig) -> Result<SyncReport> {
         }
         let content = text.to_owned();
         let fingerprint = sha_hex(content.as_bytes());
+        // note 的同步 id 恒为服务端原始 id：flutter 笔经映射落盘（<title>.md），
+        // 文件名反查回原 id；PC 原生笔记（文件名即 id）映射到自身，行为不变。
+        // revs/fingerprints 全部按同步 id 记账，fp 短路与 baseRev 才能命中。
+        let sync_id = sync_id_for(&state, entry.kind, &entry.id);
         if state
             .fingerprints
-            .get(&entry.id)
+            .get(&sync_id)
             .is_some_and(|known| *known == fingerprint)
         {
             continue; // 内容未变
@@ -342,11 +364,11 @@ async fn run_inner(cfg: &SyncConfig) -> Result<SyncReport> {
                 continue;
             }
         }
-        let base_rev = state.revs.get(&entry.id).copied();
-        match push_one(cfg, entry, &content, base_rev).await {
+        let base_rev = state.revs.get(&sync_id).copied();
+        match push_one(cfg, entry, &sync_id, &content, base_rev).await {
             Ok(PushOutcome::Synced { rev }) => {
-                state.revs.insert(entry.id.clone(), rev);
-                state.fingerprints.insert(entry.id.clone(), fingerprint);
+                state.revs.insert(sync_id.clone(), rev);
+                state.fingerprints.insert(sync_id, fingerprint);
                 report.pushed += 1;
             }
             Ok(PushOutcome::Conflict { rev }) => {
@@ -356,7 +378,7 @@ async fn run_inner(cfg: &SyncConfig) -> Result<SyncReport> {
                 // 走（远端落 remote-conflict 副本、本地保留），随后以新
                 // baseRev 覆盖服务端收敛。rev=0（响应解析失败）不推进，幂等重试。
                 if rev > 0 {
-                    state.revs.insert(entry.id.clone(), rev);
+                    state.revs.insert(sync_id.clone(), rev);
                 }
                 report.conflicts += 1;
             }
@@ -373,7 +395,18 @@ async fn run_inner(cfg: &SyncConfig) -> Result<SyncReport> {
     if errors.is_empty() {
         Ok(report)
     } else {
-        Err(Error::Sync(errors.join("；")))
+        // lastError 有 UI 展示面：只留前 8 条 + 总数（数百文件的错误串可达几十 KB）。
+        const MAX_ERROR_LINES: usize = 8;
+        let summary = if errors.len() > MAX_ERROR_LINES {
+            format!(
+                "{}；…等共 {} 条错误",
+                errors[..MAX_ERROR_LINES].join("；"),
+                errors.len()
+            )
+        } else {
+            errors.join("；")
+        };
+        Err(Error::Sync(summary))
     }
 }
 
@@ -411,6 +444,10 @@ struct RemoteChange {
     /// 内容指纹：content = null 且非墓碑时经 blob 端点取回（校验此哈希）。
     #[serde(default, rename = "contentHash")]
     content_hash: Option<String>,
+    /// note 行的展示标题（服务端独立字段；flutter 端 id 是随机串，文件名
+    /// 规范化取它）。
+    #[serde(default)]
+    title: Option<String>,
     #[serde(default)]
     rev: u64,
 }
@@ -493,8 +530,22 @@ async fn pull(cfg: &SyncConfig, state: &mut SyncState, report: &mut SyncReport) 
             report.skipped += 1;
             continue;
         }
+        // note 文件名规范化：服务端 id 未必带 .md（flutter 端用随机 id、
+        // title 独立字段）——落盘统一 <sanitize(title)>.md，映射进
+        // SyncState.note_names 保证幂等；同步 id 恒为服务端原始 id。
+        let local_rel = if kind == SyncKind::Note && !id.to_lowercase().ends_with(".md") {
+            match note_filename(&mut state.note_names, &id, change.title.as_deref()) {
+                Some(name) => name,
+                None => {
+                    report.skipped += 1;
+                    continue;
+                }
+            }
+        } else {
+            id.clone()
+        };
         if change.deleted {
-            match apply_remote_deletion(cfg, &id, kind) {
+            match apply_remote_deletion(cfg, &local_rel, kind) {
                 Ok(applied) => {
                     if applied {
                         report.pulled += 1;
@@ -529,7 +580,7 @@ async fn pull(cfg: &SyncConfig, state: &mut SyncState, report: &mut SyncReport) 
             raw
         };
         let known_fp = state.fingerprints.get(&id).cloned();
-        match apply_remote_content(cfg, &id, kind, &text, known_fp.as_deref()) {
+        match apply_remote_content(cfg, &local_rel, kind, &text, known_fp.as_deref()) {
             Ok(ApplyOutcome::Unchanged) => {}
             Ok(ApplyOutcome::Applied) => {
                 report.pulled += 1;
@@ -582,12 +633,16 @@ enum PushOutcome {
 async fn push_one(
     cfg: &SyncConfig,
     entry: &Entry,
+    sync_id: &str,
     content: &str,
     base_rev: Option<u64>,
 ) -> Result<PushOutcome> {
+    // 服务端 NotePutBody/KvPutBody 的 base_rev 是 i64——serde 拒显式 null（422）；
+    // 首推语义 baseRev=0（空键 cur_rev=0，CAS 相等通过）。
+    let base = base_rev.unwrap_or_default();
     let (url, payload) = match entry.kind {
-        // note：服务端 NotePutBody = {baseRev,title,tags,body}——正文在 body；
-        // title/tags 是列表展示元数据，取文件名 stem、空 tags。
+        // note：URL 用服务端原始 id（sync_id，flutter 笔为随机串），title 取
+        // 文件名 stem（展示元数据）；tags 空。
         SyncKind::Note => {
             let title = entry
                 .id
@@ -597,9 +652,9 @@ async fn push_one(
                 .trim_end_matches(".md")
                 .to_owned();
             (
-                format!("{}/api/notes/{}", cfg.api_base, encode_segments(&entry.id)),
+                format!("{}/api/notes/{}", cfg.api_base, encode_segments(sync_id)),
                 serde_json::json!({
-                    "baseRev": base_rev,
+                    "baseRev": base,
                     "title": title,
                     "tags": [],
                     "body": content,
@@ -608,6 +663,8 @@ async fn push_one(
         }
         // kv：服务端把 value 当任意 JSON 序列化存储——传 JSON 字符串，
         // changes 回读 content 即同形文本（客户端拉取侧解码一层引号）。
+        // key 走单段编码：服务端路由 `/api/kv/{ns}/{key}` 的 key 是单段提取，
+        // 多段键（skills/**）斜杠必须转 %2F。
         SyncKind::Kv => {
             let ns = entry.ns.expect("kv 必带 ns");
             (
@@ -615,9 +672,9 @@ async fn push_one(
                     "{}/api/kv/{}/{}",
                     cfg.api_base,
                     ns,
-                    encode_segments(&entry.id)
+                    encode_single_segment(&entry.id)
                 ),
-                serde_json::json!({ "baseRev": base_rev, "value": content }),
+                serde_json::json!({ "baseRev": base, "value": content }),
             )
         }
     };
@@ -677,14 +734,15 @@ enum ApplyOutcome {
 
 /// 应用远端内容：clean（内容与上次同步指纹一致）才直接覆盖；
 /// 本地 dirty 时远端内容写 `<stem>.remote-conflict-<ts>.md` 副本、本地保留。
+/// `local_rel` 是本地相对落点（note 经 note_names 映射，kv = 同步 id）。
 fn apply_remote_content(
     cfg: &SyncConfig,
-    id: &str,
+    local_rel: &str,
     kind: SyncKind,
     text: &str,
     known_fp: Option<&str>,
 ) -> Result<ApplyOutcome> {
-    let path = resolve_local(cfg, id, kind)?;
+    let path = resolve_local(cfg, local_rel, kind)?;
     let local = std::fs::read_to_string(&path).ok();
     if local.as_deref() == Some(text) {
         return Ok(ApplyOutcome::Unchanged);
@@ -711,8 +769,8 @@ fn apply_remote_content(
 
 /// 应用远端删除：clean 文件先备份进 vault `.trash/` 再删；
 /// 本地 dirty（有未同步修改）时保留本地（本地赢，不删）。
-fn apply_remote_deletion(cfg: &SyncConfig, id: &str, kind: SyncKind) -> Result<bool> {
-    let path = resolve_local(cfg, id, kind)?;
+fn apply_remote_deletion(cfg: &SyncConfig, local_rel: &str, kind: SyncKind) -> Result<bool> {
+    let path = resolve_local(cfg, local_rel, kind)?;
     if !path.exists() {
         return Ok(false);
     }
@@ -918,6 +976,96 @@ fn valid_rel_id(id: &str) -> bool {
         && !id.split('/').any(|part| part == "..")
 }
 
+/// entry.id(本地文件名)→ 服务端同步 id:note 经 note_names 反查原 id
+/// (PC 原生笔记文件名即 id,映射到自身);kv 即键本身。
+fn sync_id_for(state: &SyncState, kind: SyncKind, id: &str) -> String {
+    if kind == SyncKind::Note {
+        state
+            .note_names
+            .iter()
+            .find(|(_, name)| name.as_str() == id)
+            .map(|(sid, _)| sid.clone())
+            .unwrap_or_else(|| id.to_owned())
+    } else {
+        id.to_owned()
+    }
+}
+
+/// 存量自愈迁移:修复前的 pull 会把 flutter 随机 id 笔记落成无后缀文件
+/// (revs/fp 记在该 id 上)。每轮开头把这类存量重命名为规范名并登记映射,
+/// 让它们进入新模型;已迁移(note_names 有映射)或文件已不存在时跳过。
+/// 迁移失败回退映射登记,不阻塞同步,下轮文件可用时再试。
+fn migrate_legacy_note_files(cfg: &SyncConfig, state: &mut SyncState) {
+    let legacy: Vec<String> = state
+        .revs
+        .keys()
+        .filter(|id| {
+            !id.contains('/') && !id.ends_with(".md") && !state.note_names.contains_key(id.as_str())
+        })
+        .cloned()
+        .collect();
+    for id in legacy {
+        if !cfg.vault.join(&id).is_file() {
+            continue;
+        }
+        // 迁移时拿不到 title,规范名回退为 <id>.md。
+        let Some(new_rel) = note_filename(&mut state.note_names, &id, None) else {
+            continue;
+        };
+        if std::fs::rename(cfg.vault.join(&id), cfg.vault.join(&new_rel)).is_err() {
+            state.note_names.remove(&id);
+        }
+    }
+}
+
+/// 服务端随机 id → 本地文件名（带 .md）：已有映射复用（幂等），首次按
+/// title 生成、title 空则回退 id；与既有映射值碰撞时追加 -N 消歧。
+/// 返回 None 表示 title/id 都无法构成文件名（跳过该行）。
+fn note_filename(
+    note_names: &mut BTreeMap<String, String>,
+    id: &str,
+    title: Option<&str>,
+) -> Option<String> {
+    if let Some(existing) = note_names.get(id) {
+        return Some(existing.clone());
+    }
+    let stem_src = title.map(str::trim).filter(|t| !t.is_empty()).unwrap_or(id);
+    let mut stem = sanitize_filename(stem_src);
+    if stem.is_empty() {
+        stem = sanitize_filename(id);
+    }
+    if stem.is_empty() {
+        return None;
+    }
+    let mut candidate = format!("{stem}.md");
+    let mut seq = 1u32;
+    while note_names.values().any(|name| *name == candidate) {
+        seq += 1;
+        candidate = format!("{stem}-{seq}.md");
+    }
+    note_names.insert(id.to_owned(), candidate.clone());
+    Some(candidate)
+}
+
+/// 文件名净化：Windows/Unix 通用非法字符 → '_'、剔除控制符与首尾空白、
+/// 去尾部点（Windows 尾点非法）、限 80 字符（给消歧后缀留余量）。
+fn sanitize_filename(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => out.push('_'),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    let trimmed = out.trim().trim_end_matches('.').trim();
+    if trimmed.chars().count() > 80 {
+        trimmed.chars().take(80).collect()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// id → 本地绝对路径（note→vault、kv→dsh-home；配合 valid_rel_id 双保险）。
 fn resolve_local(cfg: &SyncConfig, id: &str, kind: SyncKind) -> Result<PathBuf> {
     if !valid_rel_id(id) {
@@ -932,10 +1080,19 @@ fn resolve_local(cfg: &SyncConfig, id: &str, kind: SyncKind) -> Result<PathBuf> 
 
 /// 路径段百分号编码（URL path 未保留字符直通）。
 fn encode_segments(id: &str) -> String {
-    let mut out = String::with_capacity(id.len());
-    for byte in id.bytes() {
+    id.split('/')
+        .map(encode_single_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// 单段值编码：斜杠也转 %2F——kv 路由 `/api/kv/{ns}/{key}` 的 key 是单段
+/// 提取（axum Path 解码 %2F 后原样含斜杠进 handler），skills/** 多段键必须整段编码。
+fn encode_single_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
         match byte {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(byte as char);
             }
             _ => out.push_str(&format!("%{byte:02X}")),
@@ -991,7 +1148,6 @@ mod tests {
         kv: Mutex<BTreeMap<String, (String, u64)>>,
         blobs: Mutex<BTreeMap<String, Vec<u8>>>,
         log: Mutex<Vec<LogEntry>>,
-        next_rev: std::sync::atomic::AtomicU64,
     }
 
     /// mock 侧镜像：超限正文写入 blobs（模拟服务端 note_put/kv_put 行为）。
@@ -1013,6 +1169,8 @@ mod tests {
         ns: String,
         /// kv 行的 key（URL 段，note 行复用 id）。
         key: String,
+        /// note 行展示标题（flutter 端 id 与文件名解耦时由行携带）。
+        title: String,
         rev: u64,
     }
 
@@ -1041,7 +1199,7 @@ mod tests {
             // 行形状对齐服务端 change_json：note 行带 id、kv 行带 namespace+key；
             // content 统一字段（null = 删除墓碑或超限走 blob），超限行带 contentHash。
             let mut item = if entry.kind == "note" {
-                serde_json::json!({ "kind": "note", "id": entry.id })
+                serde_json::json!({ "kind": "note", "id": entry.id, "title": entry.title })
             } else {
                 serde_json::json!({
                     "kind": "kv", "namespace": entry.ns, "key": entry.key
@@ -1073,9 +1231,15 @@ mod tests {
         AxPath(id): AxPath<String>,
         Json(payload): Json<serde_json::Value>,
     ) -> Response {
+        // 忠实服务端 serde：NotePutBody.base_rev 是 i64，显式 null 被 Json
+        // extractor 拒（422 Unprocessable Entity）——客户端必须发 0 或省略。
+        if payload.get("baseRev") == Some(&serde_json::Value::Null) {
+            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+        }
         // NotePutBody{baseRev,title,tags,body}——正文在 body；超限镜像 blobs
         //（模拟服务端 note_put）。
         let body = payload["body"].as_str().unwrap_or_default().to_owned();
+        let title = payload["title"].as_str().unwrap_or_default().to_owned();
         mirror_blob(&mock, &body);
         let deleted = payload["deleted"].as_bool().unwrap_or(false);
         put_entry(
@@ -1087,6 +1251,7 @@ mod tests {
             "",
             &body,
             deleted,
+            &title,
             payload["baseRev"].as_u64(),
         )
         .await
@@ -1097,6 +1262,10 @@ mod tests {
         AxPath((ns, key)): AxPath<(String, String)>,
         Json(payload): Json<serde_json::Value>,
     ) -> Response {
+        // 忠实服务端 serde：KvPutBody.base_rev 是 i64，显式 null→422。
+        if payload.get("baseRev") == Some(&serde_json::Value::Null) {
+            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+        }
         // KvPutBody{baseRev,value:任意 JSON}——serde_json::to_vec 存储（字符串带引号）。
         let stored = match payload.get("value") {
             Some(json) => serde_json::to_vec(json)
@@ -1116,6 +1285,7 @@ mod tests {
             &ns,
             &stored,
             deleted,
+            "",
             payload["baseRev"].as_u64(),
         )
         .await
@@ -1131,6 +1301,7 @@ mod tests {
         ns: &str,
         content: &str,
         deleted: bool,
+        title: &str,
         base: Option<u64>,
     ) -> Response {
         let mut guard = table.lock().unwrap();
@@ -1151,9 +1322,11 @@ mod tests {
             }
             _ => {}
         }
-        let rev = mock
-            .next_rev
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let rev = match guard.get(id) {
+            // rev 语义对齐服务端 note_put/kv_put：命中 = cur_rev + 1，首推 = 1。
+            Some((_, current_rev)) => current_rev + 1,
+            None => 1,
+        };
         if deleted {
             guard.remove(id);
         } else {
@@ -1165,6 +1338,7 @@ mod tests {
             id: id.to_owned(),
             ns: ns.to_owned(),
             key: key.to_owned(),
+            title: title.to_owned(),
             rev,
         });
         (StatusCode::OK, Json(serde_json::json!({ "rev": rev }))).into_response()
@@ -1209,16 +1383,15 @@ mod tests {
             kv: Mutex::new(BTreeMap::new()),
             blobs: Mutex::new(BTreeMap::new()),
             log: Mutex::new(Vec::new()),
-            next_rev: std::sync::atomic::AtomicU64::new(1),
         });
         let app = Router::new()
             .route("/api/sync/changes", get(changes))
             .route(
-                "/api/notes/{*id}",
+                "/api/notes/{id}",
                 put(put_note).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
             )
             .route(
-                "/api/kv/{ns}/{*key}",
+                "/api/kv/{ns}/{key}",
                 put(put_kv).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
             )
             .route(
@@ -1247,13 +1420,36 @@ mod tests {
         }
     }
 
+    /// 测试注入前算「服务端下一 rev」= 当前表内 rev+1（无键=1），
+    /// 对齐 note_put/kv_put 的 rev 语义。
+    fn next_server_rev(mock: &Mock, id: &str, kind: &str) -> u64 {
+        let table = if kind == "note" {
+            &mock.notes
+        } else {
+            &mock.kv
+        };
+        table
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|(_, rev)| rev + 1)
+            .unwrap_or(1)
+    }
+
     /// 测试注入「另一端」的 note 变更 log 行（change_json 的 note 行形状）。
+    /// `title` 传空串 = 行不带 title（PC 原生文件名 id 形态）。
     fn push_note_log(mock: &Mock, id: &str, rev: u64) {
+        push_note_log_titled(mock, id, rev, "");
+    }
+
+    /// 带 title 的注入（flutter 随机 id 形态：id 无 .md、title 独立）。
+    fn push_note_log_titled(mock: &Mock, id: &str, rev: u64, title: &str) {
         mock.log.lock().unwrap().push(LogEntry {
             kind: "note",
             id: id.to_owned(),
             ns: String::new(),
             key: id.to_owned(),
+            title: title.to_owned(),
             rev,
         });
     }
@@ -1269,6 +1465,7 @@ mod tests {
             id: format!("{ns}/{key}"),
             ns: ns.to_owned(),
             key: key.to_owned(),
+            title: String::new(),
             rev,
         });
     }
@@ -1308,6 +1505,145 @@ mod tests {
         assert_eq!(report2.pushed, 0);
         assert_eq!(report2.pulled, 0);
         assert_eq!(report2.skipped, 0);
+
+        let _ = std::fs::remove_dir_all(&vault);
+        let _ = std::fs::remove_dir_all(&dsh);
+    }
+
+    /// skills/** 多段键经 %2F 编码往返：服务端 kv 路由 key 是单段提取，
+    /// 客户端多段键（skills/design/SKILL.md）斜杠必须编码 %2F，
+    /// 服务端 Path 解码后原样含斜杠落表/回推。
+    #[tokio::test]
+    async fn skills多段键经百分号编码往返() {
+        let (base, mock) = spawn_mock().await;
+        let (vault_a, dsh_a) = temp_roots("kv-multipath-a");
+        let (vault_b, dsh_b) = temp_roots("kv-multipath-b");
+        let skill_rel = "skills/design/SKILL.md";
+        let skill_body = "# design skill\n多段键内容\n";
+        // skills 白名单扫的是 dsh_home/skills(不是 vault)——文件放 dsh 端。
+        std::fs::create_dir_all(dsh_a.join("skills/design")).unwrap();
+        std::fs::write(dsh_a.join(skill_rel), skill_body).unwrap();
+
+        let cfg_a = test_cfg(&base, &vault_a, &dsh_a);
+        let report_a = run_inner(&cfg_a).await.expect("A 端推送多段键");
+        assert_eq!(report_a.pushed, 1, "多段键应推送成功（%2F 编码）");
+        let kv_keys: Vec<String> = mock.kv.lock().unwrap().keys().cloned().collect();
+        assert!(
+            kv_keys.iter().any(|k| k.ends_with("SKILL.md")),
+            "服务端应收到含斜杠的键;实际键={kv_keys:?}"
+        );
+
+        // B 端（skills 落 dsh_home）拉取：路径应还原为多段目录结构。
+        let cfg_b = test_cfg(&base, &vault_b, &dsh_b);
+        let report_b = run_inner(&cfg_b).await.expect("B 端拉取多段键");
+        assert_eq!(report_b.pulled, 1);
+        let landed = dsh_b.join(skill_rel);
+        assert_eq!(
+            std::fs::read_to_string(&landed).expect("多段路径落地"),
+            skill_body,
+            "拉取侧应按原多段路径写盘"
+        );
+
+        // 双端稳定轮零动作。
+        let report_a2 = run_inner(&cfg_a).await.expect("A 端稳定轮");
+        assert_eq!(report_a2.pushed, 0);
+        assert_eq!(report_a2.pulled, 0);
+        let report_b2 = run_inner(&cfg_b).await.expect("B 端稳定轮");
+        assert_eq!(report_b2.pushed, 0);
+        assert_eq!(report_b2.pulled, 0);
+
+        let _ = std::fs::remove_dir_all(&vault_a);
+        let _ = std::fs::remove_dir_all(&dsh_a);
+        let _ = std::fs::remove_dir_all(&vault_b);
+        let _ = std::fs::remove_dir_all(&dsh_b);
+    }
+
+    /// flutter 端随机 id 笔记（id 无 .md 后缀、title 独立字段）跨端互通：
+    /// pull 落盘 <sanitize(title)>.md 并记映射；本端编辑后 push 反查回原始
+    /// 服务端 id（rev 在原 id 上递增，服务端不得出现「标题.md」新键）。
+    #[tokio::test]
+    async fn flutter随机id笔记经映射落盘并按原id回推() {
+        let (base, mock) = spawn_mock().await;
+        let (vault, dsh) = temp_roots("flutter-id-mapping");
+        let server_id = "nmwfpkz0j61e0z000";
+        mock.notes
+            .lock()
+            .unwrap()
+            .insert(server_id.to_owned(), ("marker from tablet\n".to_owned(), 1));
+        push_note_log_titled(&mock, server_id, 1, "手机笔记");
+
+        let cfg = test_cfg(&base, &vault, &dsh);
+        let report = run_inner(&cfg).await.expect("拉取 flutter 笔");
+        assert_eq!(report.pulled, 1, "随机 id 行应应用");
+        let landed = vault.join("手机笔记.md");
+        assert_eq!(
+            std::fs::read_to_string(&landed).expect("按 title 落盘"),
+            "marker from tablet\n",
+            "落盘文件名应为 <sanitize(title)>.md"
+        );
+
+        // 幂等：重复 pull 不换文件名、不重复应用。
+        {
+            let report2 = run_inner(&cfg).await.expect("稳定轮");
+            assert_eq!(report2.pulled, 0);
+            let state = load_state(&cfg);
+            assert_eq!(
+                state.note_names.get(server_id).map(String::as_str),
+                Some("手机笔记.md"),
+                "映射应稳定复用"
+            );
+        }
+
+        // 本端编辑（模拟 NotesPage 修改）→ push 反查回原 id。
+        std::fs::write(&landed, "PC 端补充内容\n").unwrap();
+        let report3 = run_inner(&cfg).await.expect("编辑后推送");
+        assert_eq!(report3.pushed, 1, "编辑应推送");
+        {
+            let notes = mock.notes.lock().unwrap();
+            assert!(notes.contains_key(server_id), "应回推到服务端原始 id 上");
+            assert_eq!(notes.get(server_id).unwrap().1, 2, "rev 应在原 id 上递增");
+            assert!(
+                !notes.contains_key("手机笔记.md"),
+                "不得以文件名新建服务端键"
+            );
+        }
+
+        // 稳定轮零动作（fp 按 server id 记账）。
+        let report4 = run_inner(&cfg).await.expect("稳定轮");
+        assert_eq!(report4.pushed, 0);
+        assert_eq!(report4.pulled, 0);
+
+        let _ = std::fs::remove_dir_all(&vault);
+        let _ = std::fs::remove_dir_all(&dsh);
+    }
+
+    /// title 碰撞消歧：两个随机 id 同 title → name.md 与 name-2.md 各自落盘。
+    #[tokio::test]
+    async fn flutter随机id同名标题碰撞消歧() {
+        let (base, mock) = spawn_mock().await;
+        let (vault, dsh) = temp_roots("flutter-id-collision");
+        mock.notes
+            .lock()
+            .unwrap()
+            .insert("id-one".to_owned(), ("内容一\n".to_owned(), 1));
+        mock.notes
+            .lock()
+            .unwrap()
+            .insert("id-two".to_owned(), ("内容二\n".to_owned(), 2));
+        push_note_log_titled(&mock, "id-one", 1, "同名");
+        push_note_log_titled(&mock, "id-two", 2, "同名");
+
+        let cfg = test_cfg(&base, &vault, &dsh);
+        let report = run_inner(&cfg).await.expect("拉取碰撞笔记");
+        assert_eq!(report.pulled, 2);
+        assert_eq!(
+            std::fs::read_to_string(vault.join("同名.md")).unwrap(),
+            "内容一\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(vault.join("同名-2.md")).unwrap(),
+            "内容二\n"
+        );
 
         let _ = std::fs::remove_dir_all(&vault);
         let _ = std::fs::remove_dir_all(&dsh);
@@ -1357,6 +1693,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dsh_b);
     }
 
+    /// 存量自愈迁移：修复前的 pull 把 flutter 随机 id 落成无后缀文件
+    /// （revs/fp 记在原 id、cursor 已越过）。同步轮开头应重命名为 <id>.md、
+    /// 登记 note_names 映射、内容不变，且不向服务端重推；二轮幂等零动作。
+    #[tokio::test]
+    async fn 存量无后缀笔记自愈迁移() {
+        let (base, _mock) = spawn_mock().await;
+        let (vault, dsh) = temp_roots("legacy-migrate");
+        let legacy_id = "nmwfpkz0j61e0z000";
+        let body = "marker from tablet";
+        std::fs::write(vault.join(legacy_id), body).unwrap();
+        // 修复前形态：revs/fp 记在原 id。
+        let mut state = load_state(&test_cfg(&base, &vault, &dsh));
+        state.revs.insert(legacy_id.to_owned(), 4);
+        state
+            .fingerprints
+            .insert(legacy_id.to_owned(), sha_hex(body.as_bytes()));
+        save_state(&test_cfg(&base, &vault, &dsh), &state).unwrap();
+
+        let cfg = test_cfg(&base, &vault, &dsh);
+        let report = run_inner(&cfg).await.expect("迁移轮应成功");
+        assert_eq!(report.pulled, 0, "无远端变更");
+        assert_eq!(report.pushed, 0, "迁移不应向服务端重推");
+        assert_eq!(report.deleted_local, 0, "同步 id 口径下不应误报本地删除");
+        let migrated = vault.join(format!("{legacy_id}.md"));
+        assert!(migrated.is_file(), "应重命名为 <id>.md");
+        assert!(!vault.join(legacy_id).exists(), "无后缀文件应已消失");
+        assert_eq!(
+            std::fs::read(&migrated).unwrap(),
+            body.as_bytes(),
+            "内容不变"
+        );
+        let after = load_state(&cfg);
+        assert_eq!(
+            after.note_names.get(legacy_id).map(String::as_str),
+            Some(format!("{legacy_id}.md").as_str()),
+            "应登记映射"
+        );
+        assert_eq!(after.revs.get(legacy_id), Some(&4), "revs 键保持原 id");
+
+        // 二轮幂等零动作。
+        let report2 = run_inner(&cfg).await.expect("二轮应成功");
+        assert_eq!(report2.pushed, 0);
+        assert_eq!(report2.pulled, 0);
+        let _ = std::fs::remove_dir_all(&vault);
+        let _ = std::fs::remove_dir_all(&dsh);
+    }
+
     #[tokio::test]
     async fn 首推幂等与远端变更拉取() {
         let (base, mock) = spawn_mock().await;
@@ -1372,9 +1755,7 @@ mod tests {
         assert_eq!(report2.pulled, 0, "无新变更不应拉到");
 
         // 「另一端」修改笔记：注入服务端新内容 + log。
-        let rev = mock
-            .next_rev
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let rev = next_server_rev(&mock, "a.md", "note");
         mock.notes
             .lock()
             .unwrap()
@@ -1402,9 +1783,7 @@ mod tests {
         let cfg = test_cfg(&base, &vault, &dsh);
         run_inner(&cfg).await.expect("首轮推上去");
         // 另一端改同一条。
-        let rev = mock
-            .next_rev
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let rev = next_server_rev(&mock, "a.md", "note");
         mock.notes
             .lock()
             .unwrap()
@@ -1529,9 +1908,7 @@ mod tests {
 
         // 另一端删除：表移除 + log 注入删除变更。
         mock.notes.lock().unwrap().remove("a.md");
-        let rev = mock
-            .next_rev
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let rev = next_server_rev(&mock, "a.md", "note");
         push_note_log(&mock, "a.md", rev);
 
         let report = run_inner(&cfg).await.expect("删除轮应成功");
