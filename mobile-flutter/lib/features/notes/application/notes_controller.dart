@@ -91,6 +91,13 @@ class NotesController extends StateNotifier<NotesState> {
   /// 装载+首次同步完成(测试与需要确定性时序的调用方用)。
   Future<void> get ready => _ready;
 
+  /// 触发惰性引导。provider 创建时调用——`late final` 无人触碰就永远
+  /// 不启动,而 UI 从不 await [ready](真机 TC-06 抓到:笔记页因此永远
+  /// 显示「还没有连接服务器」)。幂等:`late final` 保证只跑一次。
+  void warmup() {
+    unawaited(_ready);
+  }
+
   /// UI 监听:本地投影(含 dirty 条目;排序:本地在编辑的最前,
   /// 其余按 updatedAt 倒序)。
   List<NoteEntry> visibleNotes() {
@@ -129,7 +136,11 @@ class NotesController extends StateNotifier<NotesState> {
 
   /// 手动/定时同步:先排空本地待推,再拉增量。并发调用合并成一次。
   Future<void> sync() {
-    if (!_bootstrapped) return Future.value();
+    if (!_bootstrapped) {
+      // 引导未完成(含 provider 刚创建、warmup 刚触发):先等引导,
+      // 引导自身会跑首轮 sync,这里再补一次以覆盖调用方的最新意图。
+      return _ready.then((_) => _bootstrapped ? sync() : Future<void>.value());
+    }
     final existing = _inflight;
     if (existing != null) return existing.future;
     final completer = Completer<void>();
@@ -575,11 +586,15 @@ class NotesController extends StateNotifier<NotesState> {
 /// 笔记同步控制器 provider。
 final notesControllerProvider =
     StateNotifierProvider<NotesController, NotesState>((ref) {
-  return NotesController(
+  final controller = NotesController(
     store: ref.watch(notesStoreProvider),
     serverStore: ref.watch(serverStoreProvider),
     client: ref.watch(syncClientProvider),
   );
+  // 必须在创建处触发引导:UI 从不 await ready,不 kick 则
+  // 笔记页永远停在「还没有连接服务器」(真机 TC-06 实测)。
+  controller.warmup();
+  return controller;
 });
 
 /// NotesStore provider(与 ConnectionsStore 同风格:无参构造,内部懒加载 prefs)。

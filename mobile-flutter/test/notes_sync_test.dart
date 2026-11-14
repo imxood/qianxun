@@ -474,6 +474,27 @@ void main() {
       expect(stored.rev, 1);
     });
 
+    test('不 await ready 也能完成引导(真机 TC-06 抓到的 kick 缺失 bug)', () async {
+      await seedServerConfig();
+      var requests = 0;
+      final controller = NotesController(
+        store: NotesStore(),
+        serverStore: QxServerStore(),
+        client: SyncClient(
+          client: MockClient((req) async {
+            requests++;
+            return jsonRes(changesBody([]), 200);
+          }),
+        ),
+      );
+      addTearDown(controller.dispose);
+      // 关键差异:绝不触碰 ready,只走 UI 实际会走的路径(warmup+sync)。
+      controller.warmup();
+      await controller.sync();
+      expect(controller.state.boundServer, isTrue);
+      expect(requests, greaterThanOrEqualTo(1));
+    });
+
     test('断网暂存→恢复后排空(离线队列)', () async {
       await seedServerConfig();
       var down = true;

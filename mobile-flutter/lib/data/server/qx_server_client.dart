@@ -25,15 +25,17 @@ abstract final class QxServerRoute {
 /// 舰队里的一台 PC。
 ///
 /// 字段与 Rust `FleetInstance`（protocol.rs / hub.fleet()）对齐：
-/// `{id, name, online, qianxun, dsh}`。`qianxun` = 桌面端进程在线，
-/// `dsh` = DSH 页面可用——两者独立，进程活着不代表 DSH 起了。
+/// `{id, name, online, qianxun, dsh}`。`qianxun` = 桌面端进程在线；
+/// `dsh` 是**版本声明字符串**（PC hello 的 `meta.dsh`，`online.rs` 的
+/// PINNED_VERSION 常量，非空永真）——它不代表 DSH 当前是否真的活着，
+/// 服务端 fleet 快照没有「DSH 存活」信号，真实信号是页面能否加载。
 class FleetDevice {
   const FleetDevice({
     required this.id,
     required this.name,
     required this.online,
     this.qianxun = false,
-    this.dsh = false,
+    this.dshVersion,
   });
 
   /// 服务器侧实例 id（如 `pc-f5692e40`）。
@@ -41,15 +43,25 @@ class FleetDevice {
   final String name;
   final bool online;
   final bool qianxun;
-  final bool dsh;
+
+  /// DSH 版本声明字符串（如 `0.2.2-rc.2`）；缺失/空 → null。
+  final String? dshVersion;
 
   factory FleetDevice.fromJson(Map<String, Object?> json) => FleetDevice(
         id: (json['id'] as String?) ?? '',
         name: (json['name'] as String?) ?? '',
         online: json['online'] == true,
         qianxun: json['qianxun'] == true,
-        dsh: json['dsh'] == true,
+        dshVersion: _parseDshVersion(json['dsh']),
       );
+
+  /// `dsh` 历史上曾被客户端当成布尔；服务端实际发版本字符串，
+  /// 兼容旧真值也不松懈：非字符串或空白一律 null。
+  static String? _parseDshVersion(Object? raw) {
+    if (raw is! String) return null;
+    final v = raw.trim();
+    return v.isEmpty ? null : v;
+  }
 
   /// 展示名：服务器没给名字时退回实例 id。
   String get displayName => name.isNotEmpty ? name : id;

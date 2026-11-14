@@ -15,6 +15,7 @@ import '../../../data/store/connection_store.dart';
 import '../../../shared/widgets/primitives.dart';
 import '../../server/application/server_fleet_controller.dart';
 import '../../server/presentation/pair_scan_sheet.dart';
+import '../../server/presentation/qr_image_decode.dart';
 import '../application/connections_controller.dart';
 import '../../../app/theme/qx_theme.dart';
 
@@ -617,17 +618,22 @@ class _ServerDeviceRow extends StatelessWidget {
   final String serverHost;
   final VoidCallback onOpen;
 
+  /// 在线时的状态文案：带版本声明时显示「在线 · DSH v0.2.2-rc.2」。
+  static String _onlineStatusText(FleetDevice device) {
+    final v = device.dshVersion;
+    return v == null ? '在线' : '在线 · DSH v$v';
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    // 服务器快照的三个布尔 → 三档状态（快照是轮询值，有滞后）：
-    //   online && dsh        在线（脉冲）
-    //   online && !dsh       DSH 未启动（桌面进程活着但页面不可用）
-    //   !online              离线（实例 WS 没连上服务器）
+    // 服务端 fleet 快照没有「DSH 是否活着」的信号——`dsh` 字段是版本
+    // 声明字符串（PC hello 的 meta.dsh 常量，非空永真；曾因按布尔解析
+    // 恒 false 而误报「DSH 未启动」）。真实信号是页面能否加载，所以只
+    // 分两档：online → 在线（脉冲）；!online → 离线。在线时顺带亮出
+    // 版本声明（有滞后，轮询快照）。
     final (connColor, statusText, pulsing) = device.online
-        ? (device.dsh
-            ? (context.qx.running, '在线', true)
-            : (context.qx.waiting, 'DSH 未启动', false))
+        ? (context.qx.running, _onlineStatusText(device), true)
         : (context.qx.detached, '离线', false);
 
     return Semantics(
@@ -927,6 +933,47 @@ class _AddConnectionSheetState extends ConsumerState<_AddConnectionSheet> {
     });
   }
 
+  /// 从图片识别二维码 → 走与扫码/粘贴同一条 [performPairSubmit] 分派链。
+  /// 取消：静默留在弹层；识别失败/配对失败：InlineNotice 可读错误，不崩。
+  Future<void> _pickImageAndPair() async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    // ⚠️ 控制器必须在弹层还在树上时捕获——pop 之后
+    // 这个 State 的 WidgetRef 已卸载，再 read 会抛。
+    final fleet = ref.read(serverFleetProvider.notifier);
+    final connections = ref.read(connectionsControllerProvider.notifier);
+    final picked = await decodeQrFromImage();
+    if (!mounted) return;
+    if (picked.cancelled) {
+      // 用户取消选图：静默，恢复按钮。
+      setState(() => _busy = false);
+      return;
+    }
+    if (picked.raw == null) {
+      setState(() {
+        _busy = false;
+        _error = picked.error;
+      });
+      return;
+    }
+    final result = await performPairSubmit(fleet, connections, picked.raw!);
+    if (!mounted) return;
+    if (result.isOk) {
+      Navigator.pop(context);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(result.message ?? '已添加。')),
+      );
+      return;
+    }
+    setState(() {
+      _busy = false;
+      _error = result.error;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -951,7 +998,7 @@ class _AddConnectionSheetState extends ConsumerState<_AddConnectionSheet> {
               style: QxType.caption.copyWith(color: theme.colorScheme.onSurfaceVariant),
             ),
             const SizedBox(height: QxSpace.l),
-            if (scanAvailable)
+            if (scanAvailable) ...[
               FilledButton.icon(
                 onPressed: _busy
                     ? null
@@ -967,7 +1014,12 @@ class _AddConnectionSheetState extends ConsumerState<_AddConnectionSheet> {
                 icon: const Icon(Icons.qr_code_scanner, size: 20),
                 label: const Text('扫描二维码'),
               ),
-            if (scanAvailable) ...[
+              const SizedBox(height: QxSpace.m),
+              OutlinedButton.icon(
+                onPressed: _busy ? null : _pickImageAndPair,
+                icon: const Icon(Icons.image_outlined, size: 20),
+                label: const Text('从图片识别二维码'),
+              ),
               const SizedBox(height: QxSpace.m),
               Row(
                 children: [

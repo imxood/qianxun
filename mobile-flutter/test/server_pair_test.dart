@@ -76,7 +76,7 @@ void main() {
             'name': '开发机',
             'online': true,
             'qianxun': true,
-            'dsh': true,
+            'dsh': '0.2.2-rc.2',
           },
           {'id': '', 'name': '坏条目'},
           'not-a-map',
@@ -85,7 +85,19 @@ void main() {
       expect(devices, hasLength(1));
       expect(devices.single.id, 'pc-f5692e40');
       expect(devices.single.online, isTrue);
-      expect(devices.single.dsh, isTrue);
+      // dsh 是版本声明字符串（服务端 hello meta.dsh 常量）；
+      // 曾因按布尔解析恒 false 误报「DSH 未启动」。
+      expect(devices.single.dshVersion, '0.2.2-rc.2');
+    });
+    test('dsh 缺失/布尔/空白 → dshVersion null', () {
+      final devices = parseFleetBody(jsonEncode({
+        'instances': [
+          {'id': 'a', 'online': false},
+          {'id': 'b', 'online': false, 'dsh': true},
+          {'id': 'c', 'online': false, 'dsh': '  '},
+        ],
+      }));
+      expect(devices.map((d) => d.dshVersion), [null, null, null]);
     });
     test('缺 instances 抛 FormatException', () {
       expect(() => parseFleetBody('{"other":1}'), throwsFormatException);
@@ -243,7 +255,7 @@ void main() {
           return http.Response(
             jsonEncode({
               'instances': [
-                {'id': 'pc-1', 'name': 'n', 'online': true, 'dsh': true},
+                {'id': 'pc-1', 'name': 'n', 'online': true, 'dsh': '0.2.2'},
               ],
             }),
             200,
