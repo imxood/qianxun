@@ -10,7 +10,7 @@
 //! `tauri.localhost` 内嵌 `127.0.0.1` 页面）里永远不会被浏览器携带，
 //! 浏览器侧持有毫无用处；服务端持有则彻底绕开 SameSite 语义。
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::{
@@ -426,10 +426,91 @@ fn generate_ws_key() -> String {
 /// `Upgrade: websocket`，否则上游 DSH 报
 /// "Missing, duplicated or incorrect header sec-websocket-key"，桥被拒
 /// （实测：连接秒断成 1006，无任何错误信息回流到浏览器）。
+/// 帧级 WS 透传 trace 开关（`QX_WS_TRACE=1`）：进程生命周期内读一次环境。
+/// 与 qx-server 侧同名 trace 对齐，复现时两端同时抓。
+static WS_TRACE: OnceLock<bool> = OnceLock::new();
+
+fn ws_trace_enabled() -> bool {
+    *WS_TRACE.get_or_init(|| std::env::var("QX_WS_TRACE").is_ok())
+}
+
+/// trace 用的一帧摘要（客户端方向，axum 帧）：类型+字节数+文本前 120 字符。
+fn frame_digest(frame: &axum::extract::ws::Message) -> String {
+    use axum::extract::ws::Message as M;
+    let (kind, bytes): (&str, &[u8]) = match frame {
+        M::Text(text) => ("Text", text.as_bytes()),
+        M::Binary(bytes) => ("Binary", bytes.as_ref()),
+        M::Ping(bytes) => ("Ping", bytes.as_ref()),
+        M::Pong(bytes) => ("Pong", bytes.as_ref()),
+        M::Close(close) => (
+            "Close",
+            close
+                .as_ref()
+                .map_or(&b""[..], |close| close.reason.as_bytes()),
+        ),
+    };
+    digest_parts(kind, bytes, close_code(frame))
+}
+
+/// trace 用的一帧摘要（上游方向，tungstenite 帧）。
+fn frame_digest_upstream(frame: &tokio_tungstenite::tungstenite::Message) -> String {
+    use tokio_tungstenite::tungstenite::Message as M;
+    let (kind, bytes): (&str, &[u8]) = match frame {
+        M::Text(text) => ("Text", text.as_bytes()),
+        M::Binary(bytes) => ("Binary", bytes.as_ref()),
+        M::Ping(bytes) => ("Ping", bytes.as_ref()),
+        M::Pong(bytes) => ("Pong", bytes.as_ref()),
+        M::Close(close) => (
+            "Close",
+            close
+                .as_ref()
+                .map_or(&b""[..], |close| close.reason.as_bytes()),
+        ),
+        M::Frame(raw) => ("Frame", raw.payload()),
+    };
+    let code = match frame {
+        M::Close(close) => close.as_ref().map(|close| close.code.to_string()),
+        _ => None,
+    };
+    digest_parts(kind, bytes, code)
+}
+
+/// 共同的格式化：`Kind <len>B [code=X ]<head>`。
+fn digest_parts(kind: &str, bytes: &[u8], code: Option<String>) -> String {
+    let mut out = String::new();
+    out.push_str(kind);
+    out.push(' ');
+    out.push_str(&bytes.len().to_string());
+    out.push('B');
+    if let Some(code) = code {
+        out.push_str(&format!(" code={code}"));
+    }
+    let head: String = String::from_utf8_lossy(&bytes[..bytes.len().min(120)]).to_string();
+    if bytes.len() > 120 {
+        out.push(' ');
+        out.push_str(&head);
+        out.push('…');
+    } else if !head.is_empty() {
+        out.push(' ');
+        out.push_str(&head);
+    }
+    out
+}
+
+/// axum 帧的 close code（非 Close 帧为 None）。
+fn close_code(frame: &axum::extract::ws::Message) -> Option<String> {
+    use axum::extract::ws::Message as M;
+    match frame {
+        M::Close(close) => close.as_ref().map(|close| close.code.to_string()),
+        _ => None,
+    }
+}
+
 pub(crate) async fn upgrade_ws(
     upstream: &Upstream,
     ws: WebSocketUpgrade,
     path: &str,
+    trace_id: String,
 ) -> Response<Body> {
     let origin = upstream.origin().await;
     let mut request = match HttpRequest::builder()
@@ -457,8 +538,7 @@ pub(crate) async fn upgrade_ws(
             request.headers_mut().insert("cookie", value);
         }
     }
-    let path = path.to_owned();
-    ws.on_upgrade(move |client| bridge_ws(client, request, path))
+    ws.on_upgrade(move |client| bridge_ws(client, request, trace_id))
         .into_response()
 }
 
@@ -470,53 +550,113 @@ pub(crate) async fn upgrade_ws(
 /// 才结束。手机息屏 / 弱网下 TCP 连接会长期半开而不发 FIN，两个 future 与
 /// 它们的缓冲区一起泄漏，agent 侧表现为「连着但无响应」。
 /// 现在每条收到的帧都刷新空闲计时，超过 `WS_IDLE_TIMEOUT` 判定半开并收尾。
-async fn bridge_ws(client: WebSocket, upstream_request: HttpRequest<()>, path: String) {
+async fn bridge_ws(client: WebSocket, upstream_request: HttpRequest<()>, trace_id: String) {
     let (upstream, _) = match tokio_tungstenite::connect_async(upstream_request).await {
         Ok(pair) => pair,
         Err(cause) => {
             crate::logging::log(
                 "warn",
-                &format!("[ws-bridge] {path} 上游连接失败：{cause}（浏览器侧表现为 1006）"),
+                &format!("[ws-bridge] {trace_id} 上游连接失败：{cause}（浏览器侧表现为 1006）"),
             );
             return;
         }
     };
-    crate::logging::log("info", &format!("[ws-bridge] {path} 上游已连通"));
+    crate::logging::log("info", &format!("[ws-bridge] {trace_id} 上游已连通"));
+    let trace = ws_trace_enabled();
     let (mut client_tx, mut client_rx) = client.split();
     let (mut upstream_tx, mut upstream_rx) = upstream.split();
     // 两侧泵各自跑到对端关闭/出错/空闲超时为止；结束原因转文字进收尾日志。
+    // 泵同时累计帧数并记录对端 Close 帧的 code/reason——「正常关闭」既可能
+    // 是干净的 close 握手，也可能是中间跳的裸 FIN，trace 必须能区分。
     let to_upstream = async {
+        let mut frames: u64 = 0;
+        let mut close_frame: Option<String> = None;
         loop {
             match tokio::time::timeout(WS_IDLE_TIMEOUT, client_rx.next()).await {
-                Err(_) => break "浏览器侧空闲超时（疑似半开连接）".to_owned(),
-                Ok(None) => break "浏览器侧正常关闭".to_owned(),
-                Ok(Some(Err(cause))) => break format!("浏览器侧读错误：{cause}"),
+                Err(_) => {
+                    break (
+                        "浏览器侧空闲超时（疑似半开连接）".to_owned(),
+                        frames,
+                        close_frame,
+                    )
+                }
+                Ok(None) => break ("浏览器侧正常关闭".to_owned(), frames, close_frame),
+                Ok(Some(Err(cause))) => {
+                    break (format!("浏览器侧读错误：{cause}"), frames, close_frame)
+                }
                 Ok(Some(Ok(frame))) => {
+                    frames += 1;
+                    if trace {
+                        crate::logging::log(
+                            "debug",
+                            &format!("[ws-bridge] {trace_id} ↑#{frames} {}", frame_digest(&frame)),
+                        );
+                    }
+                    if let axum::extract::ws::Message::Close(close) = &frame {
+                        close_frame = Some(close.as_ref().map_or("no-code".to_owned(), |close| {
+                            format!("{} {}", close.code, close.reason)
+                        }));
+                    }
                     if upstream_tx.send(to_tungstenite(frame)).await.is_err() {
-                        break "上行发送失败（上游已断）".to_owned();
+                        break ("上行发送失败（上游已断）".to_owned(), frames, close_frame);
                     }
                 }
             }
         }
     };
     let to_client = async {
+        let mut frames: u64 = 0;
+        let mut close_frame: Option<String> = None;
         loop {
             match tokio::time::timeout(WS_IDLE_TIMEOUT, upstream_rx.next()).await {
-                Err(_) => break "上游侧空闲超时（疑似半开连接）".to_owned(),
-                Ok(None) => break "上游侧正常关闭".to_owned(),
-                Ok(Some(Err(cause))) => break format!("上游侧读错误：{cause}"),
+                Err(_) => {
+                    break (
+                        "上游侧空闲超时（疑似半开连接）".to_owned(),
+                        frames,
+                        close_frame,
+                    )
+                }
+                Ok(None) => break ("上游侧正常关闭".to_owned(), frames, close_frame),
+                Ok(Some(Err(cause))) => {
+                    break (format!("上游侧读错误：{cause}"), frames, close_frame)
+                }
                 Ok(Some(Ok(frame))) => {
+                    frames += 1;
+                    if trace {
+                        crate::logging::log(
+                            "debug",
+                            &format!(
+                                "[ws-bridge] {trace_id} ↓#{frames} {}",
+                                frame_digest_upstream(&frame)
+                            ),
+                        );
+                    }
+                    if let tokio_tungstenite::tungstenite::Message::Close(close) = &frame {
+                        close_frame = Some(close.as_ref().map_or("no-code".to_owned(), |close| {
+                            format!("{} {}", close.code, close.reason)
+                        }));
+                    }
                     if client_tx.send(to_axum(frame)).await.is_err() {
-                        break "下行发送失败（浏览器已断）".to_owned();
+                        break ("下行发送失败（浏览器已断）".to_owned(), frames, close_frame);
                     }
                 }
             }
         }
     };
-    let (up_result, down_result) = tokio::join!(to_upstream, to_client);
+    let ((up_result, up_frames, up_close), (down_result, down_frames, down_close)) =
+        tokio::join!(to_upstream, to_client);
+    let mut summary = format!("↑{up_frames} ↓{down_frames}");
+    if let Some(close) = up_close {
+        summary.push_str(&format!(" 客户端close[{close}]"));
+    }
+    if let Some(close) = down_close {
+        summary.push_str(&format!(" 上游close[{close}]"));
+    }
     crate::logging::log(
         "info",
-        &format!("[ws-bridge] {path} 连接结束：上行[{up_result}]，下行[{down_result}]"),
+        &format!(
+            "[ws-bridge] {trace_id} 连接结束({summary})：上行[{up_result}]，下行[{down_result}]"
+        ),
     );
     let _ = client_tx.close().await;
     let _ = upstream_tx.close().await;

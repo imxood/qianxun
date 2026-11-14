@@ -422,7 +422,7 @@ async fn ws_handler(
     ws: WebSocketUpgrade,
 ) -> Response<Body> {
     let path = uri.path().to_owned();
-    if state.is_loopback(&headers) {
+    let source = if state.is_loopback(&headers) {
         if !access_allowed(&headers) {
             crate::logging::log(
                 "warn",
@@ -430,11 +430,30 @@ async fn ws_handler(
             );
             return plain(StatusCode::FORBIDDEN, "非本机外壳来源，拒绝访问");
         }
+        "loopback"
     } else if !authorized(&state, uri.query().unwrap_or(""), &headers) {
         crate::logging::log("warn", &format!("[ws] 拒绝未配对设备的 WS 升级：{path}"));
         return plain(StatusCode::UNAUTHORIZED, "未配对设备");
-    }
-    dsh_upstream::upgrade_ws(&state.upstream, ws, &path).await
+    } else if edge_stamped(&headers) {
+        "edge"
+    } else {
+        "token"
+    };
+    // 透传链诊断（QX_WS_TRACE=1）：来源/UA/扩展协商一屏可辨——手机原生
+    // 桥 compressionOff 无 extensions，桌面浏览器 offer permessage-deflate。
+    let trunc = |value: &str, max: usize| value.chars().take(max).collect::<String>();
+    let ua = headers
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| trunc(value, 48))
+        .unwrap_or_else(|| "-".to_owned());
+    let ext = headers
+        .get("sec-websocket-extensions")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| trunc(value, 40))
+        .unwrap_or_else(|| "none".to_owned());
+    let trace_id = format!("{path} src={source} ua={ua} ext={ext}");
+    dsh_upstream::upgrade_ws(&state.upstream, ws, &path, trace_id).await
 }
 
 /// 回环入口的栅栏：

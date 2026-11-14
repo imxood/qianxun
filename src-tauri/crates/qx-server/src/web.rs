@@ -1638,7 +1638,15 @@ async fn proxy(
         let Some(on_edge) = on_edge_upgrade else {
             return (StatusCode::BAD_GATEWAY, "升级句柄缺失").into_response();
         };
-        return upgrade_passthrough(&mut response, on_edge, slot).await;
+        let trace = std::env::var("QX_WS_TRACE").is_ok();
+        let trace_id = format!(
+            "iid={iid} dev={} peer={peer} path={path}",
+            &device.id[..device.id.len().min(12)]
+        );
+        if trace {
+            eprintln!("[ws-trace] open {trace_id}");
+        }
+        return upgrade_passthrough(&mut response, on_edge, slot, trace_id, trace).await;
     }
     slot.promote_if_sse(response.headers().get(header::CONTENT_TYPE));
 
@@ -1679,6 +1687,8 @@ async fn upgrade_passthrough(
     tunnel_response: &mut hyper::Response<hyper::body::Incoming>,
     on_edge: hyper::upgrade::OnUpgrade,
     slot: Arc<GuardSlot>,
+    trace_id: String,
+    trace: bool,
 ) -> Response {
     let on_tunnel = hyper::upgrade::on(&mut *tunnel_response);
 
@@ -1694,42 +1704,88 @@ async fn upgrade_passthrough(
     }
 
     tokio::spawn(async move {
+        let started = std::time::Instant::now();
         let (edge, tunneled) = tokio::join!(on_edge, on_tunnel);
+        let (edge_ok, tunneled_ok) = (edge.is_ok(), tunneled.is_ok());
         // TokioIo 双向桥：Upgraded(hyper rt) → tokio io（hyper-util rt::tokio 的反向 impl）。
         if let (Ok(edge), Ok(tunneled)) = (edge, tunneled) {
+            if trace {
+                eprintln!("[ws-trace] bridged {trace_id} t=+{:?}", started.elapsed());
+            }
             let mut edge = hyper_util::rt::TokioIo::new(edge);
             let mut tunneled = hyper_util::rt::TokioIo::new(tunneled);
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut edge_buf = [0u8; 16 * 1024];
             let mut tunnel_buf = [0u8; 16 * 1024];
+            let (mut up_bytes, mut down_bytes) = (0u64, 0u64);
             loop {
                 tokio::select! {
                     readable = edge.read(&mut edge_buf) => {
                         match readable {
-                            Ok(0) | Err(_) => break,
+                            Ok(0) | Err(_) => {
+                                if trace {
+                                    eprintln!("[ws-trace] edge->tunnel closed {trace_id} up={up_bytes}B down={down_bytes}B t=+{:?}", started.elapsed());
+                                }
+                                break;
+                            }
                             Ok(n) => {
+                                up_bytes += n as u64;
+                                if trace {
+                                    eprintln!("[ws-trace] up(edge->tunnel) {trace_id} n={n} first={:02x?} t=+{:?}", &edge_buf[..n.min(64)], started.elapsed());
+                                }
                                 if let Some(delay) = slot.add_bytes(n as u64) {
                                     tokio::time::sleep(delay).await;
                                 }
-                                if tunneled.write_all(&edge_buf[..n]).await.is_err() { break; }
+                                if tunneled.write_all(&edge_buf[..n]).await.is_err() {
+                                    if trace {
+                                        eprintln!("[ws-trace] tunnel WRITE FAILED {trace_id} n={n} up={up_bytes}B t=+{:?}", started.elapsed());
+                                    }
+                                    break;
+                                }
                             }
                         }
                     }
                     readable = tunneled.read(&mut tunnel_buf) => {
                         match readable {
-                            Ok(0) | Err(_) => break,
+                            Ok(0) | Err(_) => {
+                                if trace {
+                                    eprintln!("[ws-trace] tunnel->edge closed {trace_id} up={up_bytes}B down={down_bytes}B t=+{:?}", started.elapsed());
+                                }
+                                break;
+                            }
                             Ok(n) => {
+                                down_bytes += n as u64;
+                                if trace {
+                                    eprintln!("[ws-trace] down(tunnel->edge) {trace_id} n={n} first={:02x?} t=+{:?}", &tunnel_buf[..n.min(64)], started.elapsed());
+                                }
                                 if let Some(delay) = slot.add_bytes(n as u64) {
                                     tokio::time::sleep(delay).await;
                                 }
-                                if edge.write_all(&tunnel_buf[..n]).await.is_err() { break; }
+                                if edge.write_all(&tunnel_buf[..n]).await.is_err() {
+                                    if trace {
+                                        eprintln!("[ws-trace] edge WRITE FAILED {trace_id} n={n} down={down_bytes}B t=+{:?}", started.elapsed());
+                                    }
+                                    break;
+                                }
                             }
                         }
                     }
                 }
             }
+            if trace {
+                eprintln!(
+                    "[ws-trace] closed {trace_id} up={up_bytes}B down={down_bytes}B t=+{:?}",
+                    started.elapsed()
+                );
+            }
             let _ = edge.shutdown().await;
             let _ = tunneled.shutdown().await;
+        } else {
+            if trace {
+                eprintln!(
+                    "[ws-trace] upgrade FAILED edge={edge_ok} tunnel={tunneled_ok} {trace_id}"
+                );
+            }
         }
     });
 
