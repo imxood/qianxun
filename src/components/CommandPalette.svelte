@@ -127,10 +127,12 @@
 
 {#if open}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <!-- 键盘只在内层 dialog 绑一次（D1）：遮罩层不再重复绑 onkeydown，
+       否则按键冒泡 dialog→遮罩双触发 onDialogKey（↑↓ 移 2 步、Enter 执行 2 次）。
+       不 stopPropagation，保留 Ctrl+K 冒泡到 window 以便再次唤起/关闭。 -->
   <div
     class="fixed inset-0 z-50 bg-black/40"
     onclick={close}
-    onkeydown={onDialogKey}
     data-testid="command-palette"
   >
     <!-- svelte-ignore a11y_no_static_element_interactions -->

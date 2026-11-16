@@ -367,6 +367,7 @@ pub fn run() {
             search::commands::search_wait_ready,
             search::commands::search_list_drives,
             search::commands::search_read_file,
+            search::commands::search_open_guard,
             shots::commands::shots_capture,
             shots::commands::shots_start,
             shots::commands::shots_window_at,

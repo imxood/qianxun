@@ -11,6 +11,7 @@
   } from './fileIcon';
   import { formatBytes, formatTime } from './format';
   import { absolutePath, copyText, openFile } from './locate';
+  import { syncFirstPage } from './filesSync';
   import RootBar from './RootBar.svelte';
   import PreviewPane from './PreviewPane.svelte';
   import type { FileHit, SearchFilesMode } from '../../lib/ipc/contract';
@@ -109,23 +110,20 @@
   );
 
   /**
-   * 同步 store → accumulated：当 query / mode 改变后 store 返回新第一页
-   * 时，覆写 accumulated（不计累计）；切到 score 排序时由 setSort 主动清，
-   * 此 effect 在 score 排序下承担"接住新一页"的作用。
+   * 同步 store → accumulated（D4 修复）：仅当 filesResult 引用变化时同步首页。
+   * lastResult 是普通变量（非 $state），effect 只依赖 search.filesResult，
+   * 不读 accumulated/loadedPages → 不再自触发 effect_update_depth_exceeded。
+   * 续页（loadMore）不改 filesResult 引用，累积得以保留；切排序由 setSort 清空，
+   * filtered 回退到 store 单页（见下）。
    */
+  let lastResult: { items: FileHit[] } | null = null;
   $effect(() => {
     const result = search.filesResult;
-    if (!result) {
-      accumulated = [];
-      loadedPages = 0;
-      return;
-    }
-    // 当 accumulated 还没积累（仅第一页）时，跟着 store 同步；
-    // 用户按了"加载更多"后，accumulated 会比 store.items 长，
-    // 此时 store 是首页的"快照"，不覆盖我们的累积。
-    if (accumulated.length === 0 || (loadedPages === 1 && result.items.length > 0)) {
-      accumulated = [...result.items];
-      loadedPages = result.items.length > 0 ? 1 : 0;
+    const next = syncFirstPage(result, lastResult);
+    lastResult = result;
+    if (next) {
+      accumulated = next.items;
+      loadedPages = next.pages;
     }
   });
 

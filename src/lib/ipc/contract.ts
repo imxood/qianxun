@@ -45,6 +45,7 @@ export const IPC_COMMANDS = [
   'search_wait_ready',
   'search_list_drives',
   'search_read_file',
+  'search_open_guard',
   'shots_capture',
   'shots_start',
   'shots_window_at',

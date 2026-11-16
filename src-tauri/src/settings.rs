@@ -725,6 +725,18 @@ pub fn save(path: &Path, settings: &Settings) -> Result<()> {
     write_settings(path, &disk_projection(settings))
 }
 
+/// 落盘并把磁盘投影的密文槽回写内存（B3 D2）。
+/// save 只加密磁盘 clone，不回写内存 → 保存凭据后内存 enc 仍是 None，
+/// 诊断页/settings_get 读内存 is_some()=false 报「未加密」直到重启。
+/// 这里投影后把 enc 同步回内存（明文保留供在线连接消费）：
+/// 诊断页即时显示「已加密」，后续 save 沿用现槽不重加密抖动文件。
+fn save_and_sync(path: &Path, settings: &mut Settings) -> Result<()> {
+    let disk = disk_projection(settings);
+    write_settings(path, &disk)?;
+    settings.server.instance_token_enc = disk.server.instance_token_enc;
+    Ok(())
+}
+
 /// 原样落盘（不做凭据投影）：迁移两阶段需要精确控制两个槽的形态。
 fn write_settings(path: &Path, settings: &Settings) -> Result<()> {
     let text = serde_json::to_string_pretty(settings)
@@ -811,7 +823,7 @@ where
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut next = guard.clone();
     change(&mut next);
-    save(&path, &next)?;
+    save_and_sync(&path, &mut next)?;
     *guard = next;
     Ok(())
 }
@@ -1274,6 +1286,37 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
         assert_eq!(settings.server.instance_token, "secret-token");
         assert_eq!(settings.server.instance_token_enc, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn 保存后内存密文槽就位_诊断即时读true() {
+        // D2：server_configure 经 update→save_and_sync。save 只加密磁盘 clone，
+        // 必须把 enc 回写内存，否则 diagnostics 读内存 is_some()=false 报「未加密」。
+        let dir = cred_scratch("save-sync");
+        let path = dir.join("settings.json");
+        let mut settings = Settings::default();
+        settings.server.instance_token = "secret-token".into();
+        settings.server.instance_token_enc = None; // server_configure 写 None
+        save_and_sync(&path, &mut settings).unwrap();
+        // 内存 enc 就位 —— diagnostics.rs credential_encrypted = is_some() 即 true。
+        assert!(
+            settings.server.instance_token_enc.is_some(),
+            "保存后内存 enc 必须就位（诊断页即时显示已加密）"
+        );
+        // 内存明文保留（在线连接消费）。
+        assert_eq!(settings.server.instance_token, "secret-token");
+        // 磁盘只留密文。
+        let on_disk = parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk.server.instance_token, "");
+        let enc = on_disk.server.instance_token_enc.expect("磁盘密文槽就位");
+        assert_eq!(crate::cred::decrypt(&enc).as_deref(), Some("secret-token"));
+
+        // 二次保存沿用现槽：enc 不变（不重加密抖动文件）。
+        let before = std::fs::read_to_string(&path).unwrap();
+        save_and_sync(&path, &mut settings).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

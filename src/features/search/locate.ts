@@ -1,4 +1,5 @@
 import { openPath, revealItemsInDir } from '@tauri-apps/plugin-opener';
+import { call } from '../../lib/ipc';
 import { recentFiles } from '../../stores/recentFiles.svelte';
 import { search } from '../../stores/search.svelte';
 import { toast } from '../../stores/toast.svelte';
@@ -11,14 +12,17 @@ export function absolutePath(relative: string): string | null {
 }
 
 /** 用系统默认程序打开文件。失败弹 toast（汇总 §3.16）：之前 `.catch(() => {})`
- * 静默吞错违反 docs/03 §8，文件被外部删除 / 权限拒绝时用户零反馈。 */
+ * 静默吞错违反 docs/03 §8，文件被外部删除 / 权限拒绝时用户零反馈。
+ * D5：opener scope 放宽到 ** 后，先经 search_open_guard 应用层护栏
+ * （canonicalize+存在性+仅文件+搜索根内）拿到规范路径再 openPath，成功才记最近文件。 */
 export function openFile(relative: string): void {
   const target = absolutePath(relative);
   if (!target) {
     toast.show('未选择搜索根目录');
     return;
   }
-  void openPath(target)
+  void call<string>('search_open_guard', { path: target })
+    .then((safe) => openPath(safe))
     .then(() => recentFiles.record(target))
     .catch((error: unknown) => {
       toast.show(`打开失败：${relative}`, {
@@ -31,10 +35,11 @@ export function openFile(relative: string): void {
     });
 }
 
-/** 按绝对路径打开（命令面板「最近文件」用；不依赖当前搜索根）。 */
+/** 按绝对路径打开（命令面板「最近文件」用；不依赖当前搜索根）。
+ * D5：同样先经 search_open_guard 护栏（需搜索根仍在），成功才记最近文件。 */
 export function openAbsolutePath(target: string): void {
-  void openPath(target)
-    .then(() => recentFiles.record(target))
+  void call<string>('search_open_guard', { path: target })
+    .then((safe) => openPath(safe).then(() => recentFiles.record(safe)))
     .catch((error: unknown) => {
       toast.show(`打开失败：${target}`, {
         label: '重试',

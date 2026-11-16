@@ -17,7 +17,10 @@
     "core:window:allow-scale-factor",
     "core:window:allow-outer-size",
     "core:window:allow-set-size",
-    "opener:allow-open-path",
+    {
+      "identifier": "opener:allow-open-path",
+      "allow": [{ "path": "**" }]
+    },
     {
       "identifier": "opener:allow-open-url",
       "allow": [{ "url": "https://**" }, { "url": "http://**" }]

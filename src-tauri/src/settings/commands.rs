@@ -4,7 +4,7 @@
 use serde_json::Value;
 use tauri::State;
 
-use super::{apply_patch, save, Settings};
+use super::{apply_patch, save_and_sync, Settings};
 use crate::error::Result;
 use crate::paths;
 use crate::AppState;
@@ -32,9 +32,10 @@ pub fn settings_update(
     let path = paths::settings_path(&app)?;
 
     let mut guard = locked(&state);
-    let next = apply_patch(&guard, &patch)?;
+    let mut next = apply_patch(&guard, &patch)?;
     // 先落盘再更新内存：失败时内存仍是旧值，UI 与磁盘保持一致。
-    save(&path, &next)?;
+    // save_and_sync 把密文槽回写内存（D2），返回前端的 next 也带加密态。
+    save_and_sync(&path, &mut next)?;
     *guard = next.clone();
     drop(guard);
     // 远程网关随 remote 域变化自动重启（幂等：无变化则原地保留）。

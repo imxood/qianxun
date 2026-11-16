@@ -950,6 +950,52 @@ fn first_lines(text: &str, n: usize) -> (String, bool) {
     (head.join("\n"), truncated)
 }
 
+/// 打开文件前的应用层守卫（B3 D5）。opener scope 放宽到 `**` 后，这里补
+/// canonicalize + 存在性 + 仅文件 + 搜索根内 四道护栏（复用 preview_for 思路），
+/// 返回去掉 verbatim 前缀的规范绝对路径供 openPath 使用。越界/目录/不存在一律拒绝。
+#[tauri::command]
+pub fn search_open_guard(path: String, state: State<'_, crate::AppState>) -> Result<String> {
+    let root = state
+        .search
+        .root()
+        .ok_or_else(|| Error::Search("未选择搜索根目录".into()))?;
+    guard_open_path(Path::new(&path), &root)
+}
+
+fn guard_open_path(path: &Path, root: &Path) -> Result<String> {
+    let root = root
+        .canonicalize()
+        .map_err(|cause| Error::Search(format!("无法解析搜索根 {}: {cause}", root.display())))?;
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let full = joined
+        .canonicalize()
+        .map_err(|_| Error::Search("文件不存在或不可访问".into()))?;
+    if !full.starts_with(&root) {
+        return Err(Error::Search("文件不在当前搜索根内".into()));
+    }
+    if !full.is_file() {
+        return Err(Error::Search("只能打开文件，不能打开目录".into()));
+    }
+    Ok(clean_verbatim(&full))
+}
+
+/// 去掉 Windows canonicalize 的 `\\?\` verbatim 前缀（UNC 还原为 `\\server\share`），
+/// 交给 opener 的是普通绝对路径，避免个别 shell 扩展不认 verbatim 形式。
+fn clean_verbatim(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        text.into_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1407,5 +1453,46 @@ mod tests {
         assert_eq!(first_lines("", 200), (String::new(), false));
         assert_eq!(first_lines("a\nb", 2), ("a\nb".to_string(), false));
         assert_eq!(first_lines("a\nb\nc", 2), ("a\nb".to_string(), true));
+    }
+
+    #[test]
+    fn 打开守卫_根内文件返回规范路径() {
+        let root = preview_scratch("open-ok");
+        std::fs::write(root.join("a.txt"), "hi").unwrap();
+        // 相对路径与绝对路径都放行，返回普通绝对路径（无 verbatim 前缀）。
+        let rel = guard_open_path(Path::new("a.txt"), &root).unwrap();
+        assert!(rel.ends_with("a.txt"));
+        assert!(!rel.starts_with(r"\\?\"), "返回路径不应带 verbatim 前缀");
+        let abs = guard_open_path(&root.join("a.txt"), &root).unwrap();
+        assert_eq!(abs, rel);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn 打开守卫_越界目录缺失拒绝() {
+        let parent = preview_scratch("open-guard");
+        let root = parent.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(parent.join("outside.txt"), "secret").unwrap();
+        // 根外绝对路径拒绝。
+        assert!(guard_open_path(&parent.join("outside.txt"), &root).is_err());
+        // .. 逃逸拒绝。
+        assert!(guard_open_path(Path::new("../outside.txt"), &root).is_err());
+        // 目录拒绝（只能打开文件）。
+        assert!(guard_open_path(Path::new("sub"), &root).is_err());
+        // 缺失拒绝。
+        assert!(guard_open_path(Path::new("ghost.txt"), &root).is_err());
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn clean_verbatim还原普通路径() {
+        assert_eq!(clean_verbatim(Path::new(r"\\?\E:\a\b.txt")), r"E:\a\b.txt");
+        assert_eq!(
+            clean_verbatim(Path::new(r"\\?\UNC\server\share\f.txt")),
+            r"\\server\share\f.txt"
+        );
+        assert_eq!(clean_verbatim(Path::new(r"E:\a\b.txt")), r"E:\a\b.txt");
     }
 }
