@@ -4,3 +4,4 @@
 //! （title/tags）。所有写入走原子替换；不做隐藏数据库。
 
 pub mod commands;
+pub mod library;

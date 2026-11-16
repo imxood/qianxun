@@ -4,6 +4,14 @@
    * 用 search domain locate.ts 等原本静默吞错的入口。
    */
   import { toast } from '../stores/toast.svelte';
+
+  const levelBorder: Record<string, string> = {
+    info: 'border-l-accent',
+    success: 'border-l-ok',
+    warning: 'border-l-warning',
+    error: 'border-l-danger',
+  };
+  const border = $derived(levelBorder[toast.current?.level ?? 'info'] ?? 'border-l-accent');
 </script>
 
 {#if toast.current}
@@ -12,7 +20,7 @@
     aria-live="polite"
   >
     <div
-      class="pointer-events-auto flex max-w-md items-center gap-3 rounded-lg border border-line bg-surface px-4 py-2 text-sm shadow-lg"
+      class="pointer-events-auto flex max-w-md items-center gap-3 rounded-lg border border-line border-l-2 {border} bg-surface px-4 py-2 text-sm shadow-lg"
       role="status"
     >
       <span class="min-w-0 flex-1 truncate">{toast.current.text}</span>

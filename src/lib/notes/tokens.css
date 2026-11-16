@@ -1,0 +1,21 @@
+/* 笔记域最小设计 scale（B1 0.3）：间距 / 圆角 / 字号 / 阴影。
+   additive :root 变量，与 app.css 颜色 token 并存；全局提升为移交项。 */
+:root {
+  --qx-space-1: 4px;
+  --qx-space-2: 8px;
+  --qx-space-3: 12px;
+  --qx-space-4: 16px;
+  --qx-space-5: 20px;
+  --qx-space-6: 24px;
+  --qx-space-8: 32px;
+  --qx-radius-sm: 4px;
+  --qx-radius-md: 8px;
+  --qx-radius-lg: 12px;
+  --qx-radius-full: 9999px;
+  --qx-text-xs: 11px;
+  --qx-text-sm: 12px;
+  --qx-text-base: 14px;
+  --qx-text-lg: 16px;
+  --qx-shadow-1: 0 1px 2px rgb(0 0 0 / 0.08);
+  --qx-shadow-2: 0 4px 12px rgb(0 0 0 / 0.12);
+}

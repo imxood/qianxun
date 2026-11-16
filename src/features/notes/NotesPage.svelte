@@ -1,22 +1,41 @@
 <script lang="ts">
   /**
-   * 笔记页（M5）：列表 | CodeMirror 编辑 | Markdown 预览。
-   * 纯文件库（ADR-006）；保存走原子写；删除入 .trash 可救。
-   * v0.2：编辑器容器常驻（预览切换不销毁）、frontmatter 由 Rust 拼装
-   * （notes_save 收结构化 title/tags）、自动保存（1.5s 防抖+失焦+Ctrl+S）、
-   * 对话框组件化（去 window.prompt/confirm）。
+   * 笔记页（M5 · B1 0.3）：三栏 列表 | 编辑 | 并排预览（可折叠、窄窗自动隐藏）。
+   * 纯文件库（ADR-006）；保存走原子写；删除入 .trash 可救（回收站视图）。
+   * 编辑器工具栏 + 快捷键、全文检索（title+tags+body）、冲突副本左右对照合并。
+   * frontmatter 由 Rust 拼装（notes_save 收结构化 title/tags）；自动保存
+   * （1.5s 防抖+失焦+Ctrl+S）；对话框组件化（去 window.prompt/confirm）。
    */
   import { onMount, tick } from 'svelte';
   import { marked } from 'marked';
   import { call } from '../../lib/ipc';
-  import type { BridgeStatus, NoteContent, NoteMeta, NoteSaveResult } from '../../lib/ipc/contract';
+  import type {
+    BridgeStatus,
+    NoteContent,
+    NoteMeta,
+    NoteSaveResult,
+    NoteSearchHit,
+  } from '../../lib/ipc/contract';
   import { settings } from '../../stores/settings.svelte';
   import { harness } from '../../stores/harness.svelte';
   import { theme } from '../../stores/theme.svelte';
+  import { toast } from '../../stores/toast.svelte';
   import ConfirmDialog from '../../components/ConfirmDialog.svelte';
   import PromptDialog from '../../components/PromptDialog.svelte';
   import NoteEditor from './NoteEditor.svelte';
+  import EditorToolbar from '../../lib/notes/EditorToolbar.svelte';
+  import ConflictMerge from '../../lib/notes/ConflictMerge.svelte';
+  import TrashView from '../../lib/notes/TrashView.svelte';
+  import { isConflict, parseConflict, conflictBadge } from '../../lib/notes/conflict';
+  import {
+    countWords,
+    cursorLabel,
+    bytesToBase64,
+    imageMime,
+    isRelativeAsset,
+  } from '../../lib/notes/text';
   import { AUTOSAVE_DEBOUNCE_MS, autosaveDecision, needsUnloadPrompt } from './autosave';
+  import '../../lib/notes/tokens.css';
 
   let notes = $state<NoteMeta[]>([]);
   let filter = $state('');
@@ -25,11 +44,34 @@
   let dirty = $state(false);
   let saving = $state(false);
   let errorText = $state('');
-  let previewing = $state(false);
   let editor: NoteEditor | null = $state(null);
   // 结构化元数据编辑（frontmatter 的 UI 形态，用户不手写 YAML）。
   let editTitle = $state('');
   let editTags = $state('');
+
+  // ---- 全文检索（Rust notes_search：title+tags+body，本地 IPC） ----
+  let searchHits = $state<NoteSearchHit[] | null>(null);
+  let searching = $state(false);
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // ---- 并排预览（可折叠 + 窄窗自动隐藏 + 可拖分隔条） ----
+  let previewOpen = $state(true);
+  let narrow = $state(false);
+  let previewWidth = $state(380);
+  let resolvedHtml = $state('');
+  let previewVersion = 0;
+
+  // ---- 光标 / 字数（底部状态条） ----
+  let cursorLine = $state(1);
+  let cursorCol = $state(1);
+
+  // ---- 图片插入（工具栏按钮走隐藏 file input；粘贴/拖拽走编辑器） ----
+  let imageInput: HTMLInputElement | null = $state(null);
+
+  // ---- 回收站 / 冲突合并 ----
+  let trashOpen = $state(false);
+  let conflictOpen = $state(false);
+  let conflictNote = $state<NoteMeta | null>(null);
 
   // ---- 对话框状态 ----
   let createOpen = $state(false);
@@ -38,8 +80,6 @@
   let saveAsTitleOpen = $state(false);
 
   // ---- 笔记桥（qx-bridge：agent 工具 + AI 整理的通道） ----
-  // 桥的部署入口从原插件页迁到这里：它只服务于笔记，未就绪时在页顶给一条
-  // 状态条；三处事实都就位即整条隐藏，不占版面。
   let bridge = $state<BridgeStatus | null>(null);
   let bridgeBusy = $state(false);
   let bridgeError = $state('');
@@ -88,25 +128,18 @@
   let organizeInstruction = $state('');
   let organizeResult = $state('');
   let organizeError = $state('');
-  // 整理请求走回环代理：外壳页面直连 DSH origin 是跨站 fetch，0.1.2 起
-  // 会被 Strict cookie 鉴权 401（cookie 由服务端持有，见 harness::proxy）。
   const dshProxyBase = $derived(harness.status.phase === 'ready' ? harness.proxyUrl : '');
 
   const vault = $derived(settings.current?.notes.vaultDir ?? '');
   const dark = $derived(theme.resolved === 'dark');
-  const filtered = $derived.by(() => {
-    const keyword = filter.trim().toLowerCase();
-    if (!keyword) return notes;
-    return notes.filter(
-      (note) =>
-        note.title.toLowerCase().includes(keyword) ||
-        note.path.toLowerCase().includes(keyword) ||
-        note.tags.some((tag) => tag.toLowerCase().includes(keyword)),
-    );
-  });
+  const wordCount = $derived(activeNote ? countWords(activeNote.body) : 0);
   const previewHtml = $derived(
     activeNote ? (marked.parse(activeNote.body, { async: false }) as string) : '',
   );
+  // 预览态：宽窗 = 右栏并排；窄窗 = 整页切换（右栏自动隐藏）。
+  const editorHidden = $derived(narrow && previewOpen);
+  const sidePreview = $derived(!narrow && previewOpen);
+  const fullPreview = $derived(narrow && previewOpen);
 
   // 库目录就绪（或首次初始化）后拉清单。
   $effect(() => {
@@ -126,6 +159,79 @@
     return () => window.removeEventListener('focus', onFocus);
   });
 
+  // 窄窗判定（右栏自动隐藏）。
+  $effect(() => {
+    const mq = window.matchMedia('(max-width: 1100px)');
+    narrow = mq.matches;
+    const onChange = (event: MediaQueryListEvent): void => {
+      narrow = event.matches;
+    };
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  });
+
+  // 全文检索：输入防抖 200ms 走 Rust；空查询回到清单。
+  $effect(() => {
+    const query = filter.trim();
+    if (searchTimer !== null) clearTimeout(searchTimer);
+    if (!query) {
+      searchHits = null;
+      searching = false;
+      return;
+    }
+    searching = true;
+    searchTimer = setTimeout(() => void runSearch(query), 200);
+    return () => {
+      if (searchTimer !== null) clearTimeout(searchTimer);
+    };
+  });
+
+  async function runSearch(query: string): Promise<void> {
+    try {
+      const hits = await call<NoteSearchHit[]>('notes_search', { vault, query });
+      if (filter.trim() === query) searchHits = hits;
+    } catch (error) {
+      errorText = error instanceof Error ? error.message : String(error);
+    }
+    searching = false;
+  }
+
+  // 预览图解析：相对路径 assets/ 走 notes_read_asset → data: URL（CSP 允许）。
+  // assetProtocol scope 不含 vault，故不用 convertFileSrc。版本号防切篇竞态。
+  $effect(() => {
+    const html = previewHtml;
+    const v = vault;
+    const version = ++previewVersion;
+    if (!html) {
+      resolvedHtml = '';
+      return;
+    }
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const imgs = Array.from(doc.querySelectorAll('img[src]')).filter((img) =>
+      isRelativeAsset(img.getAttribute('src') ?? ''),
+    );
+    if (imgs.length === 0) {
+      resolvedHtml = html;
+      return;
+    }
+    void (async () => {
+      for (const img of imgs) {
+        const src = img.getAttribute('src') ?? '';
+        try {
+          const bytes = await call<number[]>('notes_read_asset', { vault: v, path: src });
+          if (version !== previewVersion) return;
+          img.setAttribute(
+            'src',
+            `data:${imageMime(src)};base64,${bytesToBase64(Uint8Array.from(bytes))}`,
+          );
+        } catch {
+          // 缺图保留原 src，不阻断预览。
+        }
+      }
+      if (version === previewVersion) resolvedHtml = doc.body.innerHTML;
+    })();
+  });
+
   // 自动保存：Ctrl+S 手动兜底。保存中按 Ctrl+S 也排一次，不静默吞掉。
   function onKeydown(event: KeyboardEvent): void {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
@@ -138,10 +244,6 @@
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
 
   onMount(() => {
-    // 卸载前 flush 未保存内容（分析 S8/P1 修复）：
-    // 此前只 clearTimeout —— 防抖窗口内的编辑随组件销毁一起消失且无提示。
-    // 组件销毁（Svelte keep-alive 之外的路径）里 IPC 仍可用，直接 save。
-    // 关窗路径无法可靠 await，故另用 beforeunload 提示用户。
     const onBeforeUnload = (event: BeforeUnloadEvent): void => {
       if (needsUnloadPrompt({ dirty, saving, hasActive: activeNote !== null })) {
         event.preventDefault();
@@ -162,14 +264,6 @@
     scheduleSave();
   }
 
-  /**
-   * 排一次防抖保存。
-   *
-   * 关键修复（分析 S8/P1）：旧实现在防抖回调里 `if (dirty && !saving)`，
-   * 保存进行中时回调**空转且无人重调度** —— 大笔记下防抖必然落在一次
-   * 保存的飞行窗口内，于是这轮编辑永远不落盘，且无任何提示。
-   * 现在：保存中则重排一个定时器，保存结束后若仍 dirty 会再触发一轮。
-   */
   function scheduleSave(): void {
     if (saveTimer !== null) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
@@ -178,22 +272,13 @@
     }, AUTOSAVE_DEBOUNCE_MS);
   }
 
-  /**
-   * 防抖到期后的真实执行点（docs/18 S8 + B3）。
-   * 决策逻辑在 ./autosave（纯函数，有单测覆盖），这里只做副作用。
-   */
   async function tickAutosave(): Promise<void> {
-    const decision = autosaveDecision({
-      dirty,
-      saving,
-      hasActive: activeNote !== null,
-    });
+    const decision = autosaveDecision({ dirty, saving, hasActive: activeNote !== null });
     switch (decision.kind) {
       case 'save':
         await save();
         return;
       case 'retry':
-        // 保存正在飞行：重排一轮，绝不静默丢弃这次编辑。
         scheduleSave();
         return;
       case 'idle':
@@ -240,7 +325,6 @@
       editTitle = content.meta.title;
       editTags = content.meta.tags.join(', ');
       dirty = false;
-      previewing = false;
       await tick();
       editor?.focus();
     } catch (error) {
@@ -262,8 +346,6 @@
     saving = true;
     errorText = '';
     try {
-      // 乐观并发（R0）：带上打开/上次保存时的 mtime，其它程序（如 agent
-      // note_write 直写）改过文件则拒绝覆盖并返回磁盘现内容。
       const result = await call<NoteSaveResult>('notes_save', {
         vault,
         path: activeNote.meta.path,
@@ -273,14 +355,21 @@
         expectedUpdated: activeNote.meta.updated,
       });
       if (result.outcome === 'conflict') {
-        // 用户编辑已在冲突副本里，绝不丢数据；编辑器载入磁盘现内容。
-        errorText = `笔记已被其它程序修改过，你的编辑已保存到副本「${result.backupPath}」。编辑器已载入当前内容，请核对后合并。`;
+        // 用户编辑已在冲突副本里，绝不丢数据；编辑器载入磁盘现内容，并给出合并入口。
         activeNote = result.current;
         activePath = result.current.meta.path;
         editTitle = result.current.meta.title;
         editTags = result.current.meta.tags.join(', ');
         dirty = false;
         await refresh();
+        const copy = notes.find((note) => note.path === result.backupPath);
+        if (copy) {
+          conflictNote = copy;
+          conflictOpen = true;
+          toast.show('保存冲突：你的编辑已存入副本，请核对合并', undefined, 6000, 'warning');
+        } else {
+          errorText = `笔记已被其它程序修改，你的编辑已保存到副本「${result.backupPath}」。`;
+        }
         return;
       }
       const meta = result.meta;
@@ -315,11 +404,83 @@
       activeNote = null;
       activePath = null;
       dirty = false;
-      previewing = false;
       await refresh();
+      toast.show('已移入回收站', undefined, 4000, 'info');
     } catch (error) {
       errorText = error instanceof Error ? error.message : String(error);
     }
+  }
+
+  // ---- 图片上传（工具栏按钮 / 粘贴 / 拖拽共用） ----
+  async function uploadImage(file: File): Promise<string> {
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = Array.from(new Uint8Array(buf));
+      return await call<string>('notes_save_asset', { vault, name: file.name, bytes });
+    } catch (error) {
+      toast.show(error instanceof Error ? error.message : '图片上传失败', undefined, 5000, 'error');
+      throw error;
+    }
+  }
+
+  async function onImagePick(event: Event): Promise<void> {
+    const input = event.currentTarget as HTMLInputElement;
+    const files = Array.from(input.files ?? []).filter((file) => file.type.startsWith('image/'));
+    input.value = '';
+    for (const file of files) {
+      try {
+        const rel = await uploadImage(file);
+        editor?.insertImage(rel, file.name.replace(/\.[^.]+$/, ''));
+      } catch {
+        // 提示已在 uploadImage 内给出。
+      }
+    }
+  }
+
+  // ---- 冲突合并入口 ----
+  function openConflict(note: NoteMeta): void {
+    conflictNote = note;
+    conflictOpen = true;
+  }
+
+  function onConflictResolved(): void {
+    const info = conflictNote ? parseConflict(conflictNote.path) : null;
+    void refresh();
+    if (info && activePath === info.originalPath && activeNote) {
+      void open(activeNote.meta, true);
+    }
+  }
+
+  function hitToMeta(hit: NoteSearchHit): NoteMeta {
+    return {
+      path: hit.path,
+      title: hit.title,
+      tags: hit.tags,
+      excerpt: hit.snippet,
+      updated: hit.updated,
+      size: 0,
+    };
+  }
+
+  function onListClick(note: NoteMeta): void {
+    if (isConflict(note.path)) openConflict(note);
+    else void open(note);
+  }
+
+  // ---- 预览分隔条拖动 ----
+  function onDividerDown(event: PointerEvent): void {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = previewWidth;
+    const onMove = (move: PointerEvent): void => {
+      previewWidth = Math.min(680, Math.max(240, startWidth - (move.clientX - startX)));
+    };
+    const onUp = (): void => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
   }
 
   function formatDate(stamp: number): string {
@@ -343,7 +504,7 @@
 
   async function runOrganize(): Promise<void> {
     if (!organizeInstruction.trim()) {
-      organizeError = '先写整理指令（例如：把重复的条目合并成一篇清单）';
+      organizeError = '先写整理指令';
       return;
     }
     organizing = true;
@@ -353,11 +514,7 @@
       const response = await fetch(`${dshProxyBase}/qx/notes/organize`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          instruction: organizeInstruction.trim(),
-          // 未选 = 全库整理；结果由模型自行取舍。
-          paths: null,
-        }),
+        body: JSON.stringify({ instruction: organizeInstruction.trim(), paths: null }),
       });
       const payload = (await response.json()) as { ok: boolean; result?: string; error?: string };
       if (!payload.ok) throw new Error(payload.error ?? `HTTP ${response.status}`);
@@ -373,7 +530,6 @@
     if (!organizeResult.trim()) return;
     try {
       const meta = await call<NoteMeta>('notes_create', { vault, title });
-      // frontmatter 由 Rust 拼装：直接给结构化字段（带 mtime 契约统一走乐观并发）。
       const result = await call<NoteSaveResult>('notes_save', {
         vault,
         path: meta.path,
@@ -427,7 +583,6 @@
     </div>
   {:else}
     {#if !bridgeHealthy}
-      <!-- 笔记桥状态条：只在未就绪时出现（agent 工具与 AI 整理都走它）。 -->
       <div class="flex shrink-0 items-center gap-3 border-b border-line bg-surface px-4 py-2">
         <p class="min-w-0 flex-1 truncate text-xs">
           <span class="font-medium">笔记桥未就绪</span>
@@ -461,13 +616,13 @@
       </div>
     {/if}
     <div class="flex min-h-0 flex-1">
-      <!-- 列表 -->
+      <!-- 左栏：列表 + 全文检索 + 回收站入口 -->
       <aside class="flex w-64 shrink-0 flex-col border-r border-line">
         <div class="flex items-center gap-2 border-b border-line p-2">
           <input
             class="qx-input min-w-0 flex-1 rounded-md py-1"
-            type="text"
-            placeholder="标题/标签过滤"
+            type="search"
+            placeholder="全文搜索"
             bind:value={filter}
           />
           <button
@@ -488,49 +643,86 @@
             </svg>
           </button>
         </div>
+        <div class="flex items-center justify-between px-2 py-1 text-xs text-muted">
+          <span>{searchHits !== null ? `${searchHits.length} 条结果` : `${notes.length} 篇`}</span>
+          <button
+            class="qx-btn qx-btn-ghost rounded px-1.5 py-0.5 text-xs"
+            onclick={() => (trashOpen = true)}
+          >
+            回收站
+          </button>
+        </div>
         <ul class="min-h-0 flex-1 overflow-y-auto p-1.5">
-          {#each filtered as note (note.path)}
-            <li>
-              <button
-                class="w-full rounded-lg px-2.5 py-2 text-left transition-colors outline-none hover:bg-accent-soft/60 focus-visible:ring-2 focus-visible:ring-accent/50 {activePath ===
-                note.path
-                  ? 'bg-accent-soft'
-                  : ''}"
-                onclick={() => void open(note)}
-              >
-                <p class="truncate text-sm {activePath === note.path ? 'font-medium' : ''}">
-                  {note.title}
-                </p>
-                <p class="mt-0.5 truncate text-xs text-muted">{note.excerpt}</p>
-                <p class="mt-1 flex items-center gap-2 text-xs text-muted">
-                  <span class="tabular-nums">{formatRelative(note.updated)}</span>
-                  {#each note.tags.slice(0, 3) as tag (tag)}
-                    <span class="rounded bg-accent-soft px-1 text-muted">{tag}</span>
-                  {/each}
-                </p>
-              </button>
-            </li>
-          {/each}
+          {#if searching}
+            <li class="px-2.5 py-2 text-xs text-muted">搜索中…</li>
+          {:else if searchHits !== null}
+            {#each searchHits as hit (hit.path)}
+              <li>
+                <button
+                  class="w-full rounded-lg px-2.5 py-2 text-left transition-colors outline-none hover:bg-accent-soft/60 focus-visible:ring-2 focus-visible:ring-accent/50 {activePath ===
+                  hit.path
+                    ? 'bg-accent-soft'
+                    : ''}"
+                  onclick={() => onListClick(hitToMeta(hit))}
+                >
+                  <p class="flex items-center gap-1.5 truncate text-sm {activePath === hit.path ? 'font-medium' : ''}">
+                    <span class="truncate">{hit.title}</span>
+                    {#if isConflict(hit.path)}
+                      <span class="shrink-0 rounded bg-warning/15 px-1 text-[10px] text-warning">{conflictBadge(parseConflict(hit.path)?.kind ?? 'local')}</span>
+                    {/if}
+                  </p>
+                  <p class="mt-0.5 truncate text-xs text-muted">{hit.snippet}</p>
+                  <p class="mt-1 text-xs text-muted">
+                    <span class="rounded bg-accent-soft px-1">{hit.field === 'title' ? '标题' : hit.field === 'tags' ? '标签' : '正文'}</span>
+                    <span class="ml-2 tabular-nums">{formatRelative(hit.updated)}</span>
+                  </p>
+                </button>
+              </li>
+            {/each}
+            {#if searchHits.length === 0}
+              <li class="px-2.5 py-6 text-center text-xs text-muted">无匹配</li>
+            {/if}
+          {:else}
+            {#each notes as note (note.path)}
+              <li>
+                <button
+                  class="w-full rounded-lg px-2.5 py-2 text-left transition-colors outline-none hover:bg-accent-soft/60 focus-visible:ring-2 focus-visible:ring-accent/50 {activePath ===
+                  note.path
+                    ? 'bg-accent-soft'
+                    : ''}"
+                  onclick={() => onListClick(note)}
+                >
+                  <p class="flex items-center gap-1.5 truncate text-sm {activePath === note.path ? 'font-medium' : ''}">
+                    <span class="truncate">{note.title}</span>
+                    {#if isConflict(note.path)}
+                      <span class="shrink-0 rounded bg-warning/15 px-1 text-[10px] text-warning">{conflictBadge(parseConflict(note.path)?.kind ?? 'local')}</span>
+                    {/if}
+                  </p>
+                  <p class="mt-0.5 truncate text-xs text-muted">{note.excerpt}</p>
+                  <p class="mt-1 flex items-center gap-2 text-xs text-muted">
+                    <span class="tabular-nums">{formatRelative(note.updated)}</span>
+                    {#each note.tags.slice(0, 3) as tag (tag)}
+                      <span class="rounded bg-accent-soft px-1 text-muted">{tag}</span>
+                    {/each}
+                  </p>
+                </button>
+              </li>
+            {/each}
+            {#if notes.length === 0}
+              <li class="px-2.5 py-6 text-center text-xs text-muted">
+                还没有笔记
+                <button class="qx-btn qx-btn-soft mt-2 rounded-md px-2 py-1 text-xs" onclick={() => (createOpen = true)}>新建</button>
+              </li>
+            {/if}
+          {/if}
         </ul>
       </aside>
 
-      <!-- 编辑 / 预览 -->
+      <!-- 中栏：编辑（工具栏 + 编辑器 + 状态条）；右栏：并排预览 -->
       <div class="flex min-w-0 flex-1 flex-col">
         <div class="flex items-center gap-1 border-b border-line bg-surface px-3 py-1.5 text-xs">
           <span class="min-w-0 truncate text-muted">{activeNote?.meta.path ?? '未选择笔记'}</span>
-          {#if dirty}<span class="shrink-0 text-accent">未保存</span>{/if}
           <span class="ml-auto flex shrink-0 items-center gap-1">
-            <button
-              class="qx-btn qx-btn-ghost rounded-md px-2 py-1 text-xs"
-              title={dshProxyBase ? 'AI 整理（经 qx-bridge）' : '需先启动 DSH 并部署笔记桥'}
-              disabled={!dshProxyBase || organizing}
-              onclick={() => {
-                organizeOpen = !organizeOpen;
-                organizeError = '';
-              }}
-            >
-              {organizing ? '整理中…' : 'AI 整理'}
-            </button>
             <button
               class="qx-btn qx-btn-ghost rounded-md px-2 py-1 text-xs"
               disabled={!activeNote || saving}
@@ -541,9 +733,9 @@
             <button
               class="qx-btn qx-btn-ghost rounded-md px-2 py-1 text-xs"
               disabled={!activeNote}
-              onclick={() => (previewing = !previewing)}
+              onclick={() => (previewOpen = !previewOpen)}
             >
-              {previewing ? '编辑' : '预览'}
+              {previewOpen ? (narrow ? '编辑' : '隐藏预览') : '预览'}
             </button>
             <button
               class="qx-btn rounded-md px-2 py-1 text-xs text-danger hover:bg-danger/10"
@@ -555,7 +747,6 @@
           </span>
         </div>
         {#if activeNote}
-          <!-- 结构化元数据：frontmatter 的 UI 形态（修改即标脏，随保存写回）。 -->
           <div class="flex items-center gap-2 border-b border-line bg-surface px-3 py-1.5">
             <input
               class="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-1.5 py-1 text-sm font-medium outline-none focus:border-line"
@@ -615,27 +806,75 @@
           </div>
         {/if}
         {#if activeNote}
-          <!-- 编辑器容器常驻 DOM（hidden 切换）：预览来回切不销毁 CodeMirror。 -->
-          <div class="min-h-0 flex-1 overflow-hidden {previewing ? 'hidden' : ''}">
-            <NoteEditor
-              bind:this={editor}
-              doc={activeNote.body}
-              {dark}
-              onDocChange={(next) => {
-                if (activeNote && next !== activeNote.body) {
-                  activeNote = { ...activeNote, body: next };
-                  markDirty();
-                }
-              }}
-            />
-          </div>
-          {#if previewing}
-            <div class="prose-notes min-h-0 flex-1 overflow-y-auto p-6">
-              <!-- 个人笔记库，内容全部自产（本人撰写/AI 整理回写），无第三方注入面：豁免 XSS lint -->
-              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html previewHtml}
+          <EditorToolbar
+            disabled={!activeNote}
+            {organizing}
+            onAction={(action) => editor?.command(action)}
+            onImage={() => imageInput?.click()}
+            onOrganize={() => {
+              organizeOpen = !organizeOpen;
+              organizeError = '';
+            }}
+          />
+          <input
+            type="file"
+            accept="image/*"
+            multiple
+            class="hidden"
+            bind:this={imageInput}
+            onchange={(event) => void onImagePick(event)}
+          />
+          <div class="flex min-h-0 flex-1">
+            <!-- 编辑器容器常驻 DOM（hidden 切换）：预览来回切不销毁 CodeMirror。 -->
+            <div class="min-w-0 flex-1 overflow-hidden {editorHidden ? 'hidden' : ''}">
+              <NoteEditor
+                bind:this={editor}
+                doc={activeNote.body}
+                {dark}
+                {uploadImage}
+                onCursor={(line, col) => {
+                  cursorLine = line;
+                  cursorCol = col;
+                }}
+                onDocChange={(next) => {
+                  if (activeNote && next !== activeNote.body) {
+                    activeNote = { ...activeNote, body: next };
+                    markDirty();
+                  }
+                }}
+              />
             </div>
-          {/if}
+            {#if sidePreview}
+              <div
+                class="w-1 shrink-0 cursor-col-resize bg-line hover:bg-accent"
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="调整预览宽度"
+                onpointerdown={onDividerDown}
+              ></div>
+              <div
+                class="prose-notes shrink-0 overflow-y-auto p-[var(--qx-space-5)]"
+                style="width: {previewWidth}px"
+              >
+                <!-- 个人笔记库，内容全部自产，无第三方注入面：豁免 XSS lint -->
+                <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                {@html resolvedHtml}
+              </div>
+            {/if}
+            {#if fullPreview}
+              <div class="prose-notes min-h-0 flex-1 overflow-y-auto p-[var(--qx-space-5)]">
+                <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                {@html resolvedHtml}
+              </div>
+            {/if}
+          </div>
+          <div class="flex shrink-0 items-center gap-3 border-t border-line bg-surface px-3 py-1 text-xs text-muted">
+            <span class="tabular-nums">{wordCount} 字</span>
+            <span class="tabular-nums">{cursorLabel(cursorLine, cursorCol)}</span>
+            <span class="ml-auto {dirty ? 'text-accent' : ''}">
+              {saving ? '保存中…' : dirty ? '未保存' : '已保存'}
+            </span>
+          </div>
         {:else}
           <div class="flex flex-1 items-center justify-center text-sm text-muted">
             左侧选择或新建一篇笔记
@@ -678,9 +917,7 @@
 <ConfirmDialog
   open={removeOpen}
   title="删除笔记"
-  message={activeNote
-    ? `删除「${editTitle || activeNote.meta.title}」？（移入 .trash 可找回）`
-    : ''}
+  message={activeNote ? `删除「${editTitle || activeNote.meta.title}」？（移入回收站可找回）` : ''}
   confirmLabel="删除"
   danger
   onconfirm={() => {
@@ -704,6 +941,24 @@
     discardOpen = false;
     pendingOpen = null;
   }}
+/>
+
+<ConflictMerge
+  open={conflictOpen}
+  {vault}
+  conflict={conflictNote}
+  onclose={() => {
+    conflictOpen = false;
+    conflictNote = null;
+  }}
+  onresolved={onConflictResolved}
+/>
+
+<TrashView
+  open={trashOpen}
+  {vault}
+  onclose={() => (trashOpen = false)}
+  onrestored={() => void refresh()}
 />
 
 <style>
@@ -740,14 +995,14 @@
   }
   .prose-notes :global(code) {
     background: rgba(127, 127, 127, 0.15);
-    border-radius: 4px;
+    border-radius: var(--qx-radius-sm);
     padding: 0.1rem 0.3rem;
-    font-family: 'Cascadia Mono', Consolas, monospace;
+    font-family: var(--qx-font-mono, 'Cascadia Mono', Consolas, monospace);
     font-size: 0.875em;
   }
   .prose-notes :global(pre) {
     background: rgba(127, 127, 127, 0.12);
-    border-radius: 8px;
+    border-radius: var(--qx-radius-md);
     padding: 0.75rem 1rem;
     overflow-x: auto;
     margin: 0.6rem 0;

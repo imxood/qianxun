@@ -217,7 +217,7 @@ pub fn notes_init(vault: Option<String>) -> Result<String> {
 
 // ---- 内部 ----
 
-fn vault_root(vault: &str) -> Result<PathBuf> {
+pub(crate) fn vault_root(vault: &str) -> Result<PathBuf> {
     let root = PathBuf::from(vault);
     if !root.is_dir() {
         return Err(Error::Notes(format!("笔记库目录不存在：{vault}")));
@@ -226,7 +226,7 @@ fn vault_root(vault: &str) -> Result<PathBuf> {
 }
 
 /// 相对路径 → 库内绝对路径（拒绝越界：`..` 与绝对路径）。
-fn note_path(vault: &str, relative: &str) -> Result<PathBuf> {
+pub(crate) fn note_path(vault: &str, relative: &str) -> Result<PathBuf> {
     let root = vault_root(vault)?;
     if Path::new(relative).is_absolute() || relative.split(['/', '\\']).any(|part| part == "..") {
         return Err(Error::Notes(format!("非法笔记路径：{relative}")));
@@ -247,7 +247,7 @@ fn note_path(vault: &str, relative: &str) -> Result<PathBuf> {
 const EXCERPT_READ_CAP: u64 = 64 * 1024;
 
 /// 读取清单所需的文件头（最多 `EXCERPT_READ_CAP` 字节）。
-fn read_head(path: &Path) -> String {
+pub(crate) fn read_head(path: &Path) -> String {
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(path) else {
         return String::new();
@@ -258,7 +258,7 @@ fn read_head(path: &Path) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-fn collect_notes(root: &Path, dir: &Path, out: &mut Vec<NoteMeta>) -> Result<()> {
+pub(crate) fn collect_notes(root: &Path, dir: &Path, out: &mut Vec<NoteMeta>) -> Result<()> {
     let entries =
         std::fs::read_dir(dir).map_err(|cause| Error::Notes(format!("遍历笔记库失败：{cause}")))?;
     for entry in entries.flatten() {
@@ -280,7 +280,7 @@ fn collect_notes(root: &Path, dir: &Path, out: &mut Vec<NoteMeta>) -> Result<()>
 }
 
 /// 从文件 + 文本解析元数据（无 frontmatter 时 title = 文件名）。
-fn meta_from_file(file: &Path, root: &Path, text: &str) -> Result<NoteMeta> {
+pub(crate) fn meta_from_file(file: &Path, root: &Path, text: &str) -> Result<NoteMeta> {
     let relative = file
         .strip_prefix(root)
         .map(|path| path.to_string_lossy().replace('\\', "/"))
@@ -312,7 +312,7 @@ fn meta_from_file(file: &Path, root: &Path, text: &str) -> Result<NoteMeta> {
 }
 
 /// 正文首行摘要：跳过空行与 Markdown 标题行，截断 80 字符。
-fn excerpt_of(body: &str) -> String {
+pub(crate) fn excerpt_of(body: &str) -> String {
     let first = body
         .lines()
         .map(str::trim)
@@ -403,7 +403,7 @@ pub(crate) fn compose_frontmatter(
 }
 
 /// 文件名安全化：仅保留字母数字/汉字/连字符。
-fn sanitize_title(title: &str) -> String {
+pub(crate) fn sanitize_title(title: &str) -> String {
     let cleaned: String = title
         .chars()
         .map(|ch| {

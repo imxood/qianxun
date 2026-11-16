@@ -63,6 +63,12 @@ export const IPC_COMMANDS = [
   'notes_create',
   'notes_delete',
   'notes_init',
+  'notes_search',
+  'notes_trash_list',
+  'notes_restore',
+  'notes_purge',
+  'notes_save_asset',
+  'notes_read_asset',
   'intel_topics',
   'intel_topic_day',
   'intel_articles',
@@ -957,6 +963,18 @@ export interface NoteMeta {
 export interface NoteContent {
   meta: NoteMeta;
   body: string;
+}
+
+/** notes_search 命中项（title/tags/body 全文检索）。 */
+export interface NoteSearchHit {
+  path: string;
+  title: string;
+  tags: string[];
+  updated: number;
+  /** 命中片段：body 命中取命中处前后约 30 字，否则取正文摘要。 */
+  snippet: string;
+  /** 命中字段：title / tags / body。 */
+  field: string;
 }
 
 /**

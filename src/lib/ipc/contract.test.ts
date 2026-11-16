@@ -125,6 +125,10 @@ const RESPONSE_TYPES = [
   'DiskHome',
   // 窗口域：Linux 自绘最大化用的工作区矩形
   'WorkArea',
+  // 笔记域：清单/正文/全文检索命中（回收站复用 NoteMeta）
+  'NoteMeta',
+  'NoteContent',
+  'NoteSearchHit',
 ] as const;
 
 /**
