@@ -18,10 +18,16 @@
     { value: 'instance', label: '实例' },
     { value: 'device', label: '设备' },
     { value: 'note', label: '笔记' },
+    { value: 'sync', label: '同步' },
+    { value: 'user', label: '设置' },
   ];
 
   let events = $state<AuditEvent[]>([]);
   let filter = $state('');
+  let instanceFilter = $state('');
+  let fromLocal = $state('');
+  let untilLocal = $state('');
+  let instances = $state<{ id: string; name: string }[]>([]);
   let loaded = $state(false);
   let failure = $state('');
   let lastSync = $state(0);
@@ -38,12 +44,28 @@
     return current >= 3 ? current : null;
   }
 
-  async function refresh(type = filter, append = false): Promise<void> {
+  /** datetime-local 按本地时区解析成 unix 秒；空串 = 不设边界。 */
+  const fromSec = $derived(
+    fromLocal ? Math.floor(new Date(fromLocal).getTime() / 1000) : undefined,
+  );
+  const untilSec = $derived(
+    untilLocal ? Math.floor(new Date(untilLocal).getTime() / 1000) : undefined,
+  );
+  const filtered = $derived(filter !== '' || instanceFilter !== '' || fromLocal !== '' || untilLocal !== '');
+
+  function query(append = false) {
+    return {
+      type: filter || undefined,
+      instance: instanceFilter || undefined,
+      from: fromSec,
+      until: untilSec,
+      cursor: append && cursor ? cursor : undefined,
+    };
+  }
+
+  async function refresh(append = false): Promise<void> {
     try {
-      const page = await api.audit({
-        type: type || undefined,
-        cursor: append && cursor ? cursor : undefined,
-      });
+      const page = await api.audit(query(append));
       events = append ? [...events, ...page.events] : page.events;
       cursor = page.nextCursor;
       lastSync = Date.now();
@@ -65,16 +87,32 @@
   }
 
   $effect(() => {
-    // filter 必须在这里同步读一次才成为依赖：$effect 只接受一个参数，
-    // 换查询集靠的是「依赖变了就重跑」，不是给 effect 传参。
-    const current = filter;
-    return startPolling(() => void refresh(current), POLL_MS);
+    // 四个筛选都必须在这里同步读一次才成为依赖：换查询集靠「依赖变了就重跑」。
+    void [filter, instanceFilter, fromLocal, untilLocal];
+    return startPolling(() => void refresh(), POLL_MS);
+  });
+
+  $effect(() => {
+    // 实例下拉的选项取一次即可，不跟轮询走。
+    api
+      .overview()
+      .then((overview) => {
+        instances = overview.instances.map(({ id, name }) => ({ id, name }));
+      })
+      .catch(() => {});
   });
 
   const liveSeconds = $derived(lastSync ? Math.floor((Date.now() - lastSync) / 1000) : 0);
 
+  function resetFilters(): void {
+    filter = '';
+    instanceFilter = '';
+    fromLocal = '';
+    untilLocal = '';
+  }
+
   function exportCsv(): void {
-    window.location.href = api.auditCsvUrl({ type: filter || undefined });
+    window.location.href = api.auditCsvUrl(query());
     toast('已导出 CSV');
   }
 </script>
@@ -87,9 +125,10 @@
       {#if failure}连接中断{:else}live · {liveSeconds}s{/if}
     </span>
   </div>
-  <div class="flex gap-2">
+  <div class="flex flex-wrap items-center justify-end gap-2">
     <select
       class="btn btn-ghost btn-sm appearance-none focus-ring"
+      aria-label="事件类型"
       value={filter}
       onchange={(e) => (filter = e.currentTarget.value)}
     >
@@ -97,6 +136,33 @@
         <option value={option.value}>{option.label}</option>
       {/each}
     </select>
+    <select
+      class="btn btn-ghost btn-sm appearance-none focus-ring"
+      aria-label="实例"
+      value={instanceFilter}
+      onchange={(e) => (instanceFilter = e.currentTarget.value)}
+    >
+      <option value="">全部实例</option>
+      {#each instances as instance (instance.id)}
+        <option value={instance.id}>{instance.name}</option>
+      {/each}
+    </select>
+    <input
+      type="datetime-local"
+      aria-label="起始时间"
+      class="focus-ring rounded-lg border border-line bg-surface px-2 py-1.5 text-xs text-muted"
+      bind:value={fromLocal}
+    />
+    <span class="text-xs text-muted">→</span>
+    <input
+      type="datetime-local"
+      aria-label="结束时间"
+      class="focus-ring rounded-lg border border-line bg-surface px-2 py-1.5 text-xs text-muted"
+      bind:value={untilLocal}
+    />
+    {#if filtered}
+      <button class="btn btn-ghost btn-sm focus-ring" onclick={resetFilters}>清除</button>
+    {/if}
     <button class="btn btn-ghost btn-sm focus-ring" onclick={exportCsv}>导出</button>
   </div>
 </div>
@@ -113,7 +179,14 @@
 {#if !loaded}
   <div class="card p-8 text-center text-sm text-muted">加载中…</div>
 {:else if events.length === 0}
-  <div class="card px-6 py-14 text-center text-[13px] text-muted">没有符合条件的事件</div>
+  <div class="card px-6 py-14 text-center text-[13px] text-muted">
+    没有符合条件的事件
+    {#if filtered}
+      <div class="mt-3">
+        <button class="btn btn-ghost btn-sm focus-ring" onclick={resetFilters}>清除筛选</button>
+      </div>
+    {/if}
+  </div>
 {:else}
   <div class="card overflow-hidden">
     {#each events as event (event.id)}
@@ -129,7 +202,7 @@
   </div>
   {#if cursor}
     <div class="mt-3 flex justify-center">
-      <button class="btn btn-ghost btn-sm focus-ring" onclick={() => void refresh(filter, true)}
+      <button class="btn btn-ghost btn-sm focus-ring" onclick={() => void refresh(true)}
         >加载更早的 {PAGE} 条</button
       >
     </div>

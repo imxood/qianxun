@@ -306,6 +306,22 @@ impl Hub {
     }
 }
 
+/// 拒绝 hello：发可行动错误码，然后保持隧道存活直到对端离开（2s 兜底）。
+///
+/// 不能发完就 `return`：那会立刻 drop `io`/`ctrl_tx`，泵任务的 io-EOF 分支
+/// 可能抢在错误帧出队前 `break`，对端只看到断线、看不到错误码（实测
+/// token_expired 集成测试因此收到 `Ok(None)`）。等待期间 `io` 仍被调用方
+/// 持有不会 EOF，泵得以把错误帧真正写上线；对端读到后断开即返回。
+async fn reject_hello(ctrl_tx: &mpsc::Sender<Frame>, code: &str, message: Option<&str>) {
+    let _ = ctrl_tx
+        .send(Frame::Error {
+            code: code.into(),
+            message: message.map(Into::into),
+        })
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), ctrl_tx.closed()).await;
+}
+
 /// 实例会话：hello 校验 → 注册 → 控制帧/数据流循环 → 断线或被抢占退出。
 ///
 /// 在 web.rs 的 /qx-ws 升级处 spawn；`duplex_pair` 载体下集成测试也走这一个入口。
@@ -330,40 +346,30 @@ pub async fn run_instance_session(hub: Arc<Hub>, channels: TunnelChannels) {
         ..
     }) = hello
     else {
-        let _ = ctrl_tx
-            .send(Frame::Error {
-                code: "bad_hello".into(),
-                message: Some("首帧必须是 instance hello".into()),
-            })
-            .await;
+        reject_hello(&ctrl_tx, "bad_hello", Some("首帧必须是 instance hello")).await;
         return;
     };
     let (Some(id), Some(token)) = (instance_id, instance_token) else {
-        let _ = ctrl_tx
-            .send(Frame::Error {
-                code: "bad_hello".into(),
-                message: Some("缺少 id/token".into()),
-            })
-            .await;
+        reject_hello(&ctrl_tx, "bad_hello", Some("缺少 id/token")).await;
         return;
     };
     let row: Option<InstanceRow> = hub.db().instances().into_iter().find(|row| row.id == id);
     let Some(row) = row else {
-        let _ = ctrl_tx
-            .send(Frame::Error {
-                code: "unknown_instance".into(),
-                message: Some("实例未预置（fail-closed，无自动注册）".into()),
-            })
-            .await;
+        reject_hello(
+            &ctrl_tx,
+            "unknown_instance",
+            Some("实例未预置（fail-closed，无自动注册）"),
+        )
+        .await;
         return;
     };
+    // TTL（B3 任务4）：过期先于哈希比对给出可行动的错误码，console 据此提示轮换。
+    if row.expires_at.is_some_and(|at| at <= crate::db::unix_now()) {
+        reject_hello(&ctrl_tx, "token_expired", Some("实例令牌已过期，请在控制台轮换")).await;
+        return;
+    }
     if !hub.db().instance_auth(&id, &token) {
-        let _ = ctrl_tx
-            .send(Frame::Error {
-                code: "bad_token".into(),
-                message: None,
-            })
-            .await;
+        reject_hello(&ctrl_tx, "bad_token", None).await;
         return;
     }
 
@@ -383,6 +389,8 @@ pub async fn run_instance_session(hub: Arc<Hub>, channels: TunnelChannels) {
         streams,
     );
     hub.db().touch_instance(&id);
+    // 上线事件：概览「24h 重连次数」告警的数据源（与 offline 对称）。
+    hub.db().audit("instance.online", Some(&id), None, "{}");
     let _ = ctrl_tx
         .send(Frame::Welcome {
             server_version: crate::version().to_owned(),

@@ -13,6 +13,25 @@ use std::path::{Path, PathBuf};
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+
+    // 版本戳（B3 任务1）：编译期注入 git 短 SHA，/healthz 与启动日志同源。
+    // git 不可用 / 非 git  checkout（如 tarball 分发）→ 空串，运行时 env QX_COMMIT 可覆盖。
+    let sha = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(&manifest)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .unwrap_or_default();
+    println!("cargo:rustc-env=QX_COMMIT_SHA={sha}");
+    // HEAD 移动（提交/切分支）要重注入：监听 git 元数据的关键文件。
+    let git_dir = manifest.join("../../../.git");
+    println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        git_dir.join("logs").join("HEAD").display()
+    );
     // crates/qx-server → crates → src-tauri → 仓库根（两处 ../ 是 src-tauri，还差一跳）。
     let console_pkg = manifest.join("../../../packages/console-web");
     let dist = console_pkg.join("dist");

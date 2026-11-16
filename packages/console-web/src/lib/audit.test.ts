@@ -65,6 +65,19 @@ describe('审计事件词表', () => {
     expect(describeEvent(withEvent('note.create'))).toBe('新建笔记');
   });
 
+  it('B3 新事件：上线/改名/设置页/设备同步都有句子', () => {
+    expect(describeEvent(withEvent('instance.online', { instanceId: 'i1' }))).toBe('i1 上线');
+    expect(
+      describeEvent(withEvent('device.rename', { deviceId: 'dv_1', detail: { name: '新名' } })),
+    ).toBe('dv_1 改名为「新名」');
+    expect(describeEvent(withEvent('device.rename', { deviceId: 'dv_1' }))).toBe('dv_1 已改名');
+    expect(describeEvent(withEvent('user.password_change'))).toBe('控制台口令已修改');
+    expect(describeEvent(withEvent('user.session_kick'))).toBe('控制台踢出一张会话');
+    expect(describeEvent(withEvent('sync.kv_put', { deviceId: 'dv_1' }))).toBe('dv_1 同步 KV');
+    expect(describeEvent(withEvent('sync.note_put', { deviceId: 'dv_1' }))).toBe('dv_1 同步笔记');
+    expect(describeEvent(withEvent('sync.blob_put', { deviceId: 'dv_1' }))).toBe('dv_1 同步图片');
+  });
+
   it('detail 缺字段时退到 id，再缺才写「设备」，不编造', () => {
     expect(describeEvent(withEvent('device.revoke'))).toBe('设备 已被吊销');
     expect(describeEvent(withEvent('device.revoke', { deviceId: 'dv_ab12' }))).toBe(

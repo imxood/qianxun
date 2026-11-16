@@ -4,7 +4,7 @@
 //! 手机常驻连接纪律（§3.4）：1×WS（remote.mux 会话）+ 1×HTTP(H2)——本模块就是那条 HTTP
 //! 与会话代理的落点；控制面 `/api/*` 是统一端点的 HTTP 投影（§4.5）。
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{any, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
@@ -49,6 +49,9 @@ pub struct EdgeState {
     pub public_proto: &'static str,
     /// 登录/配对爆破限流（IP 键与用户名键共用；内存态，重启清零）。
     pub limiter: Arc<AttemptLimiter>,
+    /// 受信代理网段（CIDR）：回环恒受信，此列表为将来 --bind 0.0.0.0 预留，默认空。
+    /// 只有受信对端送来的 X-Forwarded-For 才被采信（B3 任务2）。
+    pub trusted_proxies: Vec<(IpAddr, u8)>,
 }
 
 /// 失败尝试限流：窗口内连续 N 次失败 → 锁定一段时间（登录与配对兑换共用）。
@@ -65,7 +68,12 @@ struct AttemptState {
 }
 
 const ATTEMPT_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// 紧桶：单 IP / 单配对码 / 单设备 token（5 次失败即锁）。
 const ATTEMPT_MAX_FAILS: u32 = 5;
+/// 宽桶：单用户名（NAT 共享出口 + 手误容忍，20 次才锁）。
+const ATTEMPT_USER_MAX_FAILS: u32 = 20;
+/// 全局桶：配对兑换总闸（分布式撞码的最后一道，30 次才锁）。
+const ATTEMPT_GLOBAL_MAX_FAILS: u32 = 30;
 const ATTEMPT_LOCK: Duration = Duration::from_secs(15 * 60);
 
 impl AttemptLimiter {
@@ -84,6 +92,11 @@ impl AttemptLimiter {
     }
 
     fn fail(&self, key: &str) {
+        self.fail_n(key, ATTEMPT_MAX_FAILS);
+    }
+
+    /// 按桶阈值记一次失败（紧桶 5 / 用户名宽桶 20 / 全局闸 30）。
+    fn fail_n(&self, key: &str, max_fails: u32) {
         let mut map = self.inner.lock().expect("限流锁");
         let now = std::time::Instant::now();
         let state = map.entry(key.to_owned()).or_default();
@@ -97,7 +110,7 @@ impl AttemptLimiter {
         }
         state.fails += 1;
         state.first_fail.get_or_insert(now);
-        if state.fails >= ATTEMPT_MAX_FAILS {
+        if state.fails >= max_fails {
             state.locked_until = Some(now + ATTEMPT_LOCK);
             state.fails = 0;
             state.first_fail = None;
@@ -172,6 +185,16 @@ pub fn router(state: Arc<EdgeState>) -> Router {
             "/console/api/instances/{id}/disconnect",
             post(console_instance_disconnect),
         )
+        .route(
+            "/console/api/instances/{id}/rotate",
+            post(console_instance_rotate),
+        )
+        .route("/console/api/devices/{id}/rename", post(console_device_rename))
+        .route("/console/api/password", post(console_password))
+        .route("/console/api/sessions", get(console_sessions))
+        .route("/console/api/sessions/{hash}", delete(console_session_kick))
+        .route("/console/api/kv", get(console_kv_list))
+        .route("/console/api/kv/{namespace}/{key}", get(console_kv_get))
         .route("/console/api/fleet", get(console_fleet))
         // ---- 控制台笔记（docs/34 §3.1：console 是第四个同步客户端，写走同一套 CAS）----
         .route(
@@ -253,8 +276,29 @@ fn spawn_metrics_flusher(state: Arc<EdgeState>) {
 
 // ---- 基础 ----
 
-async fn healthz() -> &'static str {
-    "ok"
+/// 版本戳（B3 任务1，/healthz 与启动日志同源）：运行时 env QX_COMMIT 优先
+/// （部署侧可覆盖），回退编译期 build.rs 注入的 QX_COMMIT_SHA；皆空 → 空串。
+pub fn commit_sha() -> String {
+    if let Ok(value) = std::env::var("QX_COMMIT") {
+        let value = value.trim().to_owned();
+        if !value.is_empty() {
+            return value;
+        }
+    }
+    option_env!("QX_COMMIT_SHA")
+        .unwrap_or("")
+        .trim()
+        .to_owned()
+}
+
+/// 存活探针（无鉴权）：`ok` 或 `ok <commit>`——部署验收的唯一版本判据。
+async fn healthz() -> String {
+    let sha = commit_sha();
+    if sha.is_empty() {
+        "ok".to_owned()
+    } else {
+        format!("ok {sha}")
+    }
 }
 
 async fn metrics(
@@ -314,20 +358,27 @@ async fn pair_submit(
     headers: HeaderMap,
     Json(submit): Json<PairSubmit>,
 ) -> Response {
-    // 爆破限流（每 IP 5 次失败/15 分钟 → 锁 15 分钟；码是一次性 48bit，正常用户碰不到）。
-    let ip = client_ip(&headers, &addr);
-    let key = format!("pair:{ip}");
-    if let Err(retry_after) = state.limiter.check(&key) {
-        state
-            .hub
-            .db()
-            .audit("pair.locked", None, None, &format!("{{\"ip\":\"{ip}\"}}"));
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, HeaderValue::from(retry_after))],
-            Json(json!({ "error": "尝试过于频繁" })),
-        )
-            .into_response();
+    // 爆破限流三键（B3 任务2）：ip 紧桶 / 码指纹紧桶（换 IP 撞同一码也锁）/ 全局闸。
+    let ip = client_ip(&headers, &addr, &state.trusted_proxies);
+    let ip_key = format!("pair:ip:{ip}");
+    let code_key = format!(
+        "pair:code:{}",
+        &crate::crypto::sha256_hex(submit.code.as_bytes())[..12]
+    );
+    let global_key = "pair:global".to_owned();
+    for key in [&ip_key, &code_key, &global_key] {
+        if let Err(retry_after) = state.limiter.check(key) {
+            state
+                .hub
+                .db()
+                .audit("pair.locked", None, None, &format!("{{\"ip\":\"{ip}\",\"key\":\"{key}\"}}"));
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, HeaderValue::from(retry_after))],
+                Json(json!({ "error": "尝试过于频繁" })),
+            )
+                .into_response();
+        }
     }
     let name = submit
         .name
@@ -337,7 +388,9 @@ async fn pair_submit(
         .unwrap_or("手机");
     match state.hub.redeem_pair(&submit.code, name) {
         Ok((device_id, token)) => {
-            state.limiter.pass(&key);
+            for key in [&ip_key, &code_key, &global_key] {
+                state.limiter.pass(key);
+            }
             state
                 .hub
                 .db()
@@ -345,7 +398,9 @@ async fn pair_submit(
             Json(json!({ "deviceId": device_id, "token": token })).into_response()
         }
         Err(reason) => {
-            state.limiter.fail(&key);
+            state.limiter.fail(&ip_key);
+            state.limiter.fail(&code_key);
+            state.limiter.fail_n(&global_key, ATTEMPT_GLOBAL_MAX_FAILS);
             state.hub.db().audit(
                 "pair.submit_fail",
                 None,
@@ -370,16 +425,6 @@ async fn device_enter(
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    let ip = client_ip(&headers, &addr);
-    let key = format!("enter:{ip}");
-    if let Err(retry_after) = state.limiter.check(&key) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, HeaderValue::from(retry_after))],
-            Json(json!({ "error": "尝试过于频繁" })),
-        )
-            .into_response();
-    }
     let Some(token) = body.get("token").and_then(|value| value.as_str()) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -387,13 +432,31 @@ async fn device_enter(
         )
             .into_response();
     };
+    // 双键限流（B3 任务2）：ip 紧桶 + token 指纹紧桶（换 IP 撞同一 token 也锁）。
+    let ip = client_ip(&headers, &addr, &state.trusted_proxies);
+    let ip_key = format!("enter:ip:{ip}");
+    let tok_key = format!(
+        "enter:tok:{}",
+        &crate::crypto::sha256_hex(token.as_bytes())[..12]
+    );
+    for key in [&ip_key, &tok_key] {
+        if let Err(retry_after) = state.limiter.check(key) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, HeaderValue::from(retry_after))],
+                Json(json!({ "error": "尝试过于频繁" })),
+            )
+                .into_response();
+        }
+    }
     let iid = body
         .get("iid")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
     match state.hub.db().device_auth(token) {
         Some(device) => {
-            state.limiter.pass(&key);
+            state.limiter.pass(&ip_key);
+            state.limiter.pass(&tok_key);
             state.hub.db().touch_device(&device.id);
             state
                 .hub
@@ -422,7 +485,8 @@ async fn device_enter(
             response
         }
         None => {
-            state.limiter.fail(&key);
+            state.limiter.fail(&ip_key);
+            state.limiter.fail(&tok_key);
             state.hub.db().audit(
                 "device.enter_fail",
                 None,
@@ -700,6 +764,14 @@ async fn sync_kv_put(
         )
             .into_response();
     }
+    // 命名空间白名单（B3 任务3，docs/19 契约四族）：白名单外 fail-closed。
+    if !crate::db::kv_namespace_allowed(namespace) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "命名空间不在同步白名单" })),
+        )
+            .into_response();
+    }
     if !payload.deleted && payload.value.is_none() {
         return (
             StatusCode::BAD_REQUEST,
@@ -834,21 +906,89 @@ fn session_auth(state: &EdgeState, headers: &HeaderMap) -> Option<String> {
     state.hub.db().validate_session(&token)
 }
 
-/// 客户端 IP：优先反代层的 X-Forwarded-For（我们的 openresty conf 只写单个值）。
-fn client_ip(headers: &HeaderMap, addr: &SocketAddr) -> String {
-    let forwarded = headers
+/// 客户端 IP 信任链（B3 任务2，docs/33 S-P0-4）：
+/// - 对端非受信（回环 ∪ trusted_proxies）→ 完全忽略 XFF，直接用 peer；
+/// - 对端受信 → 从 XFF **最右**往左取第一个未受信段（append 语义下最左段可被客户端伪造）；
+/// - XFF 缺失 / 任一段非法 / 全段受信 → 回落 peer。
+/// 所有限流键与审计 IP 共用这一个结果。
+fn client_ip(headers: &HeaderMap, addr: &SocketAddr, trusted: &[(IpAddr, u8)]) -> String {
+    let peer = canonical_ip(addr.ip());
+    if !ip_trusted(peer, trusted) {
+        return peer.to_string();
+    }
+    let Some(forwarded) = headers
         .get("x-forwarded-for")
         .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    let source = forwarded.unwrap_or_else(|| addr.ip().to_string());
-    source
-        .split(',')
-        .next()
-        .unwrap_or("unknown")
-        .trim()
-        .to_owned()
+    else {
+        return peer.to_string();
+    };
+    for segment in forwarded.rsplit(',') {
+        let Ok(ip) = segment.trim().parse::<IpAddr>() else {
+            return peer.to_string();
+        };
+        let ip = canonical_ip(ip);
+        if !ip_trusted(ip, trusted) {
+            return ip.to_string();
+        }
+    }
+    peer.to_string()
+}
+
+/// IPv4-mapped IPv6（::ffff:a.b.c.d）归一为 V4，双栈监听下回环判定才不漏。
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
+}
+
+fn ip_trusted(ip: IpAddr, trusted: &[(IpAddr, u8)]) -> bool {
+    ip.is_loopback() || trusted.iter().any(|(net, prefix)| ip_in_net(ip, *net, *prefix))
+}
+
+fn ip_in_net(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    fn masked_v4(ip: std::net::Ipv4Addr, prefix: u8) -> u32 {
+        let bits = u32::from(ip);
+        if prefix == 0 {
+            return 0;
+        }
+        bits & (u32::MAX << (32 - prefix.min(32)))
+    }
+    fn masked_v6(ip: std::net::Ipv6Addr, prefix: u8) -> u128 {
+        let bits = u128::from(ip);
+        if prefix == 0 {
+            return 0;
+        }
+        bits & (u128::MAX << (128 - prefix.min(128)))
+    }
+    match (canonical_ip(ip), canonical_ip(net)) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => masked_v4(a, prefix) == masked_v4(b, prefix),
+        (IpAddr::V6(a), IpAddr::V6(b)) => masked_v6(a, prefix) == masked_v6(b, prefix),
+        _ => false,
+    }
+}
+
+/// 解析受信代理网段列表（env QX_TRUSTED_PROXIES，逗号分隔 CIDR 或裸 IP；默认空）。
+/// 非法条目跳过——配置错误不应让服务起不来，但也不会误扩信任面。
+pub fn parse_trusted_proxies(spec: &str) -> Vec<(IpAddr, u8)> {
+    spec.split(',')
+        .filter_map(|entry| {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                return None;
+            }
+            let (addr, prefix) = match entry.split_once('/') {
+                Some((addr, prefix)) => (addr, prefix.parse::<u8>().ok()?),
+                None => (entry, if entry.contains(':') { 128 } else { 32 }),
+            };
+            let ip = canonical_ip(addr.parse::<IpAddr>().ok()?);
+            let max = if ip.is_ipv4() { 32 } else { 128 };
+            if prefix > max {
+                return None;
+            }
+            Some((ip, prefix))
+        })
+        .collect()
 }
 
 async fn console_login(
@@ -872,7 +1012,7 @@ async fn console_login(
     if username.is_empty() || password.is_empty() {
         return (StatusCode::BAD_REQUEST, "用户名与密码必填").into_response();
     }
-    let ip = client_ip(&headers, &addr);
+    let ip = client_ip(&headers, &addr, &state.trusted_proxies);
     let ip_key = format!("login-ip:{ip}");
     let user_key = format!("login-user:{username}");
     // IP 与用户名任一锁定都拒绝（防换单 IP 绕过 / 换用户名打同一用户）。
@@ -922,8 +1062,9 @@ async fn console_login(
                 .into_response()
         }
         None => {
+            // ip 桶紧（5 次）、用户名桶宽（20 次）：NAT 共享出口不互相误伤。
             state.limiter.fail(&ip_key);
-            state.limiter.fail(&user_key);
+            state.limiter.fail_n(&user_key, ATTEMPT_USER_MAX_FAILS);
             state.hub.db().audit(
                 "login.fail",
                 None,
@@ -954,7 +1095,16 @@ async fn console_logout(State(state): State<Arc<EdgeState>>, headers: HeaderMap)
 
 async fn console_me(State(state): State<Arc<EdgeState>>, headers: HeaderMap) -> Response {
     match session_auth(&state, &headers) {
-        Some(_user_id) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Some(user_id) => {
+            let username = state
+                .hub
+                .db()
+                .users()
+                .into_iter()
+                .find(|(id, _, _)| *id == user_id)
+                .map(|(_, name, _)| name);
+            (StatusCode::OK, Json(json!({ "ok": true, "username": username }))).into_response()
+        }
         None => (StatusCode::UNAUTHORIZED, "未登录").into_response(),
     }
 }
@@ -1192,6 +1342,235 @@ async fn console_instance_disconnect(
         "{\"via\":\"console\"}",
     );
     Json(json!({ "ok": true })).into_response()
+}
+
+/// 实例令牌轮换（B3 任务4）：可选 ttlDays（正整数；缺省 = 不过期）。
+/// 轮换后立即断开旧连接——旧凭据的隧道不该继续活着。明文只回这一次。
+async fn console_instance_rotate(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    body: Option<Json<serde_json::Value>>,
+) -> Response {
+    if session_auth(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    }
+    let ttl_days = body
+        .as_ref()
+        .and_then(|Json(value)| value.get("ttlDays"))
+        .and_then(|value| value.as_i64());
+    if let Some(days) = ttl_days {
+        if days <= 0 {
+            return (StatusCode::BAD_REQUEST, "ttlDays 需为正整数").into_response();
+        }
+    }
+    match state
+        .hub
+        .db()
+        .rotate_instance_token(&id, ttl_days.map(|days| days * 86400))
+    {
+        Ok(token) => {
+            state.hub.disconnect_instance(&id);
+            let expires_at = state
+                .hub
+                .db()
+                .instances()
+                .into_iter()
+                .find(|row| row.id == id)
+                .and_then(|row| row.expires_at);
+            Json(json!({ "token": token, "expiresAt": expires_at })).into_response()
+        }
+        Err(reason) => (StatusCode::NOT_FOUND, reason).into_response(),
+    }
+}
+
+/// 设备改名（B3 任务3）：只动显示名，不动凭据与身份。
+async fn console_device_rename(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if session_auth(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    }
+    let name = body
+        .get("name")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if name.is_empty() || name.chars().count() > 64 {
+        return (StatusCode::BAD_REQUEST, "名称需为 1-64 字").into_response();
+    }
+    match state.hub.db().rename_device(&id, name) {
+        Ok(()) => {
+            state.hub.db().audit(
+                "device.rename",
+                None,
+                Some(&id),
+                &format!("{{\"name\":{}}}", json!(name)),
+            );
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(reason) => (StatusCode::NOT_FOUND, reason).into_response(),
+    }
+}
+
+/// 改口令（B3 任务3 设置页）：验旧密码 → 改密（清全部会话）→ 为当前浏览器重建会话。
+async fn console_password(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let Some(user_id) = session_auth(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    };
+    let current = body
+        .get("currentPassword")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let next = body
+        .get("newPassword")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    if next.chars().count() < 8 {
+        return (StatusCode::BAD_REQUEST, "新密码至少 8 位").into_response();
+    }
+    let db = state.hub.db();
+    let Some(username) = db
+        .users()
+        .into_iter()
+        .find(|(id, _, _)| *id == user_id)
+        .map(|(_, name, _)| name)
+    else {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    };
+    if db.verify_login(&username, current).is_none() {
+        return (StatusCode::UNAUTHORIZED, "当前密码不正确").into_response();
+    }
+    if let Err(reason) = db.reset_password(&username, next) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, reason).into_response();
+    }
+    db.audit("user.password_change", None, None, "{}");
+    // reset_password 清掉了全部会话——给当前浏览器发一张新会话，其余端需重新登录。
+    let ip = client_ip(&headers, &addr, &state.trusted_proxies);
+    let token = db.create_session(&user_id, &ip);
+    let secure = if state.public_proto == "https" {
+        "; Secure"
+    } else {
+        ""
+    };
+    (
+        StatusCode::OK,
+        [(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&format!(
+                "qx_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000{secure}"
+            ))
+            .expect("会话 cookie"),
+        )],
+        Json(json!({ "ok": true })),
+    )
+        .into_response()
+}
+
+/// 会话列表（设置页）：只列当前用户自己的会话；current 标记本浏览器。
+async fn console_sessions(State(state): State<Arc<EdgeState>>, headers: HeaderMap) -> Response {
+    let Some(user_id) = session_auth(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    };
+    let current_hash = cookie_value(&headers, "qx_session")
+        .map(|token| crate::crypto::sha256_hex(token.as_bytes()));
+    let sessions: Vec<serde_json::Value> = state
+        .hub
+        .db()
+        .user_sessions(&user_id)
+        .into_iter()
+        .map(|session| {
+            json!({
+                "tokenHash": session.token_hash,
+                "createdAt": session.created_at,
+                "expiresAt": session.expires_at,
+                "lastSeenAt": session.last_seen_at,
+                "lastIp": session.last_ip,
+                "current": current_hash.as_deref() == Some(session.token_hash.as_str()),
+            })
+        })
+        .collect();
+    Json(json!({ "sessions": sessions })).into_response()
+}
+
+/// 踢会话（设置页）：按会话哈希删除，仅限本人会话（db 层守卫）。
+async fn console_session_kick(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    axum::extract::Path(hash): axum::extract::Path<String>,
+) -> Response {
+    let Some(user_id) = session_auth(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    };
+    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return (StatusCode::BAD_REQUEST, "会话标识非法").into_response();
+    }
+    if !state.hub.db().kick_session(&user_id, &hash) {
+        return (StatusCode::NOT_FOUND, "会话不存在").into_response();
+    }
+    state.hub.db().audit("user.session_kick", None, None, "{}");
+    Json(json!({ "ok": true })).into_response()
+}
+
+/// KV 只读列表（B3 任务3 数据页）：只暴露白名单命名空间，不含值本体。
+async fn console_kv_list(State(state): State<Arc<EdgeState>>, headers: HeaderMap) -> Response {
+    if session_auth(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    }
+    let entries: Vec<serde_json::Value> = state
+        .hub
+        .db()
+        .kv_list()
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "namespace": entry.namespace,
+                "key": entry.key,
+                "rev": entry.rev,
+                "updatedBy": entry.updated_by,
+                "updatedAt": entry.updated_at,
+                "size": entry.size,
+            })
+        })
+        .collect();
+    Json(json!({ "entries": entries })).into_response()
+}
+
+/// KV 只读查看：白名单外/不存在一律 404（不泄露存在性）。
+async fn console_kv_get(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    axum::extract::Path((namespace, key)): axum::extract::Path<(String, String)>,
+) -> Response {
+    if session_auth(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    }
+    let Some(entry) = state.hub.db().kv_get(&namespace, &key) else {
+        return (StatusCode::NOT_FOUND, "条目不存在").into_response();
+    };
+    let value = entry.value.as_deref().map(|bytes| {
+        serde_json::from_slice::<serde_json::Value>(bytes).unwrap_or_else(|_| {
+            serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
+        })
+    });
+    Json(json!({
+        "namespace": namespace,
+        "key": key,
+        "rev": entry.rev,
+        "deleted": entry.deleted,
+        "updatedBy": entry.updated_by,
+        "updatedAt": entry.updated_at,
+        "value": value,
+    }))
+    .into_response()
 }
 
 // ---- 控制台笔记（docs/34 §3.1）：console 是第四个同步客户端，写走与 PC/手机同一套 CAS ----
@@ -1648,10 +2027,15 @@ async fn console_overview(State(state): State<Arc<EdgeState>>, headers: HeaderMa
     }
     let bytes24h: i64 = interactive.iter().sum::<i64>() + other.iter().sum::<i64>();
     let live = state.hub.governance().live_sessions();
+    let rows = db.instances();
+    let day_ago = now - 86400;
+    let mut alerts: Vec<serde_json::Value> = Vec::new();
+    let mut offline_for_max: Option<i64> = None;
     let instances: Vec<serde_json::Value> = fleet
         .iter()
         .map(|item| {
             let level = levels.iter().find(|level| level.instance == item.id);
+            let row = rows.iter().find(|row| row.id == item.id);
             // 设备关联来自在途会话：这台实例此刻正被哪些设备用着。
             let mut ids: Vec<String> = live
                 .iter()
@@ -1660,14 +2044,61 @@ async fn console_overview(State(state): State<Arc<EdgeState>>, headers: HeaderMa
                 .collect();
             ids.sort();
             ids.dedup();
+            // 告警位（B3 任务3）：离线时长 / 令牌到期 / 24h 重连次数，全部来自现有事实。
+            let offline_for = if !item.online {
+                row.filter(|row| row.last_seen_at > 0)
+                    .map(|row| (now - row.last_seen_at).max(0))
+            } else {
+                None
+            };
+            if let Some(seconds) = offline_for {
+                offline_for_max = Some(offline_for_max.map_or(seconds, |max: i64| max.max(seconds)));
+                alerts.push(json!({
+                    "kind": "instance-offline",
+                    "instanceId": item.id,
+                    "name": item.name,
+                    "seconds": seconds,
+                }));
+            }
+            let expires_at = row.and_then(|row| row.expires_at);
+            if let Some(at) = expires_at {
+                if at <= now {
+                    alerts.push(json!({
+                        "kind": "token-expired",
+                        "instanceId": item.id,
+                        "name": item.name,
+                        "expiresAt": at,
+                    }));
+                } else if at - now <= 7 * 86400 {
+                    alerts.push(json!({
+                        "kind": "token-expiring",
+                        "instanceId": item.id,
+                        "name": item.name,
+                        "expiresAt": at,
+                        "daysLeft": (at - now) / 86400,
+                    }));
+                }
+            }
+            let reconnects = db.audit_event_count("instance.online", Some(&item.id), day_ago);
+            if reconnects > 3 {
+                alerts.push(json!({
+                    "kind": "reconnects",
+                    "instanceId": item.id,
+                    "name": item.name,
+                    "count": reconnects,
+                }));
+            }
             json!({
                 "id": item.id,
                 "name": item.name,
                 "online": item.online,
-                "version": serde_json::Value::Null,
+                "version": item.qianxun,
                 "connectedFor": serde_json::Value::Null,
                 "devices": ids,
                 "bytes1h": db.instance_bytes_1h(&item.id, hour_bucket(now)),
+                "expiresAt": expires_at,
+                "reconnects24h": reconnects,
+                "offlineFor": offline_for,
                 "status": match (item.online, level) {
                     (false, _) => "offline",
                     // 有在途 bulk 或带宽桶快见底 = 「受限」（docs/20 §4.3）。
@@ -1677,6 +2108,18 @@ async fn console_overview(State(state): State<Arc<EdgeState>>, headers: HeaderMa
             })
         })
         .collect();
+    // 证书到期：TLS 在反代终结，服务端无证书事实——留 env 钩子给运维注入到期时间戳。
+    if let Ok(raw) = std::env::var("QX_CERT_EXPIRES_AT") {
+        if let Ok(at) = raw.trim().parse::<i64>() {
+            if at - now <= 14 * 86400 {
+                alerts.push(json!({
+                    "kind": "cert-expiring",
+                    "expiresAt": at,
+                    "daysLeft": ((at - now) / 86400).max(0),
+                }));
+            }
+        }
+    }
 
     let caps = state.hub.governance().caps();
     let waterline = json!({
@@ -1705,10 +2148,11 @@ async fn console_overview(State(state): State<Arc<EdgeState>>, headers: HeaderMa
     });
 
     Json(json!({
+        "server": { "version": crate::version(), "commit": commit_sha() },
         "kpi": {
             "instancesOnline": fleet.iter().filter(|item| item.online).count(),
             "instancesTotal": fleet.len(),
-            "instancesOfflineFor": serde_json::Value::Null,
+            "instancesOfflineFor": offline_for_max,
             "activeDevices": db.devices().iter().filter(|device| !device.revoked).count(),
             "bytes24h": bytes24h,
             "throttled24h": throttled,
@@ -1716,6 +2160,7 @@ async fn console_overview(State(state): State<Arc<EdgeState>>, headers: HeaderMa
         },
         "waterline": waterline,
         "instances": instances,
+        "alerts": alerts,
         "traffic": { "interactive": interactive, "other": other },
         "generatedAt": now,
     }))
@@ -1734,8 +2179,12 @@ async fn console_audit(
     const PAGE: usize = 60;
     let rows = state.hub.db().audit_query(
         params.get("type").map(String::as_str),
+        params.get("instance").map(String::as_str),
         params
             .get("from")
+            .and_then(|value| value.parse::<i64>().ok()),
+        params
+            .get("until")
             .and_then(|value| value.parse::<i64>().ok()),
         params
             .get("cursor")
@@ -1778,8 +2227,12 @@ async fn console_audit_csv(
     }
     let rows = state.hub.db().audit_query(
         params.get("type").map(String::as_str),
+        params.get("instance").map(String::as_str),
         params
             .get("from")
+            .and_then(|value| value.parse::<i64>().ok()),
+        params
+            .get("until")
             .and_then(|value| value.parse::<i64>().ok()),
         None,
         5000,
@@ -1976,7 +2429,10 @@ async fn proxy(
     state
         .hub
         .db()
-        .touch_device_from(&device.id, &client_ip(&parts.headers, &peer));
+        .touch_device_from(
+            &device.id,
+            &client_ip(&parts.headers, &peer, &state.trusted_proxies),
+        );
     let Some(iid) = cookie_value(&parts.headers, "qx_iid") else {
         return Redirect::to("/qx-fleet").into_response();
     };
@@ -2456,5 +2912,136 @@ mod tests {
         assert_eq!(image_mime(b"plain text"), None);
         assert_eq!(image_mime(&[]), None);
         assert_eq!(image_mime(b"RIFF"), None);
+    }
+
+    // ---- B3 任务2：IP 信任链 ----
+
+    fn peer(ip: &str) -> SocketAddr {
+        if ip.contains(':') {
+            format!("[{ip}]:40000").parse().unwrap()
+        } else {
+            format!("{ip}:40000").parse().unwrap()
+        }
+    }
+
+    fn xff(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", value.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn 非回环对端xff伪造无效() {
+        // 公网对端直连（无反代）：XFF 写什么都不可信，限流键必须落在真实 peer 上。
+        let addr = peer("192.0.2.9");
+        assert_eq!(client_ip(&xff("203.0.113.7"), &addr, &[]), "192.0.2.9");
+        // 伪造回环/内网段同样无效。
+        assert_eq!(client_ip(&xff("127.0.0.1"), &addr, &[]), "192.0.2.9");
+        assert_eq!(
+            client_ip(&xff("10.1.2.3, 192.168.0.1"), &addr, &[]),
+            "192.0.2.9"
+        );
+        // 即使配了受信网段，非网段内的对端依旧忽略 XFF。
+        let trusted = parse_trusted_proxies("10.0.0.0/8");
+        assert_eq!(client_ip(&xff("203.0.113.7"), &addr, &trusted), "192.0.2.9");
+    }
+
+    #[test]
+    fn 回环对端取最右未受信段() {
+        let addr = peer("127.0.0.1");
+        // append 语义：最左段可被客户端伪造，取最右未受信段才是真实客户端。
+        assert_eq!(
+            client_ip(&xff("1.2.3.4, 203.0.113.7"), &addr, &[]),
+            "203.0.113.7"
+        );
+        // 受信网段内的代理段被跳过，继续向左。
+        let trusted = parse_trusted_proxies("10.0.0.0/8");
+        assert_eq!(
+            client_ip(&xff("203.0.113.7, 10.0.0.1"), &addr, &trusted),
+            "203.0.113.7"
+        );
+        // 单段正常反代形态。
+        assert_eq!(client_ip(&xff("203.0.113.7"), &addr, &[]), "203.0.113.7");
+    }
+
+    #[test]
+    fn xff缺失非法或全可信回落peer() {
+        let addr = peer("127.0.0.1");
+        assert_eq!(client_ip(&HeaderMap::new(), &addr, &[]), "127.0.0.1");
+        assert_eq!(client_ip(&xff("garbage"), &addr, &[]), "127.0.0.1");
+        assert_eq!(
+            client_ip(&xff("203.0.113.7, garbage"), &addr, &[]),
+            "127.0.0.1"
+        );
+        // 全段受信（回环链）→ 没有可归因的客户端，回落 peer。
+        assert_eq!(client_ip(&xff("127.0.0.1, ::1"), &addr, &[]), "127.0.0.1");
+    }
+
+    #[test]
+    fn v4映射回环归一后受信() {
+        // 双栈监听下 peer 可能是 ::ffff:127.0.0.1——归一后仍是回环，XFF 才被采信。
+        let addr = peer("::ffff:127.0.0.1");
+        assert_eq!(client_ip(&xff("203.0.113.7"), &addr, &[]), "203.0.113.7");
+        let addr = peer("::ffff:192.0.2.9");
+        assert_eq!(client_ip(&xff("203.0.113.7"), &addr, &[]), "192.0.2.9");
+    }
+
+    #[test]
+    fn 受信网段配置解析() {
+        let trusted = parse_trusted_proxies("10.0.0.0/8, 192.168.1.5, 2001:db8::/32, bad/99, ,");
+        assert_eq!(
+            trusted,
+            vec![
+                ("10.0.0.0".parse().unwrap(), 8),
+                ("192.168.1.5".parse().unwrap(), 32),
+                ("2001:db8::".parse().unwrap(), 32),
+            ]
+        );
+        assert!(parse_trusted_proxies("").is_empty());
+        // 网段命中判定：边界内外。
+        let net = parse_trusted_proxies("10.0.0.0/8");
+        assert!(ip_trusted("10.255.0.1".parse().unwrap(), &net));
+        assert!(!ip_trusted("11.0.0.1".parse().unwrap(), &net));
+        // 回环恒受信，与配置无关。
+        assert!(ip_trusted("::1".parse().unwrap(), &[]));
+    }
+
+    #[test]
+    fn 限流桶阈值各自独立() {
+        let limiter = AttemptLimiter::default();
+        // 紧桶（ip/code/tok）：第 5 次失败即锁。
+        for _ in 0..4 {
+            limiter.fail("pair:ip:192.0.2.1");
+        }
+        assert!(limiter.check("pair:ip:192.0.2.1").is_ok());
+        limiter.fail("pair:ip:192.0.2.1");
+        assert!(limiter.check("pair:ip:192.0.2.1").is_err());
+        // 用户名宽桶：5 次不锁，20 次才锁。
+        for _ in 0..19 {
+            limiter.fail_n("login-user:alice", ATTEMPT_USER_MAX_FAILS);
+        }
+        assert!(limiter.check("login-user:alice").is_ok());
+        limiter.fail_n("login-user:alice", ATTEMPT_USER_MAX_FAILS);
+        assert!(limiter.check("login-user:alice").is_err());
+        // 全局闸：30 次才锁；成功兑换会清键。
+        for _ in 0..29 {
+            limiter.fail_n("pair:global", ATTEMPT_GLOBAL_MAX_FAILS);
+        }
+        assert!(limiter.check("pair:global").is_ok());
+        limiter.pass("pair:global");
+        limiter.fail_n("pair:global", ATTEMPT_GLOBAL_MAX_FAILS);
+        assert!(limiter.check("pair:global").is_ok());
+    }
+
+    #[test]
+    fn 版本戳运行时env优先() {
+        // 唯一触碰 QX_COMMIT 的测试（env 是进程全局态，避免并行互扰）。
+        std::env::set_var("QX_COMMIT", "abc1234");
+        assert_eq!(commit_sha(), "abc1234");
+        std::env::set_var("QX_COMMIT", "  ");
+        // 空白 env 视同未设 → 回退编译期注入值（可能为空串，但不得 panic）。
+        let fallback = commit_sha();
+        assert_eq!(fallback, option_env!("QX_COMMIT_SHA").unwrap_or("").trim());
+        std::env::remove_var("QX_COMMIT");
     }
 }

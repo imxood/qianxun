@@ -31,6 +31,7 @@ export const SERVER_EVENTS = [
   'pair.grant',
   'instance.add',
   'instance.rotate',
+  'instance.online',
   'instance.offline',
   'instance.disconnect',
   'device.enter',
@@ -39,12 +40,18 @@ export const SERVER_EVENTS = [
   'device.restore',
   'device.revoke_all',
   'device.rotate',
+  'device.rename',
   'device.import',
+  'user.password_change',
+  'user.session_kick',
   'note.create',
   'note.update',
   'note.delete',
   'note.restore',
   'note.blob',
+  'sync.note_put',
+  'sync.kv_put',
+  'sync.blob_put',
 ] as const;
 
 /** 2026-10 改名前写进审计表的事件名。它们不会被改写——审计只追加。 */
@@ -90,6 +97,8 @@ export function describeEvent(event: AuditEventLike): string {
       return `${instance} 已登记`;
     case 'instance.rotate':
       return `${instance} 令牌已轮换`;
+    case 'instance.online':
+      return `${instance} 上线`;
     case 'instance.offline':
       return `${instance} 掉线`;
     case 'instance.disconnect':
@@ -107,8 +116,22 @@ export function describeEvent(event: AuditEventLike): string {
       return '吊销全部设备';
     case 'device.rotate':
       return `${device} 凭据已轮换`;
+    case 'device.rename':
+      return who ? `${device} 改名为「${who}」` : `${device} 已改名`;
     case 'device.import':
       return `${device} 由命令行导入`;
+    // 设置页（B3）
+    case 'user.password_change':
+      return '控制台口令已修改';
+    case 'user.session_kick':
+      return '控制台踢出一张会话';
+    // 设备同步写（sync.* 与 console note.* 是同一存储的两条入口）
+    case 'sync.note_put':
+      return `${device} 同步笔记`;
+    case 'sync.kv_put':
+      return `${device} 同步 KV`;
+    case 'sync.blob_put':
+      return `${device} 同步图片`;
     // 笔记（B1）：detail 带 id/rev/user，句子只说动作与来源。
     case 'note.create':
       return `${where}新建笔记`;

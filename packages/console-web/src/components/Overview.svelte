@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { api, ApiError, type Overview, type OverviewInstance } from '../lib/api';
-  import { bytes, percent, relativeTime } from '../lib/fmt';
+  import { api, ApiError, type Alert, type Overview, type OverviewInstance } from '../lib/api';
+  import { bytes, isoDate, percent, relativeTime } from '../lib/fmt';
   import { startPolling } from '../lib/poll';
   import { toast } from '../lib/toast.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
@@ -26,6 +26,7 @@
   $effect(() => startPolling(() => void refresh(), POLL_MS));
 
   const liveSeconds = $derived(lastSync ? Math.floor((Date.now() - lastSync) / 1000) : 0);
+  const offlineCount = $derived(data ? data.instances.filter((i) => !i.online).length : 0);
   /** 柱高按峰值归一：24 桶里有一段尖峰时，其余桶才不会压成一条线。
    *  peak 兜底 1 是给除法用的；peakBytes 是给人看的（没有流量就不该显示「峰值 1 B/h」）。 */
   const peakBytes = $derived(
@@ -61,14 +62,100 @@
       disconnecting = false;
     }
   }
+
+  // ---- 告警位（B3）：数据全部来自 overview.alerts，文案只说事实 + 一个动作 ----
+  function alertText(alert: Alert): string {
+    switch (alert.kind) {
+      case 'instance-offline':
+        return `${alert.name} 离线中`;
+      case 'token-expired':
+        return `${alert.name} 令牌已过期`;
+      case 'token-expiring':
+        return `${alert.name} 令牌 ${alert.daysLeft} 天后到期`;
+      case 'reconnects':
+        return `${alert.name} 24h 内上线 ${alert.count} 次`;
+      case 'cert-expiring':
+        return `证书 ${alert.daysLeft} 天后到期`;
+    }
+  }
+
+  // ---- 实例令牌轮换（B3）：对话框两步——确认后果 → 明文只回一次 ----
+  let rotateTarget = $state<OverviewInstance | null>(null);
+  let rotateDays = $state('');
+  let rotating = $state(false);
+  let rotated = $state<{ name: string; token: string; expiresAt: number | null } | null>(null);
+  let rotatePanel = $state<HTMLDivElement>();
+
+  $effect(() => {
+    if (rotateTarget && rotatePanel) {
+      // 结果页焦点落在「复制」，输入页落在天数输入框。
+      const selector = rotated ? 'button' : 'input';
+      rotatePanel.querySelector<HTMLElement>(selector)?.focus();
+    }
+  });
+
+  function openRotate(instance: OverviewInstance): void {
+    rotateTarget = instance;
+    rotateDays = '';
+    rotated = null;
+  }
+
+  function rotateById(id: string): void {
+    const instance = data?.instances.find((i) => i.id === id);
+    if (instance) openRotate(instance);
+  }
+
+  function closeRotate(): void {
+    rotateTarget = null;
+    rotated = null;
+  }
+
+  async function confirmRotate(): Promise<void> {
+    const target = rotateTarget;
+    if (!target || rotating) return;
+    const days = rotateDays.trim() === '' ? undefined : Number(rotateDays);
+    if (days !== undefined && (!Number.isInteger(days) || days <= 0)) {
+      toast('有效期需为正整数天', 'fail');
+      return;
+    }
+    rotating = true;
+    try {
+      const result = await api.rotateInstance(target.id, days);
+      rotated = { name: target.name, token: result.token, expiresAt: result.expiresAt };
+      void refresh();
+    } catch (cause) {
+      if (!(cause instanceof ApiError && cause.status === 401)) {
+        toast(cause instanceof Error ? cause.message : '轮换失败', 'fail');
+      }
+    } finally {
+      rotating = false;
+    }
+  }
+
+  async function copyRotated(): Promise<void> {
+    if (!rotated) return;
+    try {
+      await navigator.clipboard.writeText(rotated.token);
+      toast('已复制', 'ok');
+    } catch {
+      toast('复制失败，请手动选择', 'fail');
+    }
+  }
 </script>
 
 <div class="pagehead">
   <h1>概览</h1>
-  <span class="live-pill">
-    <span class="dot {failure ? 'dot-warn' : 'dot-on'}"></span>
-    {#if failure}连接中断{:else}live · {liveSeconds}s{/if}
-  </span>
+  <div class="flex items-center gap-3">
+    {#if data}
+      <span class="font-mono text-xs text-muted"
+        >v{data.server.version}{data.server.commit ? ` · ${data.server.commit}` : ''}</span
+      >
+    {/if}
+    <span class="live-pill">
+      <span class="dot {failure ? 'dot-warn' : 'dot-on'}"></span>
+      {#if failure}连接中断{:else}live · {liveSeconds}s{/if}
+    </span>
+  </div>
 </div>
 
 {#if failure}
@@ -77,6 +164,33 @@
     role="alert"
   >
     连接中断，正在重试——下方数据可能已过期。
+  </div>
+{/if}
+
+{#if data && data.alerts.length > 0}
+  <div class="mb-4 grid gap-2">
+    {#each data.alerts as alert (`${alert.kind}:${alert.instanceId ?? ''}`)}
+      {@const tone =
+        alert.kind === 'token-expired'
+          ? 'border-danger/45 bg-danger/10 text-danger'
+          : alert.kind === 'instance-offline'
+            ? 'border-line bg-surface text-muted'
+            : 'border-warn/45 bg-warn/10 text-warn'}
+      <div
+        class="flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5 text-[13px] {tone}"
+        role="alert"
+      >
+        <span>{alertText(alert)}</span>
+        {#if (alert.kind === 'token-expired' || alert.kind === 'token-expiring') && alert.instanceId}
+          <button
+            class="btn btn-sm focus-ring {alert.kind === 'token-expired'
+              ? 'btn-danger'
+              : 'btn-ghost'}"
+            onclick={() => rotateById(alert.instanceId!)}>轮换令牌</button
+          >
+        {/if}
+      </div>
+    {/each}
   </div>
 {/if}
 
@@ -95,7 +209,7 @@
       </div>
       {#if data.kpi.instancesOfflineFor != null}
         <div class="mt-1 text-xs text-warn">
-          1 台离线 · {relativeTime(Date.now() / 1000 - data.kpi.instancesOfflineFor)}
+          {offlineCount} 台离线 · {relativeTime(Date.now() / 1000 - data.kpi.instancesOfflineFor)}
         </div>
       {/if}
     </div>
@@ -159,6 +273,7 @@
               <th class="text-left">设备</th>
               <th class="text-right">流量 · 1h</th>
               <th class="text-right">治理</th>
+              <th class="text-left">令牌</th>
               <th></th>
             </tr>
           </thead>
@@ -195,14 +310,25 @@
                     <span class="tag tag-ok">正常</span>
                   {/if}
                 </td>
-                <td class="text-right">
+                <td class="text-muted">
+                  {#if instance.expiresAt == null}
+                    不过期
+                  {:else if instance.expiresAt <= Date.now() / 1000}
+                    <span class="tag tag-warn">已过期</span>
+                  {:else}
+                    {isoDate(instance.expiresAt)}
+                  {/if}
+                </td>
+                <td class="text-right whitespace-nowrap">
+                  <button
+                    class="btn btn-ghost btn-sm focus-ring"
+                    onclick={() => openRotate(instance)}>轮换</button
+                  >
                   {#if instance.online}
                     <button
-                      class="btn btn-danger btn-sm focus-ring"
+                      class="btn btn-danger btn-sm focus-ring ml-1.5"
                       onclick={() => (disconnectTarget = instance)}>断开</button
                     >
-                  {:else}
-                    <span class="text-muted">—</span>
                   {/if}
                 </td>
               </tr>
@@ -249,3 +375,68 @@
   onConfirm={() => void confirmDisconnect()}
   onClose={() => (disconnectTarget = null)}
 />
+
+{#if rotateTarget}
+  <div
+    class="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(7,10,16,.6)] p-4 backdrop-blur-[6px]"
+    role="dialog"
+    aria-modal="true"
+    aria-label="轮换实例令牌"
+    tabindex="-1"
+    onclick={(e) => {
+      if (e.target === e.currentTarget && !rotating) closeRotate();
+    }}
+    onkeydown={(e) => {
+      if (e.key === 'Escape' && !rotating) closeRotate();
+    }}
+  >
+    <div
+      bind:this={rotatePanel}
+      class="w-[min(94vw,440px)] rounded-2xl border border-line-strong bg-surface shadow-[0_8px_24px_rgba(0,0,0,.45)]"
+    >
+      <header class="border-b border-line px-5 py-4">
+        <h2 class="text-[15px] font-semibold">轮换令牌 · {rotateTarget.name}</h2>
+      </header>
+      {#if rotated}
+        <div class="px-5 py-4 text-[13px]">
+          <div class="text-muted">新令牌只显示这一次。</div>
+          <div
+            class="mt-2 rounded-lg border border-warn/45 bg-warn/10 px-3 py-2 font-mono text-xs break-all"
+          >
+            {rotated.token}
+          </div>
+          <div class="mt-2 text-xs text-muted">
+            {rotated.expiresAt == null ? '不过期' : `有效期至 ${isoDate(rotated.expiresAt)}`}
+          </div>
+        </div>
+        <footer class="flex justify-end gap-2.5 border-t border-line px-5 py-3.5">
+          <button class="btn btn-ghost btn-sm focus-ring" onclick={() => void copyRotated()}
+            >复制</button
+          >
+          <button class="btn btn-primary btn-sm focus-ring" onclick={closeRotate}>完成</button>
+        </footer>
+      {:else}
+        <div class="px-5 py-4 text-[13px]">
+          <label class="text-muted" for="rotate-ttl">有效期（天）</label>
+          <input
+            id="rotate-ttl"
+            class="focus-ring mt-1.5 w-full rounded-lg border border-line bg-bg px-3 py-2 text-[13px]"
+            type="number"
+            min="1"
+            placeholder="留空 = 不过期"
+            bind:value={rotateDays}
+          />
+          <div class="mt-2 text-xs text-muted">旧令牌立即失效，在线连接会被断开。</div>
+        </div>
+        <footer class="flex justify-end gap-2.5 border-t border-line px-5 py-3.5">
+          <button class="btn btn-ghost btn-sm focus-ring" onclick={closeRotate}>取消</button>
+          <button
+            class="btn btn-primary btn-sm focus-ring"
+            disabled={rotating}
+            onclick={() => void confirmRotate()}>{rotating ? '处理中…' : '轮换'}</button
+          >
+        </footer>
+      {/if}
+    </div>
+  </div>
+{/if}

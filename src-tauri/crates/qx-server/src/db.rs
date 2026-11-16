@@ -20,6 +20,8 @@ pub struct InstanceRow {
     pub token_hash: String,
     pub created_at: i64,
     pub last_seen_at: i64,
+    /// token 过期时刻（unix 秒）；None = 不过期（v6 前的存量行默认如此）。
+    pub expires_at: Option<i64>,
 }
 
 /// 一条审计事件（控制台审计页与 CSV 导出共用）。
@@ -31,6 +33,37 @@ pub struct AuditRow {
     pub device_id: Option<String>,
     pub event: String,
     pub detail_json: String,
+}
+
+/// KV 浏览行（console 只读列表用，不带正文）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvEntry {
+    pub namespace: String,
+    pub key: String,
+    pub rev: i64,
+    pub updated_by: String,
+    pub updated_at: i64,
+    pub size: i64,
+}
+
+/// KV 单键全文（console 查看用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvValue {
+    pub rev: i64,
+    pub deleted: bool,
+    pub value: Option<Vec<u8>>,
+    pub updated_by: String,
+    pub updated_at: i64,
+}
+
+/// console 会话列表行（只暴露哈希与元数据，明文 token 不出库）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub token_hash: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub last_seen_at: i64,
+    pub last_ip: Option<String>,
 }
 
 /// 一条待落库的小时桶（聚合后写入，UPSERT 累加）。
@@ -338,6 +371,9 @@ const MIGRATIONS: &[&str] = &[
         acked_at INTEGER
     );
     CREATE INDEX idx_outbox_target ON outbox(to_instance, acked_at);",
+    // v6：实例 token TTL（B3 任务4）。可选列，NULL = 不过期——存量实例向后兼容，
+    // 只有显式轮换时带 --ttl-days / console 设 TTL 才写入过期时刻。
+    "ALTER TABLE instances ADD COLUMN expires_at INTEGER;",
 ];
 
 fn now() -> i64 {
@@ -412,7 +448,7 @@ impl Db {
     pub fn instances(&self) -> Vec<InstanceRow> {
         let conn = self.lock();
         let mut stmt = conn
-            .prepare("SELECT id, name, token_hash, created_at, last_seen_at FROM instances ORDER BY created_at")
+            .prepare("SELECT id, name, token_hash, created_at, last_seen_at, expires_at FROM instances ORDER BY created_at")
             .expect("列清单固定");
         let rows = stmt
             .query_map([], |row| {
@@ -422,43 +458,51 @@ impl Db {
                     token_hash: row.get(2)?,
                     created_at: row.get(3)?,
                     last_seen_at: row.get(4)?,
+                    expires_at: row.get(5)?,
                 })
             })
             .expect("列清单固定");
         rows.filter_map(Result::ok).collect()
     }
 
-    /// 校验实例凭据（常数时间比对哈希）。
+    /// 校验实例凭据（常数时间比对哈希）；token 过期即拒（v6 TTL）。
     pub fn instance_auth(&self, id: &str, token: &str) -> bool {
         let hash = crypto::sha256_hex(token.as_bytes());
         let conn = self.lock();
-        let stored: Option<String> = conn
+        let stored: Option<(String, Option<i64>)> = conn
             .query_row(
-                "SELECT token_hash FROM instances WHERE id = ?1",
+                "SELECT token_hash, expires_at FROM instances WHERE id = ?1",
                 params![id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .expect("列清单固定");
         drop(conn);
-        stored.is_some_and(|stored| constant_time_eq(&stored, &hash))
+        stored.is_some_and(|(stored, expires_at)| {
+            expires_at.is_none_or(|at| at > now()) && constant_time_eq(&stored, &hash)
+        })
     }
 
-    /// 轮换实例 token，返回新明文。
-    pub fn rotate_instance_token(&self, id: &str) -> Result<String, String> {
+    /// 轮换实例 token，返回新明文。`ttl_secs`：Some(n) = n 秒后过期，None = 不过期。
+    pub fn rotate_instance_token(&self, id: &str, ttl_secs: Option<i64>) -> Result<String, String> {
         let token = crypto::random_hex(32);
         let hash = crypto::sha256_hex(token.as_bytes());
+        let expires_at = ttl_secs.map(|secs| now() + secs);
         let changed = self
             .lock()
             .execute(
-                "UPDATE instances SET token_hash = ?2 WHERE id = ?1",
-                params![id, hash],
+                "UPDATE instances SET token_hash = ?2, expires_at = ?3 WHERE id = ?1",
+                params![id, hash, expires_at],
             )
             .map_err(|e| e.to_string())?;
         if changed == 0 {
             return Err(format!("实例 {id} 不存在"));
         }
-        self.audit("instance.rotate", Some(id), None, "{}");
+        let detail = match expires_at {
+            Some(at) => format!("{{\"expiresAt\":{at}}}"),
+            None => "{}".into(),
+        };
+        self.audit("instance.rotate", Some(id), None, &detail);
         Ok(token)
     }
 
@@ -624,6 +668,21 @@ impl Db {
     /// 铁律（docs/20 §4.4/§4.10）：吊销只翻 `revoked` 标志位，**绝不**在这里
     /// 轮换 token——一旦凭据被换掉，「撤销」在实现上就不成立了。这里的
     /// 恢复也只是把标志位清回去，被吊销设备的下一次请求即重新生效。
+    /// 设备改名（治理页）。只动名字，凭据/会话不受影响。
+    pub fn rename_device(&self, id: &str, name: &str) -> Result<(), String> {
+        let changed = self
+            .lock()
+            .execute(
+                "UPDATE devices SET name = ?2 WHERE id = ?1",
+                params![id, name],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err(format!("设备 {id} 不存在"));
+        }
+        Ok(())
+    }
+
     pub fn restore_device(&self, id: &str) -> Result<(), String> {
         let changed = self
             .lock()
@@ -1175,6 +1234,56 @@ impl Db {
         })
     }
 
+    /// 白名单内的存活 KV 行（console 只读浏览；墓碑不进列表）。
+    pub fn kv_list(&self) -> Vec<KvEntry> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT namespace, key, rev, updated_by, updated_at, length(value) FROM kv \
+                 WHERE deleted = 0 ORDER BY namespace, key",
+            )
+            .expect("列清单固定");
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(KvEntry {
+                    namespace: row.get(0)?,
+                    key: row.get(1)?,
+                    rev: row.get(2)?,
+                    updated_by: row.get(3)?,
+                    updated_at: row.get(4)?,
+                    size: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                })
+            })
+            .expect("列清单固定");
+        rows.filter_map(Result::ok)
+            .filter(|entry| kv_namespace_allowed(&entry.namespace))
+            .collect()
+    }
+
+    /// 读单键（含墓碑标记）；命名空间不在白名单 → None（fail-closed）。
+    pub fn kv_get(&self, namespace: &str, key: &str) -> Option<KvValue> {
+        if !kv_namespace_allowed(namespace) {
+            return None;
+        }
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT rev, deleted, value, updated_by, updated_at FROM kv \
+             WHERE namespace = ?1 AND key = ?2",
+            params![namespace, key],
+            |row| {
+                Ok(KvValue {
+                    rev: row.get(0)?,
+                    deleted: row.get::<_, i64>(1)? != 0,
+                    value: row.get(2)?,
+                    updated_by: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .expect("列清单固定")
+    }
+
     /// 增量拉取：cursor 之后至多 limit 条（cursor 单调递增，客户端持久化最后的 cursor）。
     /// 返回的是各行当前内容；若同一键后来又变更，后续 change 行会再次覆盖，按 cursor 顺序
     /// 重放即收敛（change_log 只存元数据，不存历史正文）。
@@ -1461,8 +1570,9 @@ impl Db {
         }
         let instance: Option<String> = conn
             .query_row(
-                "SELECT id FROM instances WHERE token_hash = ?1",
-                params![hash],
+                "SELECT id FROM instances WHERE token_hash = ?1 \
+                 AND (expires_at IS NULL OR expires_at > ?2)",
+                params![hash, now()],
                 |row| row.get(0),
             )
             .optional()
@@ -1493,36 +1603,57 @@ impl Db {
     }
 
     /// 审计查询：`kind` 按事件前缀过滤（login/pair/instance/device），
+    /// `instance` 按实例精确过滤，`since`/`until` 是时间窗（unix 秒，闭开区间），
     /// `before_id` 是游标（比偏移量稳：翻页期间有新事件插入也不会错位或跳行）。
     pub fn audit_query(
         &self,
         kind: Option<&str>,
+        instance: Option<&str>,
         since: Option<i64>,
+        until: Option<i64>,
         before_id: Option<i64>,
         limit: usize,
     ) -> Vec<AuditRow> {
         let conn = self.lock();
         let kind = kind.filter(|value| !value.is_empty());
+        let instance = instance.filter(|value| !value.is_empty());
         let sql = "SELECT id, at, instance_id, device_id, event, detail_json FROM audit \
                    WHERE (?1 IS NULL OR event LIKE ?1 || '%') \
-                     AND (?2 IS NULL OR at >= ?2) \
-                     AND (?3 IS NULL OR id < ?3) \
-                   ORDER BY id DESC LIMIT ?4";
+                     AND (?2 IS NULL OR instance_id = ?2) \
+                     AND (?3 IS NULL OR at >= ?3) \
+                     AND (?4 IS NULL OR at < ?4) \
+                     AND (?5 IS NULL OR id < ?5) \
+                   ORDER BY id DESC LIMIT ?6";
         let pattern = kind.map(|value| format!("{value}%"));
         let mut stmt = conn.prepare(sql).expect("语句固定");
         let rows = stmt
-            .query_map(params![pattern, since, before_id, limit as i64], |row| {
-                Ok(AuditRow {
-                    id: row.get(0)?,
-                    at: row.get(1)?,
-                    instance_id: row.get(2)?,
-                    device_id: row.get(3)?,
-                    event: row.get(4)?,
-                    detail_json: row.get(5)?,
-                })
-            })
+            .query_map(
+                params![pattern, instance, since, until, before_id, limit as i64],
+                |row| {
+                    Ok(AuditRow {
+                        id: row.get(0)?,
+                        at: row.get(1)?,
+                        instance_id: row.get(2)?,
+                        device_id: row.get(3)?,
+                        event: row.get(4)?,
+                        detail_json: row.get(5)?,
+                    })
+                },
+            )
             .expect("列清单固定");
         rows.filter_map(Result::ok).collect()
+    }
+
+    /// 某事件自 since 起的条数（概览告警用：如 24h 内 instance.online = 重连次数）。
+    pub fn audit_event_count(&self, event: &str, instance_id: Option<&str>, since: i64) -> i64 {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT COUNT(*) FROM audit WHERE event = ?1 AND at >= ?2 \
+             AND (?3 IS NULL OR instance_id = ?3)",
+            params![event, since, instance_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0)
     }
 
     // ---- 管理面用户与会话（/console）----
@@ -1674,6 +1805,41 @@ impl Db {
             .execute("DELETE FROM sessions WHERE token_hash = ?1", params![hash]);
     }
 
+    /// 某用户的全部会话（console 设置页；按最近活跃倒序）。
+    pub fn user_sessions(&self, user_id: &str) -> Vec<SessionInfo> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT token_hash, created_at, expires_at, last_seen_at, last_ip FROM sessions \
+                 WHERE user_id = ?1 ORDER BY last_seen_at DESC",
+            )
+            .expect("列清单固定");
+        let rows = stmt
+            .query_map(params![user_id], |row| {
+                Ok(SessionInfo {
+                    token_hash: row.get(0)?,
+                    created_at: row.get(1)?,
+                    expires_at: row.get(2)?,
+                    last_seen_at: row.get(3)?,
+                    last_ip: row.get(4)?,
+                })
+            })
+            .expect("列清单固定");
+        rows.filter_map(Result::ok).collect()
+    }
+
+    /// 踢会话：只允许踢自己的（user_id 守卫），返回是否命中。
+    pub fn kick_session(&self, user_id: &str, token_hash: &str) -> bool {
+        let changed = self
+            .lock()
+            .execute(
+                "DELETE FROM sessions WHERE token_hash = ?1 AND user_id = ?2",
+                params![token_hash, user_id],
+            )
+            .unwrap_or(0);
+        changed > 0
+    }
+
     /// 活跃会话数（监控用）。
     pub fn session_count(&self) -> i64 {
         self.lock()
@@ -1695,6 +1861,19 @@ impl Db {
 /// 会话滑动窗口与绝对上限（秒）。
 pub const SESSION_SLIDING_SECS: i64 = 7 * 24 * 3600;
 pub const SESSION_ABSOLUTE_SECS: i64 = 30 * 24 * 3600;
+
+/// KV 同步命名空间白名单（docs/19 §契约四命名空间）：写路径与 console 浏览共用。
+/// `dsh.profile.<名>.config` 是模式族，中段非空；其余三个精确匹配。
+pub fn kv_namespace_allowed(namespace: &str) -> bool {
+    match namespace {
+        "qianxun.settings" | "qianxun.mobileui" | "plugins.pinned" => true,
+        _ => {
+            namespace.starts_with("dsh.profile.")
+                && namespace.ends_with(".config")
+                && namespace.len() > "dsh.profile..config".len()
+        }
+    }
+}
 
 /// 哑哈希（用户不存在时的等时校验靶）。
 fn dummy_hash() -> String {
@@ -1822,7 +2001,7 @@ mod tests {
         assert!(db.instance_auth("inst-1", &token));
         assert!(!db.instance_auth("inst-1", "错的"));
         assert!(!db.instance_auth("inst-2", &token));
-        let new_token = db.rotate_instance_token("inst-1").expect("轮换");
+        let new_token = db.rotate_instance_token("inst-1", None).expect("轮换");
         assert!(!db.instance_auth("inst-1", &token), "旧 token 立即失效");
         assert!(db.instance_auth("inst-1", &new_token));
     }
@@ -1934,15 +2113,15 @@ mod tests {
         for event in ["login.ok", "login.fail", "pair.grant", "device.revoke"] {
             db.audit(event, None, None, "{}");
         }
-        let all = db.audit_query(None, None, None, 10);
+        let all = db.audit_query(None, None, None, None, None, 10);
         assert_eq!(all.len(), 4, "默认按 id 倒序");
-        let logins = db.audit_query(Some("login"), None, None, 10);
+        let logins = db.audit_query(Some("login"), None, None, None, None, 10);
         assert_eq!(logins.len(), 2);
         assert!(logins.iter().all(|row| row.event.starts_with("login")));
         // 游标翻页：拿最后一条的 id 当游标，后面不该再有它自己。
-        let first_page = db.audit_query(None, None, None, 3);
+        let first_page = db.audit_query(None, None, None, None, None, 3);
         let cursor = first_page.last().expect("至少 3 条").id;
-        let second_page = db.audit_query(None, None, Some(cursor), 3);
+        let second_page = db.audit_query(None, None, None, None, Some(cursor), 3);
         assert_eq!(second_page.len(), 1);
         assert!(second_page.iter().all(|row| row.id < cursor));
     }
@@ -1983,14 +2162,14 @@ mod tests {
     fn 一次动作只写一条审计() {
         let db = db();
         db.create_pair_code("console").expect("上架");
-        let code_events = db.audit_query(Some("pair"), None, None, 50);
+        let code_events = db.audit_query(Some("pair"), None, None, None, None, 50);
         assert_eq!(code_events.len(), 1, "发码只有一条：{code_events:?}");
         assert_eq!(code_events[0].event, "pair.create");
 
         let token = db.import_device("手机", None).expect("导入");
         let device = db.device_auth(&token).expect("有效");
         db.revoke_device(&device.id, "console").expect("吊销");
-        let revoke_events = db.audit_query(Some("device.revoke"), None, None, 50);
+        let revoke_events = db.audit_query(Some("device.revoke"), None, None, None, None, 50);
         assert_eq!(revoke_events.len(), 1, "吊销只有一条：{revoke_events:?}");
     }
 
@@ -2001,7 +2180,7 @@ mod tests {
         let token = db.import_device("手机", None).expect("导入");
         let device = db.device_auth(&token).expect("有效");
         db.revoke_device(&device.id, "console").expect("吊销");
-        let rows = db.audit_query(None, None, None, 10);
+        let rows = db.audit_query(None, None, None, None, None, 10);
         let created = rows.iter().find(|row| row.event == "pair.create").unwrap();
         assert!(
             created.detail_json.contains("\"via\":\"console\""),
@@ -2320,5 +2499,127 @@ mod tests {
         assert_eq!(db.token_subject("no-such").as_deref(), None);
         db.revoke_device(&device.id, "test").expect("撤销");
         assert_eq!(db.token_subject("dev-tok").as_deref(), None, "撤销即时生效");
+    }
+
+    #[test]
+    fn 实例token_ttl过期即拒_轮换可设可清() {
+        let db = db();
+        let token = db.add_instance("inst-1", "书房主机").expect("建档");
+        // 存量语义：建档不带 TTL → NULL → 不过期（向后兼容）。
+        assert_eq!(db.instances()[0].expires_at, None);
+        assert!(db.instance_auth("inst-1", &token));
+        // 轮换带 TTL：未到期可用，expires_at 落库。
+        let timed = db
+            .rotate_instance_token("inst-1", Some(3600))
+            .expect("带 TTL 轮换");
+        assert!(db.instances()[0].expires_at.is_some());
+        assert!(db.instance_auth("inst-1", &timed));
+        assert_eq!(db.token_subject(&timed).as_deref(), Some("inst-1"));
+        // 过期（负 TTL 直接落在过去）：鉴权与 subject 双路都拒。
+        let expired = db
+            .rotate_instance_token("inst-1", Some(-10))
+            .expect("过期轮换");
+        assert!(!db.instance_auth("inst-1", &expired), "过期 token 必须拒");
+        assert_eq!(db.token_subject(&expired), None, "subject 路径同样拒");
+        // 再轮换不带 TTL → 清除过期，恢复不过期。
+        let plain = db.rotate_instance_token("inst-1", None).expect("清 TTL");
+        assert_eq!(db.instances()[0].expires_at, None);
+        assert!(db.instance_auth("inst-1", &plain));
+    }
+
+    #[test]
+    fn 设备改名只动名字() {
+        let db = db();
+        let token = db.import_device("旧名", None).expect("导入");
+        let id = db.device_auth(&token).unwrap().id;
+        db.rename_device(&id, "新名").expect("改名");
+        let row = db.device_rows().into_iter().find(|d| d.id == id).unwrap();
+        assert_eq!(row.name, "新名");
+        assert!(db.device_auth(&token).is_some(), "凭据不受改名影响");
+        assert!(db.rename_device("ghost", "x").is_err());
+    }
+
+    #[test]
+    fn 会话列表与踢会话只限本人() {
+        let db = db();
+        db.add_user("u", "p").expect("预置");
+        db.add_user("v", "p").expect("预置");
+        let u = db.verify_login("u", "p").unwrap();
+        let v = db.verify_login("v", "p").unwrap();
+        let s1 = db.create_session(&u, "192.0.2.1");
+        let s2 = db.create_session(&u, "192.0.2.2");
+        let other = db.create_session(&v, "192.0.2.3");
+        let list = db.user_sessions(&u);
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|s| s.last_ip.is_some()));
+        // 踢别人的会话：守卫拒绝。
+        let other_hash = crypto::sha256_hex(other.as_bytes());
+        assert!(!db.kick_session(&u, &other_hash));
+        assert!(db.validate_session(&other).is_some());
+        // 踢自己的：命中即失效。
+        let s1_hash = crypto::sha256_hex(s1.as_bytes());
+        assert!(db.kick_session(&u, &s1_hash));
+        assert_eq!(db.validate_session(&s1), None);
+        assert!(db.validate_session(&s2).is_some());
+        assert_eq!(db.user_sessions(&u).len(), 1);
+    }
+
+    #[test]
+    fn kv白名单与只读浏览() {
+        // 白名单判定：三个精确 + profile 模式族；空中段/旁支一律拒。
+        assert!(kv_namespace_allowed("qianxun.settings"));
+        assert!(kv_namespace_allowed("qianxun.mobileui"));
+        assert!(kv_namespace_allowed("plugins.pinned"));
+        assert!(kv_namespace_allowed("dsh.profile.default.config"));
+        assert!(!kv_namespace_allowed("dsh.profile..config"));
+        assert!(!kv_namespace_allowed("dsh.profile.x.config.extra"));
+        assert!(!kv_namespace_allowed("evil.namespace"));
+        assert!(!kv_namespace_allowed(""));
+
+        let db = db();
+        db.kv_put("qianxun.settings", "theme", 0, Some(b"\"dark\""), false, "dev-a")
+            .expect("白名单内写入");
+        db.kv_put("evil.namespace", "x", 0, Some(b"1"), false, "dev-a")
+            .expect("db 层不拦写（拦在 web 写路径），但浏览必须滤掉");
+        let list = db.kv_list();
+        assert_eq!(list.len(), 1, "白名单外不进浏览列表");
+        assert_eq!(list[0].namespace, "qianxun.settings");
+        assert_eq!(list[0].size, 6);
+        let got = db.kv_get("qianxun.settings", "theme").expect("可读");
+        assert_eq!(got.value.as_deref(), Some(&b"\"dark\""[..]));
+        assert_eq!(got.rev, 1);
+        assert!(db.kv_get("evil.namespace", "x").is_none(), "白名单外 fail-closed");
+        // 墓碑不进列表，但单键可见 deleted 标记。
+        db.kv_put("qianxun.settings", "theme", 1, None, true, "dev-a")
+            .expect("墓碑");
+        assert!(db.kv_list().is_empty());
+        assert!(db.kv_get("qianxun.settings", "theme").unwrap().deleted);
+    }
+
+    #[test]
+    fn 审计按实例与时间窗过滤() {
+        let db = db();
+        // 直插带确定时刻的行（audit() 只写 now()，测时间窗需要固定 at）。
+        db.lock()
+            .execute(
+                "INSERT INTO audit (at, instance_id, device_id, event, detail_json) VALUES \
+                 (1000, 'i1', NULL, 'instance.online', '{}'), \
+                 (2000, 'i1', NULL, 'instance.offline', '{}'), \
+                 (2000, 'i2', NULL, 'instance.online', '{}'), \
+                 (3000, NULL, 'dev-a', 'device.enter', '{}')",
+                [],
+            )
+            .expect("直插");
+        let by_instance = db.audit_query(None, Some("i1"), None, None, None, 10);
+        assert_eq!(by_instance.len(), 2);
+        let window = db.audit_query(None, None, Some(1500), Some(2500), None, 10);
+        assert_eq!(window.len(), 2, "闭开区间 [1500,2500)");
+        let combined = db.audit_query(Some("instance"), Some("i2"), Some(0), Some(9999), None, 10);
+        assert_eq!(combined.len(), 1);
+        assert_eq!(combined[0].instance_id.as_deref(), Some("i2"));
+        // 重连计数：24h 告警的数据源。
+        assert_eq!(db.audit_event_count("instance.online", Some("i1"), 0), 1);
+        assert_eq!(db.audit_event_count("instance.online", None, 0), 2);
+        assert_eq!(db.audit_event_count("instance.online", None, 2500), 0);
     }
 }

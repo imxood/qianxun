@@ -30,7 +30,7 @@ fn print_usage() {
   qx-server serve [--bind 127.0.0.1:23100] [--data DIR] --public-host HOST [--public-proto https]
   qx-server admin add-instance    --data DIR --name NAME [--id ID]
   qx-server admin list-instances  --data DIR
-  qx-server admin rotate-token    --data DIR --id ID
+  qx-server admin rotate-token    --data DIR --id ID [--ttl-days N]
   qx-server admin pair-create     --data DIR
   qx-server admin import-device   --data DIR --name NAME [--token TOKEN]
   qx-server admin add-user        --data DIR --name NAME [--password PASS]
@@ -114,11 +114,15 @@ fn run_serve(args: &[String]) -> i32 {
         }
     };
     let hub = Hub::new(Arc::new(db), GovConfig::default());
+    // 受信代理网段：回环恒受信；额外网段由运维经 env 注入（为 --bind 0.0.0.0 预留）。
+    let trusted_proxies =
+        web::parse_trusted_proxies(&std::env::var("QX_TRUSTED_PROXIES").unwrap_or_default());
     let state = Arc::new(EdgeState {
         hub,
         public_host,
         public_proto: flags.public_proto,
         limiter: Arc::new(qx_server::web::AttemptLimiter::default()),
+        trusted_proxies,
     });
     // 显式多 worker：unit CPUQuota=30% 时 available_parallelism()=1，
     // Runtime::new() 只起 1 个 worker——任何一次阻塞调用（如 SQLite 大写）
@@ -147,7 +151,17 @@ fn run_serve(args: &[String]) -> i32 {
                 std::process::exit(1);
             }
         };
-        println!("qx-server {} 监听 {}", qx_server::version(), flags.bind);
+        // 版本戳与 /healthz 同源（B3 任务1）：部署验收对日志即可，不必再猜二进制。
+        let commit = web::commit_sha();
+        if commit.is_empty() {
+            println!("qx-server {} 监听 {}", qx_server::version(), flags.bind);
+        } else {
+            println!(
+                "qx-server {} ({commit}) 监听 {}",
+                qx_server::version(),
+                flags.bind
+            );
+        }
         if let Err(cause) = web::serve(listener, state).await {
             eprintln!("边缘退出：{cause}");
             std::process::exit(1);
@@ -196,7 +210,14 @@ fn run_admin(args: &[String]) -> i32 {
         }
         "list-instances" => {
             for row in db.instances() {
-                println!("{}\t{}\tlast_seen={}", row.id, row.name, row.last_seen_at);
+                let expires = row
+                    .expires_at
+                    .map(|at| format!("expires={at}"))
+                    .unwrap_or_else(|| "expires=never".into());
+                println!(
+                    "{}\t{}\tlast_seen={}\t{expires}",
+                    row.id, row.name, row.last_seen_at
+                );
             }
             0
         }
@@ -205,9 +226,23 @@ fn run_admin(args: &[String]) -> i32 {
                 eprintln!("--id 必填");
                 return 2;
             };
-            match db.rotate_instance_token(&id) {
+            // --ttl-days：可选有效期（正整数天）；缺省不过期（向后兼容）。
+            let ttl_days = match flag_value(rest, "--ttl-days") {
+                Some(raw) => match raw.parse::<i64>() {
+                    Ok(days) if days > 0 => Some(days),
+                    _ => {
+                        eprintln!("--ttl-days 需为正整数");
+                        return 2;
+                    }
+                },
+                None => None,
+            };
+            match db.rotate_instance_token(&id, ttl_days.map(|days| days * 86400)) {
                 Ok(token) => {
                     println!("新 instanceToken = {token}");
+                    if let Some(days) = ttl_days {
+                        println!("有效期 = {days} 天（到期后需在控制台或 CLI 再次轮换）");
+                    }
                     0
                 }
                 Err(cause) => {

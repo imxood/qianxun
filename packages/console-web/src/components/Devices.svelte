@@ -19,6 +19,15 @@
   /** 轮换后的明文只在这一刻可见：库里只存哈希，关掉就再也取不回（docs/20 §4.5）。 */
   let revealed = $state<{ deviceId: string; name: string; token: string } | null>(null);
   let busy = $state<string | null>(null);
+  /** 行内改名（B3）：点「改名」→ 输入框 → Enter/存 提交，Esc/取消 放弃。 */
+  let renaming = $state<string | null>(null);
+  let renameValue = $state('');
+  let renameBusy = $state(false);
+  let renameInput = $state<HTMLInputElement>();
+
+  $effect(() => {
+    if (renaming && renameInput) renameInput.focus();
+  });
 
   async function refresh(): Promise<void> {
     try {
@@ -104,6 +113,29 @@
     } catch {
       // 非安全上下文（局域网 http 访问）没有 clipboard：让人工复制，别静默失败。
       toast('复制失败，请手动选中复制', 'fail');
+    }
+  }
+
+  async function saveRename(device: Device): Promise<void> {
+    const name = renameValue.trim();
+    if (!name || name.length > 64) {
+      toast('名称需为 1-64 字', 'fail');
+      return;
+    }
+    if (name === device.name) {
+      renaming = null;
+      return;
+    }
+    renameBusy = true;
+    try {
+      await api.renameDevice(device.id, name);
+      toast(`已改名为 ${name}`);
+      renaming = null;
+      void refresh();
+    } catch (cause) {
+      toast(cause instanceof Error ? cause.message : '改名失败', 'fail');
+    } finally {
+      renameBusy = false;
     }
   }
 </script>
@@ -200,7 +232,46 @@
                       : 'dot-warn'}"
                 ></span>
                 <div>
-                  <div class="font-medium">{device.name}</div>
+                  {#if renaming === device.id}
+                    <div
+                      class="flex items-center gap-1.5"
+                      role="presentation"
+                      onclick={(e) => e.stopPropagation()}
+                    >
+                      <input
+                        bind:this={renameInput}
+                        class="focus-ring w-[140px] rounded border border-line bg-bg px-2 py-1 text-[13px]"
+                        aria-label="设备名称"
+                        maxlength="64"
+                        bind:value={renameValue}
+                        onkeydown={(e) => {
+                          if (e.key === 'Enter') void saveRename(device);
+                          if (e.key === 'Escape') renaming = null;
+                        }}
+                      />
+                      <button
+                        class="btn btn-primary btn-sm focus-ring"
+                        disabled={renameBusy}
+                        onclick={() => void saveRename(device)}>存</button
+                      >
+                      <button
+                        class="btn btn-ghost btn-sm focus-ring"
+                        onclick={() => (renaming = null)}>取消</button
+                      >
+                    </div>
+                  {:else}
+                    <div class="flex items-center gap-2">
+                      <span class="font-medium">{device.name}</span>
+                      <button
+                        class="focus-ring rounded px-1 text-xs text-muted hover:text-fg"
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          renaming = device.id;
+                          renameValue = device.name;
+                        }}>改名</button
+                      >
+                    </div>
+                  {/if}
                   <div class="cell-sub font-mono">
                     {shortId(device.id)} · {device.revoked ? '已吊销' : '已授权'}
                   </div>

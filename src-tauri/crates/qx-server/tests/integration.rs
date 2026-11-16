@@ -84,6 +84,7 @@ async fn start_edge_with(silence: Duration) -> Edge {
         public_host: PUBLIC_HOST.into(),
         public_proto: "https",
         limiter: Arc::new(qx_server::web::AttemptLimiter::default()),
+        trusted_proxies: Vec::new(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -2345,7 +2346,7 @@ async fn 控制台图片上传去重与会话渲染() {
     }
 
     // 审计 note.blob（via=console）。
-    let rows = edge.db.audit_query(Some("note.blob"), None, None, 10);
+    let rows = edge.db.audit_query(Some("note.blob"), None, None, None, None, 10);
     assert_eq!(
         rows.len(),
         2,
@@ -2444,4 +2445,528 @@ async fn 同步增量tags统一下发数组() {
     for note in list["notes"].as_array().expect("数组") {
         assert!(note["tags"].is_array(), "console 列表 tags 也是数组");
     }
+}
+
+// ---- B3 任务1：版本戳 ----
+
+/// /healthz 无鉴权带版本戳：`ok` 或 `ok <commit>`（部署验收唯一判据）。
+#[tokio::test]
+async fn healthz无鉴权带版本戳() {
+    let edge = start_edge().await;
+    let client = http_client();
+    let (status, _, body) = request(&client, &edge, "GET", "/healthz", None, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8(body.to_vec()).expect("utf8");
+    assert!(
+        text == "ok" || text.starts_with("ok "),
+        "healthz 形态必须是 ok / ok <commit>：{text}"
+    );
+}
+
+// ---- B3 任务2：限流多键（HTTP 层；client_ip 信任链单测在 web.rs）----
+
+/// 带 XFF 的 JSON POST（测试对端是回环，XFF 被采信——正好模拟反代后的真实客户端）。
+async fn json_post_xff(
+    client: &HttpClient,
+    edge: &Edge,
+    path: &str,
+    xff: &str,
+    payload: serde_json::Value,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let builder = Request::builder()
+        .method("POST")
+        .uri(format!("http://{}{path}", edge.addr))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-forwarded-for", xff);
+    let response = client
+        .request(
+            builder
+                .body(axum::body::Body::from(payload.to_string()))
+                .expect("请求合法"),
+        )
+        .await
+        .expect("请求成功");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.expect("读体").to_bytes();
+    (status, headers, bytes)
+}
+
+/// 配对三键：ip 桶锁了换 IP 也没用（码指纹桶跟着锁）；换新码新 IP 不受牵连。
+#[tokio::test]
+async fn 配对限流三键跨ip锁码() {
+    let edge = start_edge().await;
+    let client = http_client();
+    let bad = serde_json::json!({"code": "AAAAAAAAAAAA"});
+    // 同一伪造码从同一 IP 失败 5 次 → 第 6 次 429。
+    for _ in 0..5 {
+        let (status, _, _) =
+            json_post_xff(&client, &edge, "/api/pair/submit", "192.0.2.1", bad.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, _, _) =
+        json_post_xff(&client, &edge, "/api/pair/submit", "192.0.2.1", bad.clone()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "ip 桶第 6 次锁");
+    // 换 IP 撞同一码：码指纹桶已锁 → 依旧 429（分布式撞码被挡）。
+    let (status, _, _) =
+        json_post_xff(&client, &edge, "/api/pair/submit", "192.0.2.2", bad.clone()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "码桶跨 IP 锁");
+    // 新码 + 新 IP：两桶都干净 → 正常走到兑换（码无效 403，不是 429）。
+    let (status, _, _) = json_post_xff(
+        &client,
+        &edge,
+        "/api/pair/submit",
+        "192.0.2.3",
+        serde_json::json!({"code": "BBBBBBBBBBBB"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// 登录双桶：ip 紧（5 次）、用户名宽（20 次）——NAT 后不同 IP 同用户名不误伤。
+#[tokio::test]
+async fn 登录用户名宽桶二十次才锁() {
+    let edge = start_edge().await;
+    edge.db.add_user("admin", "pass-123456").expect("预置用户");
+    let client = http_client();
+    let wrong = serde_json::json!({"username": "admin", "password": "wrong-pass"});
+    // 20 个不同 IP 各失败一次：ip 桶都没满，用户名桶 20 次才锁 → 前 20 次都是 401。
+    for index in 1..=20 {
+        let (status, _, _) = json_post_xff(
+            &client,
+            &edge,
+            "/console/api/login",
+            &format!("192.0.2.{index}"),
+            wrong.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "第 {index} 次不应被锁");
+    }
+    // 第 21 次：用户名桶已锁。
+    let (status, _, _) =
+        json_post_xff(&client, &edge, "/console/api/login", "192.0.2.99", wrong.clone()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // 别的用户名不受牵连。
+    let (status, _, _) = json_post_xff(
+        &client,
+        &edge,
+        "/console/api/login",
+        "192.0.2.100",
+        serde_json::json!({"username": "other", "password": "wrong-pass"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+// ---- B3 任务3：KV 白名单 + 只读浏览 ----
+
+/// 设备 sync 写 KV：白名单外 403（fail-closed）；console 只读列表/查看不泄露白名单外条目。
+#[tokio::test]
+async fn kv白名单写拦截与console只读() {
+    let edge = start_edge().await;
+    let client = http_client();
+    let token = edge.db.import_device("测试设备", None).expect("预置设备");
+
+    let put = |ns: &'static str, key: &'static str| {
+        let token = token.clone();
+        // 借用而非 move：闭包要反复调用，client/edge 后面还要用。
+        let client = &client;
+        let edge = &edge;
+        async move {
+            let builder = Request::builder()
+                .method("PUT")
+                .uri(format!("http://{}/api/kv/{ns}/{key}", edge.addr))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, format!("qx_token={token}"));
+            let response = client
+                .request(
+                    builder
+                        .body(axum::body::Body::from(
+                            serde_json::json!({"baseRev": 0, "value": {"theme": "dark"}})
+                                .to_string(),
+                        ))
+                        .expect("请求合法"),
+                )
+                .await
+                .expect("请求成功");
+            response.status()
+        }
+    };
+    assert_eq!(put("evil.ns", "k").await, StatusCode::FORBIDDEN);
+    assert_eq!(put("dsh.profile..config", "k").await, StatusCode::FORBIDDEN);
+    assert_eq!(put("qianxun.settings", "theme").await, StatusCode::OK);
+    assert_eq!(put("dsh.profile.default.config", "ui").await, StatusCode::OK);
+
+    let session = console_session(&client, &edge).await;
+    let (status, _, body) =
+        request_with_session(&client, &edge, "GET", "/console/api/kv", &session, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let list: serde_json::Value = serde_json::from_slice(&body).expect("kv 列表");
+    let entries = list["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 2, "白名单外条目不可见");
+    // 只读查看：值本体回 JSON；白名单外/不存在一律 404。
+    let (status, _, body) = request_with_session(
+        &client,
+        &edge,
+        "GET",
+        "/console/api/kv/qianxun.settings/theme",
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let entry: serde_json::Value = serde_json::from_slice(&body).expect("kv 条目");
+    assert_eq!(entry["value"]["theme"], "dark");
+    assert_eq!(entry["rev"], 1);
+    let (status, _, _) = request_with_session(
+        &client,
+        &edge,
+        "GET",
+        "/console/api/kv/evil.ns/k",
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // 未登录 → 401。
+    let (status, _, _) =
+        request(&client, &edge, "GET", "/console/api/kv", None, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+// ---- B3 任务4：实例 token TTL ----
+
+/// 过期即拒（sync Bearer + WS hello 双路）；console 轮换可设 TTL，旧 token 立即失效。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn 实例token过期拒与console轮换() {
+    let edge = start_edge().await;
+    let client = http_client();
+    let token = register_instance(&edge.db, "i-ttl", "主机TTL").await;
+
+    // 设一个已过期的 TTL（负秒 → 落在过去）。
+    edge.db
+        .rotate_instance_token("i-ttl", Some(-5))
+        .expect("设过期");
+    // sync Bearer 路：401。
+    let builder = Request::builder()
+        .method("GET")
+        .uri(format!("http://{}/api/sync/changes?cursor=0", edge.addr))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    let response = client
+        .request(builder.body(axum::body::Body::empty()).expect("请求合法"))
+        .await
+        .expect("请求成功");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    // WS hello 路：token_expired（可行动错误码，不是 bad_token）。
+    let channels = transport::connect(&format!("ws://{}/qx-ws", edge.addr))
+        .await
+        .expect("连边缘");
+    let TunnelChannels {
+        ctrl_tx,
+        mut ctrl_rx,
+        ..
+    } = channels;
+    ctrl_tx
+        .send(Frame::Hello {
+            role: Role::Instance,
+            instance_id: Some("i-ttl".into()),
+            instance_token: Some(token.clone()),
+            device_token: None,
+            meta: None,
+        })
+        .await
+        .expect("发 hello");
+    match tokio::time::timeout(Duration::from_secs(5), ctrl_rx.recv()).await {
+        Ok(Some(Frame::Error { code, .. })) => assert_eq!(code, "token_expired"),
+        other => panic!("过期 hello 应被 token_expired 拒：{other:?}"),
+    }
+    // 读到错误码即断开（真实客户端行为），让服务端 reject_hello 的等待 promptly 收尾。
+    drop(ctrl_tx);
+    ctrl_rx.close();
+
+    // 概览告警位：token-expired 在列。
+    let session = console_session(&client, &edge).await;
+    let (_, _, body) =
+        request_with_session(&client, &edge, "GET", "/console/api/overview", &session, None).await;
+    let overview: serde_json::Value = serde_json::from_slice(&body).expect("概览");
+    assert!(overview["server"]["version"].as_str().is_some(), "概览带版本");
+    let alerts = overview["alerts"].as_array().expect("alerts");
+    assert!(
+        alerts.iter().any(|alert| alert["kind"] == "token-expired"
+            && alert["instanceId"] == "i-ttl"),
+        "过期告警应在列：{alerts:?}"
+    );
+
+    // console 轮换（ttlDays=30）：新 token 生效、旧的拒绝、expiresAt 落库。
+    let (status, _, body) = json_post(
+        &client,
+        &edge,
+        "/console/api/instances/i-ttl/rotate",
+        Some(&session),
+        serde_json::json!({"ttlDays": 30}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rotated: serde_json::Value = serde_json::from_slice(&body).expect("轮换响应");
+    let new_token = rotated["token"].as_str().expect("新 token").to_owned();
+    let expires_at = rotated["expiresAt"].as_i64().expect("expiresAt");
+    assert!(expires_at > qx_server::db::unix_now() + 29 * 86400);
+    let (status, _, _) = request(
+        &client,
+        &edge,
+        "GET",
+        "/api/sync/changes?cursor=0",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let builder = Request::builder()
+        .method("GET")
+        .uri(format!("http://{}/api/sync/changes?cursor=0", edge.addr))
+        .header(header::AUTHORIZATION, format!("Bearer {new_token}"));
+    let response = client
+        .request(builder.body(axum::body::Body::empty()).expect("请求合法"))
+        .await
+        .expect("请求成功");
+    assert_eq!(response.status(), StatusCode::OK);
+    // ttlDays 非法 → 400；未知实例 → 404。
+    let (status, _, _) = json_post(
+        &client,
+        &edge,
+        "/console/api/instances/i-ttl/rotate",
+        Some(&session),
+        serde_json::json!({"ttlDays": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = json_post(
+        &client,
+        &edge,
+        "/console/api/instances/i-none/rotate",
+        Some(&session),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// ---- B3 任务3：设置页（改口令/会话/踢会话）+ 设备改名 + 审计过滤 ----
+
+/// 改口令：验旧 → 清全部会话 → 当前浏览器换新会话；会话列表只列本人，踢会话按哈希。
+#[tokio::test]
+async fn 设置页改口令与会话治理() {
+    let edge = start_edge().await;
+    let client = http_client();
+    let session = console_session(&client, &edge).await;
+
+    // me 带用户名（页脚不再硬编码）。
+    let (_, _, body) =
+        request_with_session(&client, &edge, "GET", "/console/api/me", &session, None).await;
+    let me: serde_json::Value = serde_json::from_slice(&body).expect("me");
+    assert_eq!(me["username"], "admin");
+
+    // 旧密码错 → 401；新密码太短 → 400。
+    let (status, _, _) = json_post(
+        &client,
+        &edge,
+        "/console/api/password",
+        Some(&session),
+        serde_json::json!({"currentPassword": "wrong", "newPassword": "newpass-123"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = json_post(
+        &client,
+        &edge,
+        "/console/api/password",
+        Some(&session),
+        serde_json::json!({"currentPassword": "pass-123456", "newPassword": "short"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 改密成功 → 新会话 cookie；旧会话立即失效。
+    let (status, headers, _) = json_post(
+        &client,
+        &edge,
+        "/console/api/password",
+        Some(&session),
+        serde_json::json!({"currentPassword": "pass-123456", "newPassword": "newpass-123"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let fresh = headers
+        .get(header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(fresh.starts_with("qx_session="));
+    let (status, _, _) =
+        request_with_session(&client, &edge, "GET", "/console/api/me", &session, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "旧会话被清");
+    let (status, _, _) =
+        request_with_session(&client, &edge, "GET", "/console/api/me", &fresh, None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 再登录一张会话 → 列表两条，current 标记本浏览器。
+    let (status, headers, _) = json_post(
+        &client,
+        &edge,
+        "/console/api/login",
+        None,
+        serde_json::json!({"username": "admin", "password": "newpass-123"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let other = headers
+        .get(header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let (_, _, body) =
+        request_with_session(&client, &edge, "GET", "/console/api/sessions", &fresh, None).await;
+    let list: serde_json::Value = serde_json::from_slice(&body).expect("会话列表");
+    let sessions = list["sessions"].as_array().expect("sessions");
+    assert_eq!(sessions.len(), 2);
+    let current = sessions
+        .iter()
+        .find(|item| item["current"] == true)
+        .expect("current 标记");
+    let other_hash = sessions
+        .iter()
+        .find(|item| item["current"] != true)
+        .expect("另一张会话")["tokenHash"]
+        .as_str()
+        .expect("hash")
+        .to_owned();
+    assert!(current["tokenHash"].as_str().is_some());
+
+    // 踢掉另一张 → 其会话失效；再踢 → 404；非法哈希 → 400。
+    let (status, _, _) = request_with_session(
+        &client,
+        &edge,
+        "DELETE",
+        &format!("/console/api/sessions/{other_hash}"),
+        &fresh,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) =
+        request_with_session(&client, &edge, "GET", "/console/api/me", &other, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "被踢会话失效");
+    let (status, _, _) = request_with_session(
+        &client,
+        &edge,
+        "DELETE",
+        &format!("/console/api/sessions/{other_hash}"),
+        &fresh,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = request_with_session(
+        &client,
+        &edge,
+        "DELETE",
+        "/console/api/sessions/not-a-hash",
+        &fresh,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// 设备改名 + 审计按类/按实例/时间窗过滤（CSV 同过滤）。
+#[tokio::test]
+async fn 设备改名与审计过滤增强() {
+    let edge = start_edge().await;
+    let client = http_client();
+    let token = edge.db.import_device("旧名", None).expect("预置设备");
+    let device_id = edge.db.devices()[0].id.clone();
+    let session = console_session(&client, &edge).await;
+
+    // 改名：空名 400；未知设备 404；成功只动名字。
+    let (status, _, _) = json_post(
+        &client,
+        &edge,
+        &format!("/console/api/devices/{device_id}/rename"),
+        Some(&session),
+        serde_json::json!({"name": "  "}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = json_post(
+        &client,
+        &edge,
+        "/console/api/devices/dev-none/rename",
+        Some(&session),
+        serde_json::json!({"name": "新名"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = json_post(
+        &client,
+        &edge,
+        &format!("/console/api/devices/{device_id}/rename"),
+        Some(&session),
+        serde_json::json!({"name": "新名"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(edge.db.devices()[0].name, "新名");
+    // 凭据不受改名影响。
+    assert!(edge.db.device_auth(&token).is_some());
+
+    // 审计过滤：按实例。
+    edge.db.audit("test.alpha", Some("i-a"), None, "{}");
+    edge.db.audit("test.beta", Some("i-b"), None, "{}");
+    let (_, _, body) = request_with_session(
+        &client,
+        &edge,
+        "GET",
+        "/console/api/audit?instance=i-a&type=test",
+        &session,
+        None,
+    )
+    .await;
+    let page: serde_json::Value = serde_json::from_slice(&body).expect("审计页");
+    let events = page["events"].as_array().expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"], "test.alpha");
+    // 时间窗：until 早于现在 → 刚写的事件不在窗内。
+    let past = qx_server::db::unix_now() - 3600;
+    let (_, _, body) = request_with_session(
+        &client,
+        &edge,
+        "GET",
+        &format!("/console/api/audit?type=test&until={past}"),
+        &session,
+        None,
+    )
+    .await;
+    let page: serde_json::Value = serde_json::from_slice(&body).expect("审计页");
+    assert_eq!(page["events"].as_array().expect("events").len(), 0);
+    // CSV 带同一过滤。
+    let (status, _, body) = request_with_session(
+        &client,
+        &edge,
+        "GET",
+        "/console/api/audit.csv?instance=i-b&type=test",
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let csv = String::from_utf8(body.to_vec()).expect("utf8");
+    assert!(csv.contains("test.beta"));
+    assert!(!csv.contains("test.alpha"));
 }

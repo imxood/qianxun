@@ -80,6 +80,34 @@ export const api = {
   /** 真·断开实例连接（docs/34 §3）：服务端击杀会话；凭据不吊销，客户端可能自动重连。 */
   disconnectInstance: (id: string) =>
     post<{ ok: true }>(`/console/api/instances/${encodeURIComponent(id)}/disconnect`),
+  /** 实例令牌轮换（B3）：ttlDays 缺省不过期；明文只回这一次，旧连接立即被断开。 */
+  rotateInstance: (id: string, ttlDays?: number) =>
+    post<InstanceRotated>(
+      `/console/api/instances/${encodeURIComponent(id)}/rotate`,
+      ttlDays === undefined ? {} : { ttlDays },
+    ),
+  renameDevice: (id: string, name: string) =>
+    post<{ ok: true }>(`/console/api/devices/${encodeURIComponent(id)}/rename`, { name }),
+
+  // ---- 设置页（B3）----
+  changePassword: (currentPassword: string, newPassword: string) =>
+    post<{ ok: true }>('/console/api/password', { currentPassword, newPassword }),
+  sessions: () => request<{ sessions: SessionInfo[] }>('/console/api/sessions'),
+  kickSession: (tokenHash: string) =>
+    request<{ ok: true }>(`/console/api/sessions/${tokenHash}`, { method: 'DELETE' }),
+
+  // ---- 数据页：KV 只读（B3，白名单命名空间）----
+  kvList: () => request<{ entries: KvEntry[] }>('/console/api/kv'),
+  kvGet: (namespace: string, key: string) =>
+    request<KvValue>(
+      `/console/api/kv/${encodeURIComponent(namespace)}/${encodeURIComponent(key)}`,
+    ),
+
+  /** 版本戳（B3）：/healthz 是纯文本 `ok` / `ok <commit>`，不走 JSON 封装。 */
+  healthz: async (): Promise<string> => {
+    const response = await fetch('/healthz', { credentials: 'same-origin' });
+    return response.text();
+  },
 
   overview: () => request<Overview>('/console/api/overview'),
   audit: (query: AuditQuery) => request<AuditPage>(`/console/api/audit${toQuery(query)}`),
@@ -124,7 +152,9 @@ function toNotesQuery(query: NotesQuery): string {
 function toQuery(query: AuditQuery): string {
   const params = new URLSearchParams();
   if (query.type) params.set('type', query.type);
+  if (query.instance) params.set('instance', query.instance);
   if (query.from) params.set('from', String(query.from));
+  if (query.until) params.set('until', String(query.until));
   if (query.cursor) params.set('cursor', query.cursor);
   const text = params.toString();
   return text ? `?${text}` : '';
@@ -206,15 +236,73 @@ export interface OverviewInstance {
   devices: string[];
   bytes1h: number;
   status: 'ok' | 'limited' | 'offline';
+  /** 实例令牌到期时间（B3）；null = 不过期。 */
+  expiresAt: number | null;
+  /** 24h 上线次数（重连告警数据源）。 */
+  reconnects24h: number;
+  /** 离线时长（秒）；在线为 null。 */
+  offlineFor: number | null;
+}
+
+export interface ServerInfo {
+  version: string;
+  commit: string;
+}
+
+/** 概览告警位（B3）：全部来自现有事实，kind 决定文案与动作。 */
+export interface Alert {
+  kind: 'instance-offline' | 'token-expired' | 'token-expiring' | 'reconnects' | 'cert-expiring';
+  instanceId?: string;
+  name?: string;
+  seconds?: number;
+  expiresAt?: number;
+  daysLeft?: number;
+  count?: number;
 }
 
 export interface Overview {
+  server: ServerInfo;
   kpi: Kpi;
   waterline: Waterline;
   instances: OverviewInstance[];
+  alerts: Alert[];
   /** 24 个小时桶，每桶一类交互字节 + 页面/批量字节。 */
   traffic: { interactive: number[]; other: number[] };
   generatedAt: number;
+}
+
+/** 实例轮换响应：明文只回这一次；expiresAt null = 不过期。 */
+export interface InstanceRotated {
+  token: string;
+  expiresAt: number | null;
+}
+
+export interface SessionInfo {
+  tokenHash: string;
+  createdAt: number;
+  expiresAt: number;
+  lastSeenAt: number;
+  lastIp: string | null;
+  current: boolean;
+}
+
+export interface KvEntry {
+  namespace: string;
+  key: string;
+  rev: number;
+  updatedBy: string;
+  updatedAt: number;
+  size: number;
+}
+
+export interface KvValue {
+  namespace: string;
+  key: string;
+  rev: number;
+  deleted: boolean;
+  updatedBy: string;
+  updatedAt: number;
+  value: unknown;
 }
 
 export interface AuditEvent {
@@ -233,7 +321,9 @@ export interface AuditPage {
 
 export interface AuditQuery {
   type?: string;
+  instance?: string;
   from?: number;
+  until?: number;
   cursor?: string;
 }
 
