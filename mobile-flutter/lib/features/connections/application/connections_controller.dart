@@ -5,10 +5,12 @@ import '../../../data/dsh/dsh_connection.dart';
 import '../../../data/dsh/gateway_client.dart';
 import '../../../data/dsh/pair_url.dart';
 import '../../../data/store/connection_store.dart';
+import '../../../data/store/secure_kv.dart';
 import 'dart:async';
 
-/// 连接仓库。覆盖写之前先读，避免两个写者互相覆盖。
-final connectionStoreProvider = Provider<ConnectionStore>((ref) => ConnectionStore());
+/// 连接仓库（凭据走 Keystore，测试可 override vault）。
+final connectionStoreProvider = Provider<ConnectionStore>(
+    (ref) => ConnectionStore(vault: ref.watch(credentialVaultProvider)));
 
 /// 当前选中的连接 id。
 final selectedConnectionIdProvider = StateProvider<String?>((ref) => null);
@@ -210,6 +212,13 @@ class ConnectionsController extends StateNotifier<ConnectionsState> {
     if (current is! ConnectionsReady) return;
     _probes.remove(id);
     _persist(current.list.where((c) => c.id != id).toList());
+    _bump();
+  }
+
+  /// 清空全部本地连接（B2 设置页「清除凭据」）。
+  void clearAll() {
+    _probes.clear();
+    _persist(const []);
     _bump();
   }
 

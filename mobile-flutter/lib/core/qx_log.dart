@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// 日志级别。数值越大越严重。
 enum QxLevel {
@@ -97,6 +98,28 @@ class QxLog {
   /// 低于这个级别的不记。默认 info —— 生产包不该被 trace 淹没。
   QxLevel minLevel = QxLevel.info;
 
+  /// 级别持久化键（B2 设置页可调）。
+  static const String levelPrefsKey = 'qx.loglevel.v1';
+
+  Future<void> _loadLevel() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(levelPrefsKey);
+      if (raw != null) minLevel = QxLevel.parse(raw);
+    } catch (_) {
+      // 读不到就用默认 info。
+    }
+  }
+
+  /// 改级别并持久化（重启后仍生效）。
+  Future<void> setLevel(QxLevel level) async {
+    minLevel = level;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(levelPrefsKey, level.label);
+    } catch (_) {}
+  }
+
   /// 变更流，供日志页订阅。
   Stream<QxLogEntry> get stream => _controller.stream;
 
@@ -112,6 +135,7 @@ class QxLog {
   Future<void> init() async {
     if (_fileInitTried) return;
     _fileInitTried = true;
+    await _loadLevel();
     try {
       final dir = await getApplicationDocumentsDirectory();
       _file = File('${dir.path}${Platform.pathSeparator}$_fileName');

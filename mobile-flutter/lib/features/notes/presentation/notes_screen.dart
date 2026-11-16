@@ -9,9 +9,7 @@ import '../../../data/notes/notes_store.dart';
 import '../../../shared/widgets/confirm_dialog.dart';
 import '../../../shared/widgets/primitives.dart';
 import '../application/notes_controller.dart';
-import 'note_conflict_page.dart';
 import 'note_editor_page.dart';
-import 'note_trash_page.dart';
 
 /// `/notes` — 笔记列表(全屏导航页,非弹层)。
 ///
@@ -154,7 +152,7 @@ class _NotesScreenState extends ConsumerState<NotesScreen> {
             IconButton(
               tooltip: '回收站',
               icon: const Icon(Icons.delete_outline),
-              onPressed: () => NoteTrashPage.open(context),
+              onPressed: () => context.push('/notes/trash'),
             ),
           ],
         ],
@@ -244,10 +242,9 @@ class _NotesScreenState extends ConsumerState<NotesScreen> {
                           borderRadius: QxRadius.controlAll,
                           child: InkWell(
                             borderRadius: QxRadius.controlAll,
-                            onTap: () => pairs.length == 1
-                                ? NoteConflictMergePage.open(
-                                    context, pairs.first)
-                                : NoteConflictListPage.open(context),
+                            onTap: () => context.push(pairs.length == 1
+                                ? '/notes/conflict/${Uri.encodeComponent(pairs.first.copy.id)}'
+                                : '/notes/conflicts'),
                             child: Padding(
                               padding: const EdgeInsets.symmetric(
                                   horizontal: QxSpace.m, vertical: QxSpace.s),
@@ -504,8 +501,8 @@ class _NoteRow extends StatelessWidget {
                     Padding(
                       padding: const EdgeInsets.only(top: QxSpace.xxs),
                       child: InkWell(
-                        onTap: () =>
-                            NoteConflictMergePage.open(context, conflict!),
+                        onTap: () => context.push(
+                            '/notes/conflict/${Uri.encodeComponent(conflict!.copy.id)}'),
                         child: Text('冲突',
                             style: QxType.micro.copyWith(color: qx.failed)),
                       ),

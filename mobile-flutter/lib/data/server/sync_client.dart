@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+
+import '../../core/app_info.dart';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -318,9 +320,9 @@ class SyncClient {
 
   void dispose() => _client.close();
 
-  Map<String, String> get _headers => const {
+  Map<String, String> get _headers => {
         'Accept': 'application/json',
-        'User-Agent': 'QianxunMobile (Flutter)',
+        'User-Agent': QxAppInfo.userAgent,
       };
 
   Uri _uri(String server, String path, String token,

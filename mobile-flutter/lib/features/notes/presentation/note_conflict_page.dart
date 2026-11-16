@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../../app/theme/qx_semantic.dart';
 import '../../../app/theme/qx_tokens.dart';
@@ -10,14 +11,9 @@ import '../../../shared/widgets/primitives.dart';
 import '../application/notes_controller.dart';
 
 /// 冲突列表(多处冲突时的入口;单处冲突直接进合并页)。
+/// 路由 `/notes/conflicts`（B2：GoRouter 注册，替换 Navigator.push）。
 class NoteConflictListPage extends ConsumerWidget {
   const NoteConflictListPage({super.key});
-
-  static Future<void> open(BuildContext context) {
-    return Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => const NoteConflictListPage()),
-    );
-  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -32,7 +28,8 @@ class NoteConflictListPage extends ConsumerWidget {
               title: '没有冲突',
               icon: Icons.merge_type,
               action: FilledButton(
-                onPressed: () => Navigator.of(context).pop(),
+                onPressed: () =>
+                    context.canPop() ? context.pop() : context.go('/notes'),
                 child: const Text('返回笔记'),
               ),
             )
@@ -47,7 +44,8 @@ class NoteConflictListPage extends ConsumerWidget {
                   borderRadius: QxRadius.cardAll,
                   child: InkWell(
                     borderRadius: QxRadius.cardAll,
-                    onTap: () => NoteConflictMergePage.open(context, pair),
+                    onTap: () => context.push(
+                        '/notes/conflict/${Uri.encodeComponent(pair.copy.id)}'),
                     child: Padding(
                       padding: const EdgeInsets.all(QxSpace.m),
                       child: Row(
@@ -93,31 +91,59 @@ class NoteConflictListPage extends ConsumerWidget {
 
 /// 冲突合并:本机版 vs 服务器版上下对照,三选一(docs/34 §8.4)。
 /// 数据复用既有冲突副本,任何选择都不丢数据(丢弃侧进回收站)。
+///
+/// 路由 `/notes/conflict/:noteId`（B2）。只带副本 id 进页、页内重建
+/// [NoteConflictPair]——路由参数不能塞对象,深链/进程重建后才不丢页。
 class NoteConflictMergePage extends ConsumerWidget {
-  const NoteConflictMergePage({super.key, required this.pair});
+  const NoteConflictMergePage({super.key, required this.noteId});
 
-  final NoteConflictPair pair;
-
-  static Future<void> open(BuildContext context, NoteConflictPair pair) {
-    return Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => NoteConflictMergePage(pair: pair)),
-    );
-  }
+  final String noteId;
 
   Future<void> _resolve(
     BuildContext context,
     WidgetRef ref,
+    NoteConflictPair pair,
     ConflictResolution resolution,
   ) async {
     final controller = ref.read(notesControllerProvider.notifier);
     await controller.resolveConflict(pair, resolution);
-    if (context.mounted) Navigator.of(context).pop();
+    if (context.mounted) {
+      if (context.canPop()) {
+        context.pop();
+      } else {
+        context.go('/notes');
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final qx = context.qx;
+    ref.watch(notesControllerProvider);
     final controller = ref.read(notesControllerProvider.notifier);
+    NoteConflictPair? found;
+    for (final p in controller.conflictPairs()) {
+      if (p.copy.id == noteId) {
+        found = p;
+        break;
+      }
+    }
+    // 冲突已被处理（另一端先解决/副本被清）：给出口,不白屏。
+    if (found == null) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('冲突合并')),
+        body: EmptyHero(
+          title: '冲突已处理',
+          icon: Icons.merge_type,
+          action: FilledButton(
+            onPressed: () =>
+                context.canPop() ? context.pop() : context.go('/notes'),
+            child: const Text('返回笔记'),
+          ),
+        ),
+      );
+    }
+    final pair = found;
     // 副本正文可能被后续同步更新,按 id 取最新。
     final copy = controller.store.entry(pair.copy.id) ?? pair.copy;
     final originalEntry = pair.original == null
@@ -175,7 +201,7 @@ class NoteConflictMergePage extends ConsumerWidget {
                       width: double.infinity,
                       child: FilledButton(
                         onPressed: () => _resolve(
-                            context, ref, ConflictResolution.keepBoth),
+                            context, ref, pair, ConflictResolution.keepBoth),
                         child: const Text('保留为新笔记'),
                       ),
                     )
@@ -196,8 +222,8 @@ class NoteConflictMergePage extends ConsumerWidget {
                                 destructive: pair.localDeleted,
                               );
                               if (ok && context.mounted) {
-                                await _resolve(
-                                    context, ref, ConflictResolution.keepLocal);
+                                await _resolve(context, ref, pair,
+                                    ConflictResolution.keepLocal);
                               }
                             },
                             child: Text(
@@ -217,8 +243,8 @@ class NoteConflictMergePage extends ConsumerWidget {
                                 confirmLabel: '保留服务器版',
                               );
                               if (ok && context.mounted) {
-                                await _resolve(
-                                    context, ref, ConflictResolution.keepServer);
+                                await _resolve(context, ref, pair,
+                                    ConflictResolution.keepServer);
                               }
                             },
                             child: Text(
@@ -229,7 +255,7 @@ class NoteConflictMergePage extends ConsumerWidget {
                         Expanded(
                           child: TextButton(
                             onPressed: () => _resolve(
-                                context, ref, ConflictResolution.keepBoth),
+                                context, ref, pair, ConflictResolution.keepBoth),
                             child: const Text('都保留'),
                           ),
                         ),

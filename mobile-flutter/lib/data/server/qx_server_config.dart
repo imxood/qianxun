@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import 'package:shared_preferences/shared_preferences.dart';
+import '../store/secure_kv.dart';
 
 /// 服务器模式配置（M1）。
 ///
@@ -35,8 +35,8 @@ class QxServerConfig {
 
   /// 设备长期凭据，级别等同 LAN 的 `qx_token`。
   ///
-  /// 当前与 LAN token 同级明文存 shared_preferences（讨论轮定案：
-  /// 先跑通，flutter_secure_storage 加固放后续）。
+  /// B2 起经 [CredentialVault] 存 Android Keystore（flutter_secure_storage），
+  /// 旧明文键幂等迁移；密钥失效降级明文并亮「重新配对」出口。
   final String deviceToken;
 
   /// 配对时自报的设备名（手机名）。
@@ -58,6 +58,19 @@ class QxServerConfig {
 
   bool get isComplete =>
       server.isNotEmpty && deviceId.isNotEmpty && deviceToken.isNotEmpty;
+
+  QxServerConfig copyWith({
+    String? server,
+    String? deviceId,
+    String? deviceToken,
+    String? deviceName,
+  }) =>
+      QxServerConfig(
+        server: server ?? this.server,
+        deviceId: deviceId ?? this.deviceId,
+        deviceToken: deviceToken ?? this.deviceToken,
+        deviceName: deviceName ?? this.deviceName,
+      );
 }
 
 /// 服务器基址归一化。
@@ -99,14 +112,17 @@ String? normalizeServerUrl(String raw) {
   return base.toString();
 }
 
-/// `qx.server.v1` 仓库。
+/// `qx.server.v1` 仓库。凭据经 [CredentialVault] 存 Keystore（B2）。
 class QxServerStore {
-  static const String _key = 'qx.server.v1';
+  QxServerStore({CredentialVault? vault})
+      : _vault = vault ?? CredentialVault.instance;
+
+  final CredentialVault _vault;
+  static const String _key = kServerKey;
 
   Future<QxServerConfig?> load() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString(_key);
+      final raw = await _vault.read(_key);
       if (raw == null || raw.isEmpty) return null;
       final decoded = jsonDecode(raw);
       if (decoded is! Map) return null;
@@ -121,8 +137,7 @@ class QxServerStore {
 
   Future<void> save(QxServerConfig config) async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_key, jsonEncode(config.toJson()));
+      await _vault.write(_key, jsonEncode(config.toJson()));
     } catch (_) {
       // 存不进去也不能崩；下次配对会再写一次。
     }
@@ -130,8 +145,7 @@ class QxServerStore {
 
   Future<void> clear() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove(_key);
+      await _vault.delete(_key);
     } catch (_) {}
   }
 }

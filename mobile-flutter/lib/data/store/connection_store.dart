@@ -1,6 +1,5 @@
-import 'package:shared_preferences/shared_preferences.dart';
-
 import '../dsh/pair_url.dart';
+import 'secure_kv.dart';
 import 'dart:convert';
 
 /// 一条已保存的电脑连接。
@@ -198,14 +197,18 @@ class OpResult {
   bool get isOk => error == null;
 }
 
-/// 连接仓库。持久化到 `SharedPreferences`。
+/// 连接仓库。凭据经 [CredentialVault] 存 Keystore（B2），
+/// 旧明文键由 vault 幂等迁移；密钥失效时降级明文并亮重新配对出口。
 class ConnectionStore {
-  static const String _key = 'qx.connections.v1';
+  ConnectionStore({CredentialVault? vault})
+      : _vault = vault ?? CredentialVault.instance;
+
+  final CredentialVault _vault;
+  static const String _key = kConnectionsKey;
 
   Future<List<Connection>> load() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString(_key);
+      final raw = await _vault.read(_key);
       if (raw == null || raw.isEmpty) return const [];
       final decoded = jsonDecode(raw);
       if (decoded is! List) return const [];
@@ -222,8 +225,7 @@ class ConnectionStore {
 
   Future<void> save(List<Connection> connections) async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(
+      await _vault.write(
         _key,
         jsonEncode(connections.map((c) => c.toJson()).toList()),
       );

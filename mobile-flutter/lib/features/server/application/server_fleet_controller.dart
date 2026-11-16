@@ -2,14 +2,17 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/poll_backoff.dart';
 import '../../../data/server/pair_code.dart';
 import '../../../data/server/qx_server_client.dart';
 import '../../../data/server/qx_server_config.dart';
 import '../../../data/store/connection_store.dart';
+import '../../../data/store/secure_kv.dart';
 import '../../connections/application/connections_controller.dart';
 
-/// `qx.server.v1` 仓库。
-final serverStoreProvider = Provider<QxServerStore>((ref) => QxServerStore());
+/// `qx.server.v1` 仓库（凭据走 Keystore，测试可 override vault）。
+final serverStoreProvider = Provider<QxServerStore>(
+    (ref) => QxServerStore(vault: ref.watch(credentialVaultProvider)));
 
 /// qx-server HTTP 客户端（DshPage 的服务器分支也直接 new，不经 provider）。
 final qxServerClientProvider =
@@ -95,12 +98,16 @@ class ServerFleetController extends StateNotifier<ServerFleetState> {
   final QxServerStore _store;
   final QxServerClient _client;
 
-  static const Duration _baseInterval = Duration(seconds: 30);
-  static const Duration _maxInterval = Duration(seconds: 240);
+  /// 只读快照：`state` 是 StateNotifier 保护成员，纯函数（如配对分派）
+  /// 经此读取，不越权直触。
+  ServerFleetState get snapshot => state;
 
   Timer? _pollTimer;
   int _failStreak = 0;
   bool _refreshing = false;
+
+  /// 后台挂起（B2 生命周期）：暂停轮询，回前台恢复。
+  bool _paused = false;
 
   @override
   void dispose() {
@@ -115,7 +122,24 @@ class ServerFleetController extends StateNotifier<ServerFleetState> {
     if (config != null) {
       state = state.copyWith(config: config);
       unawaited(refresh());
+      _schedulePoll();
     }
+  }
+
+  /// 进后台：停轮询（B2）。
+  void pausePolling() {
+    _paused = true;
+    _pollTimer?.cancel();
+    _pollTimer = null;
+  }
+
+  /// 回前台：立刻刷一次并恢复轮询（B2）。
+  void resumePolling() {
+    if (!_paused) return;
+    _paused = false;
+    if (state.config == null) return;
+    unawaited(refresh());
+    _schedulePoll();
   }
 
   /// 立即拉一次舰队（轮询与下拉刷新共用）。
@@ -149,20 +173,26 @@ class ServerFleetController extends StateNotifier<ServerFleetState> {
     }
   }
 
-  /// 安排下一次轮询（成功 30s，失败指数退避）。
+  /// 安排下一次轮询（统一退避策略 [pollBackoff]）。
   void _schedulePoll() {
     _pollTimer?.cancel();
-    final delay = state.error == null
-        ? _baseInterval
-        : Duration(
-            milliseconds: (_baseInterval.inMilliseconds << _failStreak.clamp(1, 3))
-                .clamp(_baseInterval.inMilliseconds, _maxInterval.inMilliseconds),
-          );
-    _pollTimer = Timer(delay, () async {
-      if (!mounted) return;
+    if (_paused) return;
+    _pollTimer = Timer(pollBackoff(_failStreak), () async {
+      if (!mounted || _paused) return;
       await refresh();
       if (mounted) _schedulePoll();
     });
+  }
+
+  /// 改本机在服务器上的设备名（B2 多设备管理）。
+  Future<void> renameDevice(String name) async {
+    final config = state.config;
+    final trimmed = name.trim();
+    if (config == null || trimmed.isEmpty) return;
+    final next = config.copyWith(deviceName: trimmed);
+    await _store.save(next);
+    if (!mounted) return;
+    state = state.copyWith(config: next);
   }
 
   /// 用完整配对码（扫码/粘贴的 qianxun://pair 或 /qx-pair 链接）配对。

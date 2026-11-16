@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/poll_backoff.dart';
 import '../../../core/qx_log.dart';
 import '../../../data/notes/notes_store.dart';
 import '../../../data/notes/sha256.dart';
@@ -118,6 +119,12 @@ class NotesController extends StateNotifier<NotesState> {
   bool _bootstrapped = false;
   Completer<void>? _inflight;
 
+  /// 连续同步失败次数（退避用，B2 与 fleet 统一）。
+  int _failStreak = 0;
+
+  /// 后台挂起（B2 生命周期）。
+  bool _paused = false;
+
   /// 惰性单次引导。**不在构造器里直接跑**:构造器 + [ready] 各触发一次
   /// 会并发跑两遍 _bootstrap,第二遍的 store.load() 会把第一遍刚拉下来
   /// 的行冲掉(竞态,单测抓到的真 bug)。
@@ -160,8 +167,35 @@ class NotesController extends StateNotifier<NotesState> {
     state = state.copyWith(loading: true, boundServer: true);
     await sync();
     state = state.copyWith(loading: false);
+    _schedulePoll();
+  }
+
+  /// 安排下一次同步轮询（B2：与 fleet 统一 [pollBackoff]，
+  /// 成功 30s，失败 30→60→120→240s 封顶）。
+  void _schedulePoll() {
     _poll?.cancel();
-    _poll = Timer.periodic(const Duration(seconds: 30), (_) => sync());
+    if (_paused || !state.boundServer) return;
+    _poll = Timer(pollBackoff(_failStreak), () async {
+      if (!mounted || _paused) return;
+      await sync();
+      if (mounted) _schedulePoll();
+    });
+  }
+
+  /// 进后台：停轮询（B2）。
+  void pausePolling() {
+    _paused = true;
+    _poll?.cancel();
+    _poll = null;
+  }
+
+  /// 回前台：立刻同步一次并恢复轮询（B2）。
+  void resumePolling() {
+    if (!_paused) return;
+    _paused = false;
+    if (!state.boundServer) return;
+    unawaited(sync());
+    _schedulePoll();
   }
 
   Future<QxServerConfig?> _config() async {
@@ -194,8 +228,15 @@ class NotesController extends StateNotifier<NotesState> {
     try {
       await _flushOutbox(config);
       await _pull(config);
-      state = state.copyWith(syncing: false, lastSyncAt: DateTime.now());
+      if (state.error == null) {
+        _failStreak = 0;
+        state = state.copyWith(syncing: false, lastSyncAt: DateTime.now());
+      } else {
+        // _pull 的失败分支只设 error 不抛异常，这里同样计失败退避。
+        _failStreak += 1;
+      }
     } catch (e) {
+      _failStreak += 1;
       qxlog.error('notes', 'sync failed: $e');
       state = state.copyWith(syncing: false, error: '同步失败:$e');
     }
@@ -747,6 +788,7 @@ class NotesController extends StateNotifier<NotesState> {
   /// 换绑/清除服务器时调用:本地缓存与队列全部作废。
   Future<void> resetForServerChange() async {
     _poll?.cancel();
+    _failStreak = 0;
     await store.clearAll();
     state = const NotesState();
     await _bootstrap();
@@ -784,3 +826,13 @@ final visibleNotesProvider = Provider<List<NoteEntry>>((ref) {
   ref.watch(notesControllerProvider);
   return ref.watch(notesControllerProvider.notifier).visibleNotes();
 });
+
+/// 服务器清除/换绑后让笔记重新绑定（B2）。
+///
+/// 笔记控制器是惰性的：用户没开过笔记页就不存在，跳过即可。
+/// 用 [ProviderContainer] 而非 WidgetRef——配对弹层 pop 之后
+/// WidgetRef 已卸载，container 仍是活的。
+Future<void> resetNotesForServerChange(ProviderContainer container) async {
+  if (!container.exists(notesControllerProvider)) return;
+  await container.read(notesControllerProvider.notifier).resetForServerChange();
+}

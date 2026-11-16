@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../../core/app_info.dart';
+
 import 'package:http/http.dart' as http;
 
 import 'pair_url.dart';
@@ -70,7 +72,7 @@ class AttachmentUploader {
           // 不是 multipart，不是 base64，是**裸二进制**。
           'Content-Type': 'application/octet-stream',
           if (qxToken != null) 'Cookie': cookieHeader(qxToken)!,
-          'User-Agent': 'QianxunMobile/0.2 (Flutter)',
+          'User-Agent': QxAppInfo.userAgent,
         },
         // `http` 遇到 `List<int>` 会直接当 body 发，不做 JSON 编码。
         body: bytes,

@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+
+import '../../core/app_info.dart';
 import 'dart:io';
 
 import 'package:web_socket_channel/io.dart';
@@ -248,7 +250,7 @@ class StreamMux {
         // 在这里读它（`gateway.rs:414-421`）。浏览器会自动带，dart:io 不会。
         headers: {
           if (qxToken != null && qxToken!.isNotEmpty) 'Cookie': cookieHeader(qxToken)!,
-          'User-Agent': 'QianxunMobile/0.2 (Flutter)',
+          'User-Agent': QxAppInfo.userAgent,
         },
         pingInterval: const Duration(seconds: 25),
         connectTimeout: const Duration(seconds: 8),

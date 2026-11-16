@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qianxun_mobile/app/theme/qx_theme.dart';
 import 'package:qianxun_mobile/data/notes/notes_store.dart';
@@ -27,6 +28,11 @@ class _GatedStore extends NotesStore {
 }
 
 void main() {
+  // B2 凭据进 Keystore 后,serverStore.load 走 flutter_secure_storage 通道。
+  // testWidgets 的 FakeAsync 不泵真实事件循环,未 mock 的通道 future 永不
+  // 完成(await ready 会死锁)。装内存平台实现,microtask 完成,与真机等价。
+  FlutterSecureStorage.setMockInitialValues({});
+
   NoteEntry seedEntry() => const NoteEntry(
         id: 'n1',
         title: '晚到',

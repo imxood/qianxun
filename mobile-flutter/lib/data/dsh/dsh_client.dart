@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+
+import '../../core/app_info.dart';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
@@ -128,7 +130,7 @@ class DshClient {
               'Content-Type': 'application/json',
               'Accept': 'application/json',
               if (qxToken != null) 'Cookie': cookieHeader(qxToken)!,
-              'User-Agent': 'QianxunMobile/0.2 (Flutter)',
+              'User-Agent': QxAppInfo.userAgent,
             },
             body: body,
           )

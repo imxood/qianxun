@@ -3,11 +3,13 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:qianxun_mobile/app/theme/qx_theme.dart';
 import 'package:qianxun_mobile/data/notes/notes_store.dart';
 import 'package:qianxun_mobile/features/notes/application/notes_controller.dart';
+import 'package:qianxun_mobile/features/notes/presentation/note_conflict_page.dart';
 import 'package:qianxun_mobile/features/notes/presentation/note_editor_page.dart';
 import 'package:qianxun_mobile/features/notes/presentation/notes_screen.dart';
 import 'package:qianxun_mobile/features/server/application/server_fleet_controller.dart'
@@ -35,6 +37,9 @@ class _StubNotesController extends NotesController {
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    // B2:editNote/resolveConflict 经 _config()→vault→secure 通道;
+    // FakeAsync 下未 mock 的通道永不完成,落库会静默挂起。内存平台兜底。
+    FlutterSecureStorage.setMockInitialValues({});
   });
 
   Future<NotesStore> seedStore(Map<String, NoteEntry> entries) async {
@@ -86,6 +91,12 @@ void main() {
               path: 'edit/:noteId',
               builder: (_, state) =>
                   NoteEditorPage(noteId: state.pathParameters['noteId']!),
+            ),
+            // B2：冲突合并改 GoRouter 路由（原 Navigator.push）。
+            GoRoute(
+              path: 'conflict/:noteId',
+              builder: (_, state) => NoteConflictMergePage(
+                  noteId: state.pathParameters['noteId']!),
             ),
           ],
         ),

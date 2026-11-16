@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
+import '../../core/app_info.dart';
 import '../../core/qx_log.dart';
 
 import 'pair_url.dart';
@@ -196,7 +197,7 @@ class GatewayClient {
         if (qxToken != null) 'Cookie': cookieHeader(qxToken)!,
         // 原生客户端不受 CORS 约束，但网关对 info 开了 ACAO:*，
         // 带上 User-Agent 让网关侧日志能识别来源。
-        'User-Agent': 'QianxunMobile/0.2 (Flutter)',
+        'User-Agent': QxAppInfo.userAgent,
       }).timeout(_timeout);
 
       // 302 说明配对成功，Set-Cookie 才是我们要的。手动跟随一次，

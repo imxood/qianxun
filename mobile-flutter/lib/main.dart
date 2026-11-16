@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'app/app.dart';
+import 'core/app_info.dart';
 import 'core/qx_log.dart';
 
 Future<void> main() async {
@@ -24,7 +25,9 @@ Future<void> main() async {
   };
 
   await qxlog.init();
-  qxlog.info('app', '启动 v0.2.0  ${Platform.operatingSystemVersion}');
+  // 版本串单一来源：package_info_plus（pubspec version），UA 与关于页同源。
+  await QxAppInfo.init();
+  qxlog.info('app', '启动 ${QxAppInfo.displayVersion}  ${Platform.operatingSystemVersion}');
 
   runApp(const ProviderScope(child: QxApp()));
 }

@@ -21,8 +21,11 @@
     <application
         android:label="千寻"
         android:name="${applicationName}"
+        android:allowBackup="false"
         android:networkSecurityConfig="@xml/network_security_config"
         android:icon="@mipmap/ic_launcher">
+        <!-- allowBackup=false：凭据已进 Keystore，禁止云备份/adb backup
+             把密文与配对状态带离本机（B2 凭据安全存储配套）。 -->
         <activity
             android:name=".MainActivity"
             android:exported="true"

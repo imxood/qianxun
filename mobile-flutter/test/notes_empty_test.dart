@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:qianxun_mobile/app/theme/qx_theme.dart';
@@ -34,6 +35,8 @@ class _StubNotesController extends NotesController {
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    // B2:真 QxServerStore 走 secure 通道,FakeAsync 下必须 mock(同 markdown)。
+    FlutterSecureStorage.setMockInitialValues({});
   });
 
   Widget app({NotesState initial = const NotesState(), NotesStore? store}) {

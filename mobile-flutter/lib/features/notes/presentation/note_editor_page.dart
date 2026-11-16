@@ -13,7 +13,6 @@ import '../../server/application/server_fleet_controller.dart'
     show fleetConnectionsProvider;
 import '../application/markdown_format.dart';
 import '../application/notes_controller.dart';
-import 'note_conflict_page.dart';
 import 'widgets/note_markdown_preview.dart';
 
 /// 笔记编辑页(全屏):markdown 源码编辑,手机默认键盘(不接管/不自绘)。
@@ -210,7 +209,8 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
               icon: status.$3,
               onAction: conflict == null
                   ? null
-                  : () => NoteConflictMergePage.open(context, conflict!),
+                  : () => context.push(
+                      '/notes/conflict/${Uri.encodeComponent(conflict!.copy.id)}'),
             ),
             Expanded(
               child: Padding(

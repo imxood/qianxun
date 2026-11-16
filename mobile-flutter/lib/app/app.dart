@@ -7,119 +7,237 @@ import '../features/connections/application/connections_controller.dart';
 import '../features/connections/presentation/connections_screen.dart';
 import '../features/dsh/presentation/dsh_page.dart';
 import '../features/logs/presentation/logs_screen.dart';
+import '../features/notes/application/notes_controller.dart';
+import '../features/notes/presentation/note_conflict_page.dart';
 import '../features/notes/presentation/note_editor_page.dart';
+import '../features/notes/presentation/note_trash_page.dart';
 import '../features/notes/presentation/notes_screen.dart';
 import '../features/server/application/server_fleet_controller.dart';
+import '../features/settings/presentation/settings_screen.dart';
 import '../data/store/connection_store.dart';
 import 'theme/qx_theme.dart';
 
-final _router = GoRouter(
-  // 方案 B：**根路由是设备列表**，不是会话列表。
-  //
-  // 05 §5.2 曾把冷启动落在会话列表，理由是「用户 95% 的冷启动是想看 agent」。
-  // 那是遥控器方案下的判断。方案 B 之后 DSH 页面由 WebView 承载
-  // （`/dsh/:id`），而 WebView 里的会话列表是 DSH 自己的 ——
-  // 我们在 Flutter 侧再画一个会话列表就成了**两套 UI**。
-  //
-  // 所以：
-  //   /            设备列表（壳）
-  //   /dsh/:id     DSH 页面（WebView 承载，独立页面，带返回）
-  //
-  // 选设备 → push 进 DSH；返回 → 回设备列表。
-  initialLocation: '/',
-  routes: [
-    GoRoute(
-      path: '/',
-      builder: (context, state) => ConnectionsScreen(
-        onOpen: (conn) {
-          HapticFeedback.selectionClick();
-          final container = ProviderScope.containerOf(context, listen: false);
-          container.read(selectedConnectionIdProvider.notifier).state = conn.id;
-          // 服务器舰队条目不进 LAN 的 lastUsedAt 存储（它们不落盘）。
-          if (conn.source == ConnSource.lan) {
-            container.read(connectionsControllerProvider.notifier).touch(conn.id);
+final _rootNavigatorKey = GlobalKey<NavigatorState>();
+
+/// 路由表（B2：底部导航四 tab + 深链直达）。
+///
+/// 方案 B：**根路由是设备列表**，不是会话列表。DSH 页面由 WebView 承载
+/// （`/dsh/:id`），Flutter 侧不再画第二套会话列表。
+///
+/// 结构：
+///   StatefulShellRoute（IndexedStack 保各 tab 状态）
+///     /          连接（设备列表）
+///       dsh            深链：最近用过的那台
+///       dsh/:id        DSH 页面（全屏 push，盖住底部导航）
+///     /notes     笔记
+///       edit/:noteId   编辑（全屏）
+///       trash          回收站（全屏）
+///       conflicts      冲突列表（全屏）
+///       conflict/:noteId 冲突合并（全屏）
+///     /logs      日志
+///     /settings  设置
+///   /pair        深链配对（全屏，自动提交）
+///
+/// [initialLocation] 供测试从任意 tab 冷启动。
+GoRouter buildAppRouter({String initialLocation = '/'}) {
+  return GoRouter(
+    navigatorKey: _rootNavigatorKey,
+    initialLocation: initialLocation,
+    routes: [
+      StatefulShellRoute.indexedStack(
+        builder: (context, state, navigationShell) =>
+            _AppShell(navigationShell: navigationShell),
+        branches: [
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/',
+                builder: (context, state) => ConnectionsScreen(
+                  onOpen: (conn) {
+                    HapticFeedback.selectionClick();
+                    final container =
+                        ProviderScope.containerOf(context, listen: false);
+                    container
+                        .read(selectedConnectionIdProvider.notifier)
+                        .state = conn.id;
+                    // 服务器舰队条目不进 LAN 的 lastUsedAt 存储（它们不落盘）。
+                    if (conn.source == ConnSource.lan) {
+                      container
+                          .read(connectionsControllerProvider.notifier)
+                          .touch(conn.id);
+                    }
+                    // ⚠️ 必须用 `push` 而不是 `go`：`go` 替换整条路由栈，
+                    // 从 DSH 页按返回就没有可 pop 的页，Android 直接杀进程。
+                    context.push('/dsh/${Uri.encodeComponent(conn.id)}');
+                  },
+                ),
+                // ⚠️ DSH 两条路由**必须嵌套在 `/` 之下**（2026-11-05 返回键
+                // 修复，B2 底部导航重构后依然成立）。
+                //
+                // 之前它们是顶层路由：深链 `qianxun://app/dsh` 冷启动/恢复时，
+                // GoRouter 的栈只有 [/dsh] 一层（`/` 不在栈底）->
+                // `navigator.canPop()` = false -> decideBackAction 走 exit ->
+                // **顶栏返回与系统返回双双失效**。
+                //
+                // 嵌套后，任何方式进入 DSH 页，栈都是 [/ -> /dsh/...]，
+                // 返回自然弹回设备列表。parentNavigatorKey 只决定页面画在
+                // 哪个 Navigator（根 = 全屏、盖住底部导航），不改变路由栈。
+                routes: [
+                  // deep link 入口：`qianxun://app/dsh` -> 最近用过那台电脑。
+                  // 手机锁屏时 adb 仍能拉起这一页（远程验证的唯一路径），
+                  // 以及桌面端做「在手机上打开这个会话」的链接。
+                  GoRoute(
+                    path: 'dsh',
+                    parentNavigatorKey: _rootNavigatorKey,
+                    builder: (context, state) => const _DshPickRoute(),
+                  ),
+                  GoRoute(
+                    path: 'dsh/:connectionId',
+                    parentNavigatorKey: _rootNavigatorKey,
+                    builder: (context, state) => _DshRoute(
+                        connectionId:
+                            state.pathParameters['connectionId'] ?? ''),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            routes: [
+              // 笔记(R4)：列表 + 编辑/回收站/冲突。子页嵌套在列表下——
+              // 与 DSH 同理，返回键弹回列表而不是退出 App。
+              GoRoute(
+                path: '/notes',
+                builder: (context, state) => const NotesScreen(),
+                routes: [
+                  GoRoute(
+                    path: 'edit/:noteId',
+                    parentNavigatorKey: _rootNavigatorKey,
+                    builder: (context, state) => NoteEditorPage(
+                        noteId: state.pathParameters['noteId'] ?? ''),
+                  ),
+                  GoRoute(
+                    path: 'trash',
+                    parentNavigatorKey: _rootNavigatorKey,
+                    builder: (context, state) => const NoteTrashPage(),
+                  ),
+                  GoRoute(
+                    path: 'conflicts',
+                    parentNavigatorKey: _rootNavigatorKey,
+                    builder: (context, state) => const NoteConflictListPage(),
+                  ),
+                  GoRoute(
+                    path: 'conflict/:noteId',
+                    parentNavigatorKey: _rootNavigatorKey,
+                    builder: (context, state) => NoteConflictMergePage(
+                        noteId: state.pathParameters['noteId'] ?? ''),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/logs',
+                builder: (context, state) => const LogsScreen(),
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/settings',
+                builder: (context, state) => const SettingsScreen(),
+              ),
+            ],
+          ),
+        ],
+      ),
+      // deep link 配对入口：`qianxun://app/pair?…`。
+      //
+      // 为什么需要它：MIUI「USB调试（安全设置）」需插 SIM 才能开，无 SIM 时
+      // adb 无法注入触摸（INJECT_EVENTS 被拒），「添加电脑」弹层点不动。
+      // 深链走 Intent（锁屏/无触摸权限都能拉起），把配对链接直接交给
+      // performPairSubmit 分派链——与扫码/粘贴完全同一条逻辑。
+      //
+      // 两种参数形态（谁在谁接管）：
+      //   ?url=<完整配对链接>          通用：https://…/qx-pair?code=… 或 LAN qx-gate
+      //   ?server=<域名>&code=<码>     便捷：拼成 qianxun://pair?… 再分派
+      GoRoute(
+        path: '/pair',
+        parentNavigatorKey: _rootNavigatorKey,
+        builder: (context, state) {
+          final q = state.uri.queryParameters;
+          final url = (q['url'] ?? '').trim();
+          String raw;
+          if (url.isNotEmpty) {
+            raw = url;
+          } else {
+            final params = <String, String>{
+              'server': q['server'] ?? '',
+              'code': q['code'] ?? '',
+              if ((q['name'] ?? '').isNotEmpty) 'name': q['name']!,
+              if ((q['exp'] ?? '').isNotEmpty) 'exp': q['exp']!,
+            };
+            raw = Uri(scheme: 'qianxun', host: 'pair', queryParameters: params)
+                .toString();
           }
-          // ⚠️ 必须用 `push` 而不是 `go`：`go` 替换整条路由栈，从 DSH 页
-          // 按返回就没有可 pop 的页，Android 直接杀进程。`push` 保留栈。
-          context.push('/dsh/${Uri.encodeComponent(conn.id)}');
+          return _PairRoute(raw: raw);
         },
       ),
-      // ⚠️ DSH 两条路由**必须嵌套在 `/` 之下**（2026-11-05 返回键修复）。
-      //
-      // 之前它们是顶层路由：深链 `qianxun://app/dsh` 冷启动/恢复时，
-      // GoRouter 的栈只有 [/dsh] 一层（`/` 不在栈底）->
-      // `navigator.canPop()` = false -> decideBackAction 走 exit ->
-      // `maybePop()` 在根上是 no-op -> **顶栏返回与系统返回双双失效**
-      // （实测连点 6 次页面纹丝不动；web 历史已排除——探针实测
-      // history.length=1、零 pushState，WebView 层无辜）。
-      //
-      // 嵌套后，任何方式进入 DSH 页，栈都是 [/ -> /dsh/...]，
-      // 返回自然弹回设备列表。
-      routes: [
-        // deep link 入口：`qianxun://app/dsh` -> 打开最近用过那台电脑。
-        // 不是为了好看，是两个真实用途：手机锁屏时 adb 仍能拉起这一页
-        // （远程验证的唯一路径），以及桌面端做「在手机上打开这个会话」的链接。
-        GoRoute(
-          path: 'dsh',
-          builder: (context, state) => const _DshPickRoute(),
-        ),
-        GoRoute(
-          path: 'dsh/:connectionId',
-          builder: (context, state) => _DshRoute(
-              connectionId: state.pathParameters['connectionId'] ?? ''),
-        ),
-      ],
-    ),
-    // deep link 配对入口：`qianxun://app/pair?…`。
-    //
-    // 为什么需要它：MIUI「USB调试（安全设置）」需插 SIM 才能开，无 SIM 时
-    // adb 无法注入触摸（INJECT_EVENTS 被拒），「添加电脑」弹层点不动。
-    // 深链走 Intent（锁屏/无触摸权限都能拉起），把配对链接直接交给
-    // performPairSubmit 分派链——与扫码/粘贴完全同一条逻辑。
-    //
-    // 两种参数形态（谁在谁接管）：
-    //   ?url=<完整配对链接>          通用：https://…/qx-pair?code=… 或 LAN qx-gate
-    //   ?server=<域名>&code=<码>     便捷：拼成 qianxun://pair?… 再分派
-    GoRoute(
-      path: '/pair',
-      builder: (context, state) {
-        final q = state.uri.queryParameters;
-        final url = (q['url'] ?? '').trim();
-        String raw;
-        if (url.isNotEmpty) {
-          raw = url;
-        } else {
-          final params = <String, String>{
-            'server': q['server'] ?? '',
-            'code': q['code'] ?? '',
-            if ((q['name'] ?? '').isNotEmpty) 'name': q['name']!,
-            if ((q['exp'] ?? '').isNotEmpty) 'exp': q['exp']!,
-          };
-          raw = Uri(scheme: 'qianxun', host: 'pair', queryParameters: params)
-              .toString();
-        }
-        return _PairRoute(raw: raw);
-      },
-    ),
-    GoRoute(
-      path: '/logs',
-      builder: (context, state) => const LogsScreen(),
-    ),
-    // 笔记(R4):列表 + 编辑。编辑页嵌套在列表下——与 DSH 同理,
-    // 返回键弹回列表而不是退出 App。
-    GoRoute(
-      path: '/notes',
-      builder: (context, state) => const NotesScreen(),
-      routes: [
-        GoRoute(
-          path: 'edit/:noteId',
-          builder: (context, state) =>
-              NoteEditorPage(noteId: state.pathParameters['noteId'] ?? ''),
-        ),
-      ],
-    ),
-  ],
-);
+    ],
+  );
+}
+
+/// 底部导航壳（B2）：连接 / 笔记 / 日志 / 设置。
+///
+/// IndexedStack 保各 tab 状态（搜索词、滚动位置、输入中的文本）。
+/// 再点当前 tab 回到该 tab 的根页（常见移动端约定）。
+class _AppShell extends StatelessWidget {
+  const _AppShell({required this.navigationShell});
+
+  final StatefulNavigationShell navigationShell;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: navigationShell,
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: navigationShell.currentIndex,
+        onDestinationSelected: (index) {
+          HapticFeedback.selectionClick();
+          navigationShell.goBranch(
+            index,
+            initialLocation: index == navigationShell.currentIndex,
+          );
+        },
+        destinations: const [
+          NavigationDestination(
+            icon: Icon(Icons.devices_outlined),
+            selectedIcon: Icon(Icons.devices),
+            label: '连接',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.sticky_note_2_outlined),
+            selectedIcon: Icon(Icons.sticky_note_2),
+            label: '笔记',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.receipt_long_outlined),
+            selectedIcon: Icon(Icons.receipt_long),
+            label: '日志',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.settings_outlined),
+            selectedIcon: Icon(Icons.settings),
+            label: '设置',
+          ),
+        ],
+      ),
+    );
+  }
+}
 
 /// DSH 路由。
 ///
@@ -238,10 +356,12 @@ class _PairRouteState extends ConsumerState<_PairRoute> {
   }
 
   Future<void> _run() async {
+    final container = ProviderScope.containerOf(context, listen: false);
     final result = await performPairSubmit(
       ref.read(serverFleetProvider.notifier),
       ref.read(connectionsControllerProvider.notifier),
       widget.raw,
+      onServerChanged: () => resetNotesForServerChange(container),
     );
     if (!mounted) return;
     setState(() {
@@ -299,8 +419,56 @@ class _PairRouteState extends ConsumerState<_PairRoute> {
 }
 
 /// 应用根。
-class QxApp extends StatelessWidget {
+///
+/// B2：生命周期感知——回前台恢复轮询并立即刷新，退后台暂停轮询
+/// （省电省流量；fleet 与 notes 两路一致）。
+class QxApp extends ConsumerStatefulWidget {
   const QxApp({super.key});
+
+  @override
+  ConsumerState<QxApp> createState() => _QxAppState();
+}
+
+class _QxAppState extends ConsumerState<QxApp> with WidgetsBindingObserver {
+  late final GoRouter _router = buildAppRouter();
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.resumed:
+        // exists 守卫：控制器没被创建过就没有轮询可恢复，
+        // 别在生命周期回调里凭空实例化（那会触发读盘/迁移）。
+        if (ref.exists(serverFleetProvider)) {
+          ref.read(serverFleetProvider.notifier).resumePolling();
+        }
+        if (ref.exists(notesControllerProvider)) {
+          ref.read(notesControllerProvider.notifier).resumePolling();
+        }
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+        if (ref.exists(serverFleetProvider)) {
+          ref.read(serverFleetProvider.notifier).pausePolling();
+        }
+        if (ref.exists(notesControllerProvider)) {
+          ref.read(notesControllerProvider.notifier).pausePolling();
+        }
+      case AppLifecycleState.detached:
+        break;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -314,25 +482,12 @@ class QxApp extends StatelessWidget {
       themeMode: ThemeMode.dark,
       builder: (context, child) {
         // ⚠️ 方案 B 之后**不再**保活 `connectionRootProvider`。
+        // DSH 页面由 WebView 承载，审批由页面里的 `custom.js` 直接读
+        // `projections.userQuestions`（服务端数据），没有本地状态会丢。
         //
-        // 那是遥控器方案留下的：当时待答审批由 Flutter 侧的
-        // `interactionController` 管，所以必须全局保活（否则用户停在
-        // 任何界面审批都会消失，见 05 §0.1 的 P0）。
-        //
-        // 现在 DSH 页面由 WebView 承载，审批由页面里的 `custom.js` 直接
-        // 读 `projections.userQuestions` —— 那是**服务端数据**，不是
-        // Flutter 侧的本地状态，页面刷新就会重新拉。没有本地状态会丢，
-        // 也就没有保活的必要。
-        //
-        // 尊重系统的字号缩放。
-        //
-        // 上限 0.9–2.0（不是原来的 0.9–1.3）。04 裁决表明确：夹取是为了
-        // 让布局不溢出，**不是为了压住无障碍**；把上限卡在 1.3 等于告诉
-        // 「需要大字号的用户」这个 App 不为你服务。
-        //
-        // ⚠️ 注意：这只影响**壳**的 UI（设备列表、日志页、DSH 页的顶栏）。
-        // WebView 里的 DSH 页面由 `custom.css` 的 `font-size: 16px`
-        // 控制，那条是 iOS 缩放的硬底线，两者不冲突。
+        // 尊重系统的字号缩放，上限 0.9–2.0（04 裁决表：夹取是为了布局
+        // 不溢出，不是为了压住无障碍）。只影响壳 UI；WebView 里的 DSH
+        // 页面由 `custom.css` 的 `font-size: 16px` 控制，两者不冲突。
         final media = MediaQuery.of(context);
         final clamped = media.textScaler.clamp(
           minScaleFactor: 0.9,

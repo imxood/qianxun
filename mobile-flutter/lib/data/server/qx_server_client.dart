@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+
+import '../../core/app_info.dart';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
@@ -205,9 +207,9 @@ class QxServerClient {
 
   void dispose() => _client.close();
 
-  Map<String, String> get _headers => const {
+  Map<String, String> get _headers => {
         'Accept': 'application/json',
-        'User-Agent': 'QianxunMobile/0.3.2 (Flutter)',
+        'User-Agent': QxAppInfo.userAgent,
       };
 
   /// 拉舰队。`GET /api/fleet?token=<deviceToken>`。

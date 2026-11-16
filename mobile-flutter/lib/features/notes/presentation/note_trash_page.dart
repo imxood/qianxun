@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../../app/theme/qx_semantic.dart';
 import '../../../app/theme/qx_tokens.dart';
@@ -10,14 +11,9 @@ import '../../../shared/widgets/primitives.dart';
 import '../application/notes_controller.dart';
 
 /// 回收站:本地墓碑的恢复 / 彻底删除。
+/// 路由 `/notes/trash`（B2：GoRouter 注册，替换 Navigator.push）。
 class NoteTrashPage extends ConsumerWidget {
   const NoteTrashPage({super.key});
-
-  static Future<void> open(BuildContext context) {
-    return Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => const NoteTrashPage()),
-    );
-  }
 
   Future<void> _purge(BuildContext context, WidgetRef ref, NoteEntry note) async {
     final ok = await showConfirmDialog(
@@ -52,7 +48,9 @@ class NoteTrashPage extends ConsumerWidget {
                     title: '回收站是空的',
                     icon: Icons.delete_outline,
                     action: FilledButton(
-                      onPressed: () => Navigator.of(context).pop(),
+                      onPressed: () => context.canPop()
+                          ? context.pop()
+                          : context.go('/notes'),
                       child: const Text('返回笔记'),
                     ),
                   )

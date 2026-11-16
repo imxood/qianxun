@@ -2,12 +2,15 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:qianxun_mobile/app/theme/qx_theme.dart';
 import 'package:qianxun_mobile/data/notes/notes_store.dart';
 import 'package:qianxun_mobile/features/notes/application/notes_controller.dart';
+import 'package:qianxun_mobile/features/notes/presentation/note_conflict_page.dart';
 import 'package:qianxun_mobile/features/notes/presentation/note_editor_page.dart';
+import 'package:qianxun_mobile/features/notes/presentation/note_trash_page.dart';
 import 'package:qianxun_mobile/features/notes/presentation/notes_screen.dart';
 import 'package:qianxun_mobile/features/server/application/server_fleet_controller.dart'
     show serverStoreProvider;
@@ -34,6 +37,8 @@ class _StubNotesController extends NotesController {
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    // B2:真 QxServerStore 走 secure 通道,FakeAsync 下必须 mock(同 markdown)。
+    FlutterSecureStorage.setMockInitialValues({});
   });
 
   Future<NotesStore> seedStore(Map<String, NoteEntry> entries) async {
@@ -85,6 +90,20 @@ void main() {
               path: 'edit/:noteId',
               builder: (_, state) =>
                   NoteEditorPage(noteId: state.pathParameters['noteId']!),
+            ),
+            // B2：回收站/冲突改 GoRouter 路由（原 Navigator.push）。
+            GoRoute(
+              path: 'trash',
+              builder: (_, __) => const NoteTrashPage(),
+            ),
+            GoRoute(
+              path: 'conflicts',
+              builder: (_, __) => const NoteConflictListPage(),
+            ),
+            GoRoute(
+              path: 'conflict/:noteId',
+              builder: (_, state) => NoteConflictMergePage(
+                  noteId: state.pathParameters['noteId']!),
             ),
           ],
         ),

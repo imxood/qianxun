@@ -41,3 +41,5 @@ __pycache__/
 # 截图（本会话生成，用于讨论，不进仓库）
 *.png
 !assets/**/*.png
+# 启动图标是产品资产，必须入库（上面 *.png 会误伤）
+!android/app/src/main/res/mipmap-*/ic_launcher.png

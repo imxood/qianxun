@@ -2,7 +2,6 @@ import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 
 import '../../../app/theme/qx_tokens.dart';
 import '../../../app/theme/qx_type.dart';
@@ -14,6 +13,7 @@ import '../../../data/server/qx_server_client.dart' show FleetDevice;
 import '../../../data/store/connection_store.dart';
 import '../../../shared/widgets/confirm_dialog.dart';
 import '../../../shared/widgets/primitives.dart';
+import '../../notes/application/notes_controller.dart';
 import '../../server/application/server_fleet_controller.dart';
 import '../../server/presentation/pair_scan_sheet.dart';
 import '../../server/presentation/qr_image_decode.dart';
@@ -166,24 +166,7 @@ class _Header extends StatelessWidget {
               ],
             ),
           ),
-          _IconAction(
-            icon: Icons.sticky_note_2_outlined,
-            tooltip: '笔记',
-            onPressed: () {
-              HapticFeedback.selectionClick();
-              context.push('/notes');
-            },
-          ),
-          const SizedBox(width: QxSpace.s),
-          _IconAction(
-            icon: Icons.receipt_long_outlined,
-            tooltip: '运行日志',
-            onPressed: () {
-              HapticFeedback.selectionClick();
-              context.push('/logs');
-            },
-          ),
-          const SizedBox(width: QxSpace.s),
+          // 笔记/日志已移入底部导航（B2），头部只留添加入口。
           _IconAction(
             icon: Icons.add,
             tooltip: '添加电脑',
@@ -757,6 +740,22 @@ Future<void> _showServerMenu(BuildContext context, WidgetRef ref) {
             },
           ),
           _SheetAction(
+            label: '设备改名',
+            icon: Icons.drive_file_rename_outline,
+            onTap: () async {
+              Navigator.pop(sheetContext);
+              if (!context.mounted) return;
+              final name = await promptText(
+                context,
+                title: '设备改名',
+                initial: config?.deviceName ?? '',
+                hint: '本机在服务器上的名字',
+              );
+              if (name == null || !context.mounted) return;
+              await fleetController.renameDevice(name);
+            },
+          ),
+          _SheetAction(
             label: '移除此服务器',
             icon: Icons.cloud_off_outlined,
             destructive: true,
@@ -771,7 +770,7 @@ Future<void> _showServerMenu(BuildContext context, WidgetRef ref) {
                 destructive: true,
               );
               if (!ok || !context.mounted) return;
-              await _clearServerAndNotify(context, fleetController);
+              await clearServerAndNotify(context, ref);
             },
           ),
           const SizedBox(height: QxSpace.s),
@@ -781,14 +780,48 @@ Future<void> _showServerMenu(BuildContext context, WidgetRef ref) {
   );
 }
 
-Future<void> _clearServerAndNotify(
-  BuildContext context,
-  ServerFleetController controller,
-) async {
-  await controller.clearServer();
+/// 移除服务器记录 + 笔记解绑 + 提示（连接页与设置页共用，B2）。
+Future<void> clearServerAndNotify(BuildContext context, WidgetRef ref) async {
+  final container = ProviderScope.containerOf(context, listen: false);
+  await ref.read(serverFleetProvider.notifier).clearServer();
+  await resetNotesForServerChange(container);
   if (!context.mounted) return;
   ScaffoldMessenger.of(context).showSnackBar(
     const SnackBar(content: Text('已移除服务器记录（服务器侧注册不受影响）。')),
+  );
+}
+
+/// 单行文本输入弹框（改名用）。取消返回 null。
+Future<String?> promptText(
+  BuildContext context, {
+  required String title,
+  String initial = '',
+  String hint = '',
+}) {
+  final controller = TextEditingController(text: initial);
+  return showDialog<String>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: Text(title),
+      content: TextField(
+        controller: controller,
+        autofocus: true,
+        maxLength: 30,
+        style: QxType.body,
+        decoration: InputDecoration(hintText: hint),
+        onSubmitted: (v) => Navigator.pop(dialogContext, v.trim()),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(dialogContext, controller.text.trim()),
+          child: const Text('保存'),
+        ),
+      ],
+    ),
   );
 }
 
@@ -811,11 +844,17 @@ Future<void> showAddConnectionSheet(BuildContext context, WidgetRef ref) {
 Future<void> scanAndPair(
   BuildContext context,
   ServerFleetController fleet,
-  ConnectionsController connections,
-) async {
+  ConnectionsController connections, {
+  Future<void> Function()? onServerChanged,
+}) async {
   final raw = await showQrPairScanSheet(context);
   if (raw == null || raw.trim().isEmpty) return;
-  final result = await performPairSubmit(fleet, connections, raw);
+  final result = await performPairSubmit(
+    fleet,
+    connections,
+    raw,
+    onServerChanged: onServerChanged,
+  );
   if (!context.mounted) return;
   ScaffoldMessenger.of(context).showSnackBar(
     SnackBar(
@@ -826,11 +865,15 @@ Future<void> scanAndPair(
 
 /// 配对输入分派核心（纯控制器操作，可测）。返回 [OpResult]
 /// （ok 带成功文案 / fail 带原因）。
+///
+/// [onServerChanged]：服务器**换绑**（配到另一台服务器）成功后回调，
+/// 调用方用来让笔记解绑重拉（B2）。同服务器重复配对不触发。
 Future<OpResult> performPairSubmit(
   ServerFleetController fleet,
   ConnectionsController connections,
   String raw, {
   String manualName = '',
+  Future<void> Function()? onServerChanged,
 }) async {
   final text = raw.trim();
   if (text.isEmpty) {
@@ -839,7 +882,14 @@ Future<OpResult> performPairSubmit(
   // 1) 服务器配对码（qianxun://pair… 或 https://…/qx-pair?code=…）。
   final serverCode = tryParsePairCode(text);
   if (serverCode != null) {
-    return fleet.pairWithCode(serverCode);
+    final oldServer = fleet.snapshot.config?.server;
+    final result = await fleet.pairWithCode(serverCode);
+    if (result.isOk &&
+        onServerChanged != null &&
+        fleet.snapshot.config?.server != oldServer) {
+      await onServerChanged();
+    }
+    return result;
   }
   // 2) LAN 网关配对链接（http://…/qx-gate?code=…，原有形态）。
   if (PairUrl.tryParse(text) != null) {
@@ -857,12 +907,14 @@ Future<OpResult> submitPairInput(
   WidgetRef ref,
   String raw, {
   String manualName = '',
+  Future<void> Function()? onServerChanged,
 }) {
   return performPairSubmit(
     ref.read(serverFleetProvider.notifier),
     ref.read(connectionsControllerProvider.notifier),
     raw,
     manualName: manualName,
+    onServerChanged: onServerChanged,
   );
 }
 
@@ -897,8 +949,14 @@ class _AddConnectionSheetState extends ConsumerState<_AddConnectionSheet> {
       _busy = true;
       _error = null;
     });
-    final result =
-        await submitPairInput(ref, _url.text, manualName: _name.text);
+    // container 在 pop 后仍有效（WidgetRef 会卸载，见 scanAndPair 注释）。
+    final container = ProviderScope.containerOf(context, listen: false);
+    final result = await submitPairInput(
+      ref,
+      _url.text,
+      manualName: _name.text,
+      onServerChanged: () => resetNotesForServerChange(container),
+    );
     if (!mounted) return;
     setState(() {
       _busy = false;
@@ -922,6 +980,7 @@ class _AddConnectionSheetState extends ConsumerState<_AddConnectionSheet> {
     // 这个 State 的 WidgetRef 已卸载，再 read 会抛。
     final fleet = ref.read(serverFleetProvider.notifier);
     final connections = ref.read(connectionsControllerProvider.notifier);
+    final container = ProviderScope.containerOf(context, listen: false);
     final picked = await decodeQrFromImage();
     if (!mounted) return;
     if (picked.cancelled) {
@@ -936,7 +995,12 @@ class _AddConnectionSheetState extends ConsumerState<_AddConnectionSheet> {
       });
       return;
     }
-    final result = await performPairSubmit(fleet, connections, picked.raw!);
+    final result = await performPairSubmit(
+      fleet,
+      connections,
+      picked.raw!,
+      onServerChanged: () => resetNotesForServerChange(container),
+    );
     if (!mounted) return;
     if (result.isOk) {
       Navigator.pop(context);
@@ -985,8 +1049,16 @@ class _AddConnectionSheetState extends ConsumerState<_AddConnectionSheet> {
                         final fleet = ref.read(serverFleetProvider.notifier);
                         final connections =
                             ref.read(connectionsControllerProvider.notifier);
+                        final container =
+                            ProviderScope.containerOf(context, listen: false);
                         Navigator.pop(context);
-                        await scanAndPair(context, fleet, connections);
+                        await scanAndPair(
+                          context,
+                          fleet,
+                          connections,
+                          onServerChanged: () =>
+                              resetNotesForServerChange(container),
+                        );
                       },
                 icon: const Icon(Icons.qr_code_scanner, size: 20),
                 label: const Text('扫描二维码'),
@@ -1070,34 +1142,15 @@ Future<void> _promptRename(
   BuildContext context,
   ConnectionsController connections,
   Connection conn,
-) {
-  final field = TextEditingController(text: conn.name);
-  return showDialog<void>(
-    context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: const Text('重命名'),
-      content: TextField(
-        controller: field,
-        autofocus: true,
-        maxLength: 30,
-        style: QxType.body,
-        decoration: const InputDecoration(hintText: '名称'),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(dialogContext),
-          child: const Text('取消'),
-        ),
-        TextButton(
-          onPressed: () {
-            connections.rename(conn.id, field.text);
-            Navigator.pop(dialogContext);
-          },
-          child: const Text('保存'),
-        ),
-      ],
-    ),
+) async {
+  final name = await promptText(
+    context,
+    title: '重命名',
+    initial: conn.name,
+    hint: '名称',
   );
+  if (name == null || name.isEmpty) return;
+  connections.rename(conn.id, name);
 }
 
 Future<void> _promptUpdateUrl(
