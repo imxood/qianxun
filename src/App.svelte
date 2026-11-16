@@ -17,7 +17,9 @@
   import NotesPage from './features/notes/NotesPage.svelte';
   import GamesPage from './features/games/GamesPage.svelte';
   import PluginsPage from './features/plugins/PluginsPage.svelte';
+  import DiagnosticsPage from './features/diagnostics/DiagnosticsPage.svelte';
   import SettingsPage from './features/settings/SettingsPage.svelte';
+  import CommandPalette from './components/CommandPalette.svelte';
   import type { PageId } from './stores/nav.svelte';
   import type { StandaloneClosedEvent } from './lib/ipc/contract';
   import { nav } from './stores/nav.svelte';
@@ -159,6 +161,11 @@
           <PluginsPage />
         </div>
       {/if}
+      {#if nav.visited.diagnostics}
+        <div class="absolute inset-0 overflow-y-auto p-6 {show('diagnostics')}">
+          <DiagnosticsPage />
+        </div>
+      {/if}
       {#if nav.visited.settings}
         <div class="absolute inset-0 overflow-y-auto p-6 {show('settings')}">
           <SettingsPage />
@@ -169,4 +176,5 @@
   <StatusBar />
   <ContextMenuLayer />
   <ToastLayer />
+  <CommandPalette />
 </div>

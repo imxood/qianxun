@@ -12,6 +12,7 @@
 export const IPC_COMMANDS = [
   'app_meta',
   'app_restart',
+  'app_diagnostics',
   'app_toggle_devtools',
   'system_theme',
   'settings_get',
@@ -43,6 +44,7 @@ export const IPC_COMMANDS = [
   'search_cancel',
   'search_wait_ready',
   'search_list_drives',
+  'search_read_file',
   'shots_capture',
   'shots_start',
   'shots_window_at',
@@ -152,6 +154,21 @@ export interface AppMetaResult {
   identifier: string;
   /** 运行平台：'windows' | 'linux' | 'macos'。前端据此决定是否自绘标题栏。 */
   platform: string;
+}
+
+/** app_diagnostics：诊断页基础事实（B3 任务 4）。 */
+export interface AppDiagnostics {
+  name: string;
+  version: string;
+  identifier: string;
+  platform: string;
+  /** 构建 commit 短 sha；取不到为 'unknown'。 */
+  commit: string;
+  dataDir: string;
+  logPath: string;
+  logTail: string[];
+  /** 实例凭据是否已加密落盘（B3 任务 6）。 */
+  credentialEncrypted: boolean;
 }
 
 /**
@@ -759,6 +776,17 @@ export interface FilesPage {
   totalFiles: number;
 }
 
+/** search_read_file：搜索页预览窗格（B3 任务 2）。content/dataUrl 按 kind 互斥。 */
+export interface FilePreview {
+  kind: 'text' | 'markdown' | 'image' | 'binary';
+  content: string | null;
+  dataUrl: string | null;
+  size: number;
+  mtime: number;
+  /** 字节截断（超 256KB）或行截断（超 200 行）。 */
+  truncated: boolean;
+}
+
 /**
  * 文件名搜索严格度（汇总 §03 「plain/regex 文件名模式降级为打磨项」反转）：
  * - `fuzzy`：默认，neo_frizbee 字符序列打分（容错最强，可能误中）
@@ -1086,6 +1114,10 @@ export interface ServerSettings {
   url: string;
   instanceId: string;
   instanceToken: string;
+  /** 凭据密文槽（B3 任务 6，`dpapi:v1:<base64>`）；null = 未加密。
+   * settings_get 返回内存态（instanceToken 恒为明文供服务消费）；
+   * 磁盘只留本槽。前端「已加密」标识据本字段是否非空判断。 */
+  instanceTokenEnc: string | null;
 }
 
 // ---------------------------------------------------------------------------

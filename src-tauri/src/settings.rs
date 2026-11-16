@@ -639,7 +639,14 @@ pub fn load(app: &AppHandle) -> Result<Settings> {
     let path = paths::settings_path(app)?;
     match std::fs::read_to_string(&path) {
         Ok(text) => match parse(&text) {
-            Ok(settings) => Ok(settings),
+            Ok(mut settings) => {
+                // B3 凭据加密：先记录磁盘上是否有明文槽（迁移判据要在
+                // hydrate 改写内存之前取），再解密回内存，最后两阶段迁移。
+                let disk_plaintext = !settings.server.instance_token.is_empty();
+                hydrate_server_token(&mut settings);
+                migrate_server_token_file(&path, &mut settings, disk_plaintext)?;
+                Ok(settings)
+            }
             Err(error) => {
                 logging::log("warn", &format!("设置文件损坏，回退默认值：{error}"));
                 let backup = path.with_extension("json.corrupt");
@@ -715,9 +722,78 @@ fn migrate(mut settings: Settings) -> Settings {
 }
 
 pub fn save(path: &Path, settings: &Settings) -> Result<()> {
+    write_settings(path, &disk_projection(settings))
+}
+
+/// 原样落盘（不做凭据投影）：迁移两阶段需要精确控制两个槽的形态。
+fn write_settings(path: &Path, settings: &Settings) -> Result<()> {
     let text = serde_json::to_string_pretty(settings)
         .map_err(|error| Error::SettingsWrite(error.to_string()))?;
     atomic::write(path, text.as_bytes()).map_err(|error| Error::SettingsWrite(error.to_string()))
+}
+
+/// 磁盘投影（B3 凭据加密）：内存里的明文凭据落盘时只留密文槽。
+/// - 明文非空且无密文槽 → 尝试加密；失败（非 Windows / DPAPI 不可用）
+///   维持明文落盘——不阻断设置保存，提示由 load 迁移路径给出。
+/// - 明文非空且已有密文槽 → 沿用现槽（避免每次保存重加密抖动文件）。
+/// - 明文为空 → 密文槽原样保留（解密失败不能把密文槽也丢了）。
+fn disk_projection(settings: &Settings) -> Settings {
+    let mut disk = settings.clone();
+    if !disk.server.instance_token.is_empty() {
+        if disk.server.instance_token_enc.is_none() {
+            disk.server.instance_token_enc = crate::cred::encrypt(&disk.server.instance_token);
+        }
+        if disk.server.instance_token_enc.is_some() {
+            disk.server.instance_token.clear();
+        }
+    }
+    disk
+}
+
+/// 把密文槽解回内存明文（enc 槽保留在内存，供投影沿用）。
+/// 解密失败：明文槽若还在（迁移中间态）则沿用，否则置空等待重新配置。
+fn hydrate_server_token(settings: &mut Settings) {
+    let Some(enc) = settings.server.instance_token_enc.clone() else {
+        return;
+    };
+    match crate::cred::decrypt(&enc) {
+        Some(plain) => settings.server.instance_token = plain,
+        None => logging::log(
+            "warn",
+            "实例凭据解密失败（DPAPI 主密钥不可用或已换机）：请在远程页重新填写凭据",
+        ),
+    }
+}
+
+/// 明文 → 密文的两阶段幂等迁移（B3）：
+/// ① 写密文槽（与明文共存）→ fsync；② 去明文槽 → fsync。
+/// 崩溃在中间态 = 双槽共存，下次 load 优先密文并重跑收敛。
+/// 磁盘无明文槽 → no-op（幂等）；加密不可用 → 维持明文并提示，不阻断。
+fn migrate_server_token_file(
+    path: &Path,
+    settings: &mut Settings,
+    disk_plaintext: bool,
+) -> Result<()> {
+    if !disk_plaintext {
+        return Ok(());
+    }
+    let Some(enc) = crate::cred::encrypt(&settings.server.instance_token) else {
+        logging::log(
+            "warn",
+            "凭据加密不可用（DPAPI）：instanceToken 暂以明文保存",
+        );
+        return Ok(());
+    };
+    // 阶段一：密文槽就位（明文仍在，崩溃不丢凭据）。atomic::write 自带 fsync。
+    let mut phase = settings.clone();
+    phase.server.instance_token_enc = Some(enc.clone());
+    write_settings(path, &phase)?;
+    // 阶段二：删明文槽。
+    phase.server.instance_token.clear();
+    write_settings(path, &phase)?;
+    settings.server.instance_token_enc = Some(enc);
+    logging::log("info", "实例凭据已加密落盘（DPAPI）");
+    Ok(())
 }
 
 /// 就地更新设置并落盘（08 设计：插件清单由后端命令在安装/卸载成功后维护）。
@@ -1078,5 +1154,126 @@ mod tests {
     #[test]
     fn 默认截屏热键不与微信冲突() {
         assert_eq!(HotkeysSettings::default().screenshot, "Ctrl+Shift+A");
+    }
+
+    // ---- B3：实例凭据加密（instanceTokenEnc 槽 + 两阶段幂等迁移）----
+
+    fn cred_scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "qx-settings-cred-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn 凭据密文槽兼容旧文件且不升版本() {
+        // 旧文件（只有明文槽）照常解析，enc 缺省 None。
+        let legacy = parse(
+            r#"{"server": {"url": "wss://r.example.com", "instanceId": "i1", "instanceToken": "t"}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.server.instance_token, "t");
+        assert_eq!(legacy.server.instance_token_enc, None);
+        assert_eq!(legacy.schema_version, SCHEMA_VERSION);
+        // 新文件（密文槽）同样不升版本。
+        let modern = parse(
+            r#"{"server": {"instanceToken": "", "instanceTokenEnc": "dpapi:v1:AAAA"}}"#,
+        )
+        .unwrap();
+        assert_eq!(modern.server.instance_token_enc.as_deref(), Some("dpapi:v1:AAAA"));
+        assert_eq!(modern.schema_version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn 磁盘投影_已有密文不重加密且清明文() {
+        let mut settings = Settings::default();
+        settings.server.instance_token = "t".into();
+        settings.server.instance_token_enc = Some("dpapi:v1:existing".into());
+        let disk = disk_projection(&settings);
+        assert_eq!(disk.server.instance_token, "");
+        assert_eq!(
+            disk.server.instance_token_enc.as_deref(),
+            Some("dpapi:v1:existing"),
+            "已有密文槽沿用，不每次保存重加密"
+        );
+    }
+
+    #[test]
+    fn 磁盘投影_明文为空保留密文槽() {
+        // 解密失败（换机）后内存明文为空：落盘不得把密文槽也丢了。
+        let mut settings = Settings::default();
+        settings.server.instance_token_enc = Some("dpapi:v1:keep".into());
+        let disk = disk_projection(&settings);
+        assert_eq!(disk.server.instance_token_enc.as_deref(), Some("dpapi:v1:keep"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn 磁盘投影_明文加密后只留密文槽() {
+        let mut settings = Settings::default();
+        settings.server.instance_token = "secret-token".into();
+        let disk = disk_projection(&settings);
+        assert_eq!(disk.server.instance_token, "");
+        let enc = disk.server.instance_token_enc.expect("DPAPI 应可用");
+        assert!(enc.starts_with("dpapi:v1:"));
+        assert_eq!(crate::cred::decrypt(&enc).as_deref(), Some("secret-token"));
+        // 内存态不受投影影响（在线服务仍用明文）。
+        assert_eq!(settings.server.instance_token, "secret-token");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn 凭据迁移幂等_两阶段后重跑no_op() {
+        let dir = cred_scratch("migrate");
+        let path = dir.join("settings.json");
+        // 旧版明文落盘形态。
+        let legacy = r#"{"schemaVersion": 1, "server": {"url": "wss://r.example.com", "instanceId": "i1", "instanceToken": "secret-token"}}"#;
+        std::fs::write(&path, legacy).unwrap();
+
+        // 首轮：parse → hydrate → 两阶段迁移。
+        let mut settings = parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let disk_plaintext = !settings.server.instance_token.is_empty();
+        hydrate_server_token(&mut settings);
+        migrate_server_token_file(&path, &mut settings, disk_plaintext).unwrap();
+        let after_first = std::fs::read_to_string(&path).unwrap();
+        let on_disk = parse(&after_first).unwrap();
+        assert_eq!(on_disk.server.instance_token, "", "磁盘明文槽必须清空");
+        let enc = on_disk.server.instance_token_enc.expect("密文槽必须就位");
+        assert_eq!(crate::cred::decrypt(&enc).as_deref(), Some("secret-token"));
+        // 内存态仍是明文（服务消费不受影响）。
+        assert_eq!(settings.server.instance_token, "secret-token");
+
+        // 二轮（模拟重启 load）：磁盘无明文 → no-op，文件字节不变。
+        let mut again = parse(&after_first).unwrap();
+        let disk_plaintext_again = !again.server.instance_token.is_empty();
+        assert!(!disk_plaintext_again);
+        hydrate_server_token(&mut again);
+        migrate_server_token_file(&path, &mut again, disk_plaintext_again).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            after_first,
+            "幂等：二轮迁移不得改写文件"
+        );
+        assert_eq!(again.server.instance_token, "secret-token");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn 凭据迁移_加密不可用维持明文不阻断() {
+        let dir = cred_scratch("plain-fallback");
+        let path = dir.join("settings.json");
+        let legacy = r#"{"server": {"instanceToken": "secret-token"}}"#;
+        std::fs::write(&path, legacy).unwrap();
+        let mut settings = parse(legacy).unwrap();
+        migrate_server_token_file(&path, &mut settings, true).unwrap();
+        // 非 Windows 无 DPAPI：文件原样（明文保留），不报错。
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        assert_eq!(settings.server.instance_token, "secret-token");
+        assert_eq!(settings.server.instance_token_enc, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

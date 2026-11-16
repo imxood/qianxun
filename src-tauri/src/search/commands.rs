@@ -64,6 +64,21 @@ pub struct FilesPage {
     pub total_files: usize,
 }
 
+/// 文件预览（B3 任务 2）：文本前 200 行 / markdown 源文 / 图片 dataURL /
+/// 二进制只给元数据。content 与 dataUrl 互斥，按 kind 取用。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilePreview {
+    /// text | markdown | image | binary。
+    pub kind: String,
+    pub content: Option<String>,
+    pub data_url: Option<String>,
+    pub size: u64,
+    pub mtime: i64,
+    /// 字节截断（超读取上限）或行截断（超 200 行）。
+    pub truncated: bool,
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct GrepHit {
@@ -790,6 +805,151 @@ fn normalize_root(root: &Path) -> Result<PathBuf> {
         .map_err(|cause| Error::Search(format!("无法解析路径 {}: {cause}", root.display())))
 }
 
+// ---------------------------------------------------------------------------
+// 文件预览（B3 任务 2：搜索页右窗格）
+// ---------------------------------------------------------------------------
+
+/// 文本读取上限：超出截断（truncated=true），避免大文件拖垮 IPC。
+const PREVIEW_TEXT_BYTES: u64 = 256 * 1024;
+/// 文本预览行数上限（pc-ux §4：前 200 行）。
+const PREVIEW_TEXT_LINES: usize = 200;
+/// 图片 dataURL 上限：超过不给预览（前端显示元数据 + 打开按钮）。
+const PREVIEW_IMAGE_MAX: u64 = 8 * 1024 * 1024;
+
+/// 读取搜索根内文件做预览。path 为相对根路径（FileHit.path）或绝对路径；
+/// 安全边界：canonicalize 后必须仍在当前搜索根内（防 symlink/.. 逃逸）。
+#[tauri::command]
+pub fn search_read_file(path: String, state: State<'_, crate::AppState>) -> Result<FilePreview> {
+    let root = state
+        .search
+        .root()
+        .ok_or_else(|| Error::Search("未选择搜索根目录".into()))?;
+    preview_for(Path::new(&path), &root)
+}
+
+fn preview_for(path: &Path, root: &Path) -> Result<FilePreview> {
+    let root = root
+        .canonicalize()
+        .map_err(|cause| Error::Search(format!("无法解析搜索根 {}: {cause}", root.display())))?;
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let full = joined.canonicalize().map_err(|cause| {
+        Error::Search(format!("无法打开文件 {}: {cause}", joined.display()))
+    })?;
+    if !full.starts_with(&root) {
+        return Err(Error::Search("文件不在当前搜索根内".into()));
+    }
+    let meta = std::fs::metadata(&full)
+        .map_err(|cause| Error::Search(format!("读取文件信息失败：{cause}")))?;
+    let size = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let ext = full
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    if let Some(mime) = image_mime(&ext) {
+        if size > PREVIEW_IMAGE_MAX {
+            return Ok(FilePreview {
+                kind: "binary".into(),
+                content: None,
+                data_url: None,
+                size,
+                mtime,
+                truncated: true,
+            });
+        }
+        let bytes = std::fs::read(&full)
+            .map_err(|cause| Error::Search(format!("读取文件失败：{cause}")))?;
+        use base64::Engine as _;
+        let data_url = format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        );
+        return Ok(FilePreview {
+            kind: "image".into(),
+            content: None,
+            data_url: Some(data_url),
+            size,
+            mtime,
+            truncated: false,
+        });
+    }
+
+    // 文本路径：读 cap+1 字节判断是否截断。
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&full)
+        .map_err(|cause| Error::Search(format!("读取文件失败：{cause}")))?
+        .take(PREVIEW_TEXT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|cause| Error::Search(format!("读取文件失败：{cause}")))?;
+    let byte_truncated = bytes.len() as u64 > PREVIEW_TEXT_BYTES;
+    bytes.truncate(PREVIEW_TEXT_BYTES as usize);
+    if bytes.contains(&0) {
+        return Ok(FilePreview {
+            kind: "binary".into(),
+            content: None,
+            data_url: None,
+            size,
+            mtime,
+            truncated: byte_truncated,
+        });
+    }
+    // 截断可能落在多字节字符中间：回退到最后一个完整 UTF-8 边界。
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => {
+            let valid = error.utf8_error().valid_up_to();
+            String::from_utf8(error.into_bytes()[..valid].to_vec()).unwrap_or_default()
+        }
+    };
+    let kind = if ext == "md" || ext == "markdown" {
+        "markdown"
+    } else {
+        "text"
+    };
+    let (content, line_truncated) = first_lines(&text, PREVIEW_TEXT_LINES);
+    Ok(FilePreview {
+        kind: kind.into(),
+        content: Some(content),
+        data_url: None,
+        size,
+        mtime,
+        truncated: byte_truncated || line_truncated,
+    })
+}
+
+/// 图片扩展名 → MIME（svg 走 <img> 渲染，脚本不执行）。
+fn image_mime(ext: &str) -> Option<&'static str> {
+    match ext {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        "ico" => Some("image/x-icon"),
+        "bmp" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+/// 取前 n 行；返回 (内容, 是否发生行截断)。
+fn first_lines(text: &str, n: usize) -> (String, bool) {
+    let mut lines = text.lines();
+    let head: Vec<&str> = lines.by_ref().take(n).collect();
+    let truncated = lines.next().is_some();
+    (head.join("\n"), truncated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1147,5 +1307,105 @@ mod tests {
             started.elapsed()
         );
         assert!(files > 0, "盘符根扫描 60s 内应开始收录文件");
+    }
+
+    // ---- B3：文件预览（search_read_file 的纯函数内核）----
+
+    fn preview_scratch(tag: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("qx-preview-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn 预览_文本前200行截断() {
+        let root = preview_scratch("lines");
+        let body: String = (1..=250).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(root.join("a.txt"), &body).unwrap();
+        let preview = preview_for(Path::new("a.txt"), &root).unwrap();
+        assert_eq!(preview.kind, "text");
+        assert!(preview.truncated);
+        let content = preview.content.unwrap();
+        assert_eq!(content.lines().count(), 200);
+        assert!(content.starts_with("line 1\n"));
+        assert!(content.ends_with("line 200"));
+        assert!(preview.size > 0 && preview.mtime > 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn 预览_markdown与短文本不截断() {
+        let root = preview_scratch("md");
+        std::fs::write(root.join("note.md"), "# 标题\n\n正文").unwrap();
+        let preview = preview_for(Path::new("note.md"), &root).unwrap();
+        assert_eq!(preview.kind, "markdown");
+        assert!(!preview.truncated);
+        assert_eq!(preview.content.as_deref(), Some("# 标题\n\n正文"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn 预览_图片给dataurl() {
+        let root = preview_scratch("img");
+        // 内容不必是合法 PNG：预览只负责 base64 搬运，解码在 <img>。
+        std::fs::write(root.join("p.png"), [0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
+        let preview = preview_for(Path::new("p.png"), &root).unwrap();
+        assert_eq!(preview.kind, "image");
+        assert!(preview
+            .data_url
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert!(preview.content.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn 预览_含零字节判二进制() {
+        let root = preview_scratch("bin");
+        std::fs::write(root.join("x.dat"), [b'a', 0, b'b']).unwrap();
+        let preview = preview_for(Path::new("x.dat"), &root).unwrap();
+        assert_eq!(preview.kind, "binary");
+        assert!(preview.content.is_none() && preview.data_url.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn 预览_字节上限截断且utf8边界回退() {
+        let root = preview_scratch("cap");
+        // 超上限的中文文本：截断点大概率落在多字节字符中间。
+        let body = "千寻".repeat((PREVIEW_TEXT_BYTES as usize / 6) + 100);
+        std::fs::write(root.join("big.txt"), &body).unwrap();
+        let preview = preview_for(Path::new("big.txt"), &root).unwrap();
+        assert_eq!(preview.kind, "text");
+        assert!(preview.truncated);
+        let content = preview.content.unwrap();
+        assert!(content.len() as u64 <= PREVIEW_TEXT_BYTES);
+        assert!(content.chars().all(|c| c == '千' || c == '寻'));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn 预览_越界与缺失拒绝() {
+        let parent = preview_scratch("guard");
+        let root = parent.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(parent.join("outside.txt"), "secret").unwrap();
+        // 绝对路径指向根外：canonicalize 成功但 starts_with 护栏拒绝。
+        let err = preview_for(&parent.join("outside.txt"), &root);
+        assert!(err.is_err(), "根外文件应拒绝");
+        // .. 逃逸同样拒绝。
+        assert!(preview_for(Path::new("../outside.txt"), &root).is_err());
+        // 缺失文件报错而非 panic。
+        assert!(preview_for(Path::new("ghost.txt"), &root).is_err());
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn 预览_first_lines边界() {
+        assert_eq!(first_lines("", 200), (String::new(), false));
+        assert_eq!(first_lines("a\nb", 2), ("a\nb".to_string(), false));
+        assert_eq!(first_lines("a\nb\nc", 2), ("a\nb".to_string(), true));
     }
 }

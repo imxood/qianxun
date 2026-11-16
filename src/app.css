@@ -63,6 +63,35 @@
     'JetBrains Mono', 'Cascadia Mono', Consolas, 'Sarasa Mono SC', ui-monospace, monospace;
 }
 
+/* 尺度 token（B3 任务 5：notes/tokens.css 提升为全局 @theme）。
+   additive 命名空间 qx-*：p-qx-3 / rounded-qx-md / text-qx-sm /
+   shadow-qx-1 等 utility 直接可用；不动 Tailwind 默认 scale。
+   static：无论 utility 是否用到都发射到 :root——notes/tokens.css 的
+   旧名别名（var(--spacing-qx-*)）在 Tailwind 扫描范围外，靠它兜底。 */
+@theme static {
+  --spacing-qx-1: 4px;
+  --spacing-qx-2: 8px;
+  --spacing-qx-3: 12px;
+  --spacing-qx-4: 16px;
+  --spacing-qx-5: 20px;
+  --spacing-qx-6: 24px;
+  --spacing-qx-8: 32px;
+  --radius-qx-sm: 4px;
+  --radius-qx-md: 8px;
+  --radius-qx-lg: 12px;
+  --radius-qx-full: 9999px;
+  --text-qx-xs: 11px;
+  --text-qx-xs--line-height: 16px;
+  --text-qx-sm: 12px;
+  --text-qx-sm--line-height: 18px;
+  --text-qx-base: 14px;
+  --text-qx-base--line-height: 22px;
+  --text-qx-lg: 16px;
+  --text-qx-lg--line-height: 24px;
+  --shadow-qx-1: 0 1px 2px rgb(0 0 0 / 0.08);
+  --shadow-qx-2: 0 4px 12px rgb(0 0 0 / 0.12);
+}
+
 html,
 body {
   height: 100%;

@@ -1,8 +1,10 @@
 <script lang="ts">
   /**
-   * 远程页（一级入口，设计 §5.2）：启用开关 / 网卡（EasyTier ⚡ 置顶）/
-   * 端口 / 状态行 / 配对（二维码 + 复制链接）/ 设备列表（删除需确认）/
-   * 自检（本机带 token 走 /qx-gate，「能不能用」一眼可见）。
+   * 远程页（一级入口，设计 §5.2；B3 任务 1 拆三分区）：
+   * - 配对：服务器配对码（二维码 + 倒计时）/ 局域网配对设备。
+   * - 连接状态：服务器配置 / fleet / 服务器设备 / 局域网网关 / 反代 / 自检。
+   * - 同步：远程同步状态 / 信箱。
+   * 功能不变，仅按职责重组；配对码倒计时替代原「5 分钟内有效」纯文案。
    */
   import { onMount } from 'svelte';
   import QRCode from 'qrcode';
@@ -20,9 +22,19 @@
   } from '../../lib/ipc/contract';
   import { harness } from '../../stores/harness.svelte';
   import { settings } from '../../stores/settings.svelte';
+  import { paletteIntents } from '../../lib/commandPalette/intents.svelte';
   import ConfirmDialog from '../../components/ConfirmDialog.svelte';
   import PromptDialog from '../../components/PromptDialog.svelte';
   import Switch from '../../components/Switch.svelte';
+
+  // ---- 三分区（B3 任务 1）----
+  type RemoteSection = 'pair' | 'connect' | 'sync';
+  let section = $state<RemoteSection>('connect');
+  const REMOTE_SECTIONS: Array<{ id: RemoteSection; label: string }> = [
+    { id: 'pair', label: '配对' },
+    { id: 'connect', label: '连接状态' },
+    { id: 'sync', label: '同步' },
+  ];
 
   let status = $state<RemoteStatus | null>(null);
   let interfaces = $state<NetInterface[]>([]);
@@ -51,6 +63,22 @@
   let serverRevokeId = $state('');
   let serverConfigLoaded = $state(false);
 
+  // ---- 配对码倒计时（B3 任务 1）----
+  /** 局域网配对码 TTL：与 Rust gateway PAIR_CODE_TTL=300s 对齐（remote_pair 不返回 expiresAt，本地起算）。 */
+  const LAN_PAIR_TTL_MS = 300_000;
+  let nowMs = $state(Date.now());
+  let lanPairExpiresAt = $state(0);
+  /** 服务器配对码剩余毫秒（expiresAt 为 epoch 毫秒）。 */
+  const serverPairRemaining = $derived(serverPair ? Math.max(0, serverPair.expiresAt - nowMs) : 0);
+  const lanPairRemaining = $derived(pairUrl ? Math.max(0, lanPairExpiresAt - nowMs) : 0);
+
+  function formatCountdown(ms: number): string {
+    const total = Math.ceil(ms / 1000);
+    const minutes = Math.floor(total / 60);
+    const seconds = total % 60;
+    return `${minutes}:${String(seconds).padStart(2, '0')}`;
+  }
+
   // 设备按未删在前 + 配对时间倒序排。
   const devices = $derived(
     [...(settings.current?.remote.devices ?? [])].sort(
@@ -74,10 +102,24 @@
     void refreshSync();
     const timer = setInterval(() => void refreshServer(), 10_000);
     const syncTimer = setInterval(() => void refreshSync(), 30_000);
+    const tickTimer = setInterval(() => (nowMs = Date.now()), 1000);
     return () => {
       clearInterval(timer);
       clearInterval(syncTimer);
+      clearInterval(tickTimer);
     };
+  });
+
+  // 命令面板「生成配对码」动作（B3 任务 3）：切到配对分区并执行对应配对。
+  $effect(() => {
+    const kind = paletteIntents.consumeRemotePair();
+    if (kind === 'server') {
+      section = 'pair';
+      void createServerPair();
+    } else if (kind === 'lan') {
+      section = 'pair';
+      pairDialogOpen = true;
+    }
   });
 
   // 设置到达后回显（一次性；之后由控件事件维护草稿）。
@@ -171,6 +213,7 @@
     try {
       pairName = name;
       pairUrl = await call<string>('remote_pair', { name });
+      lanPairExpiresAt = Date.now() + LAN_PAIR_TTL_MS;
       await refresh();
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause);
@@ -180,6 +223,7 @@
   function closePair(): void {
     pairUrl = '';
     pairName = '';
+    lanPairExpiresAt = 0;
   }
 
   async function confirmRevoke(): Promise<void> {
@@ -410,144 +454,496 @@
 <section class="mx-auto w-full max-w-2xl space-y-4">
   <h1 class="qx-page-title">远程</h1>
 
-  <section class="qx-card space-y-3 p-4">
-    <div class="flex items-center justify-between">
-      <h2 class="qx-h">服务器</h2>
-      {#if serverStatus}
-        <span
-          class="qx-badge {serverStatus.state === 'online'
-            ? 'bg-accent-soft text-accent'
-            : serverStatus.state === 'invalid_config'
-              ? 'text-danger'
-              : 'bg-surface text-muted'}"
+  <!-- 三分区段控（B3 任务 1）-->
+  <div class="flex gap-1" role="tablist" aria-label="远程分区">
+    {#each REMOTE_SECTIONS as item (item.id)}
+      <button
+        role="tab"
+        aria-selected={section === item.id}
+        class="qx-segment {section === item.id ? 'qx-segment-on' : 'qx-segment-off'}"
+        onclick={() => (section = item.id)}
+      >
+        {item.label}
+      </button>
+    {/each}
+  </div>
+
+  <!-- ============ 配对 ============ -->
+  {#if section === 'pair'}
+    <section class="qx-card space-y-3 p-4">
+      <div class="flex items-center justify-between">
+        <h2 class="qx-h">服务器配对</h2>
+        <button
+          class="qx-btn qx-btn-primary qx-btn-sm"
+          disabled={serverStatus?.state !== 'online'}
+          onclick={() => void createServerPair()}
         >
-          {serverStateText[serverStatus.state] ?? serverStatus.state}
-        </span>
+          生成配对码
+        </button>
+      </div>
+      {#if serverError}
+        <p class="truncate text-xs text-danger" title={serverError}>{serverError}</p>
       {/if}
-    </div>
-    <p class="text-xs leading-5 text-muted">
-      主通道：接入千寻服务端（云服务器或局域网内另一台机器）后，手机在任意网络都能访问本机——
-      无需 EasyTier 组网。地址形如 <span class="font-mono">wss://relay.example.com</span> 或
-      <span class="font-mono">ws://192.168.1.5:23100</span>。
-    </p>
-    <label class="block space-y-1 text-sm">
-      <span class="text-muted">服务器地址</span>
-      <input
-        class="qx-input w-full"
-        type="text"
-        placeholder="wss://relay.example.com"
-        bind:value={serverUrl}
-        spellcheck="false"
-      />
-    </label>
-    <div class="flex gap-3">
-      <label class="min-w-0 flex-1 space-y-1 text-sm">
-        <span class="text-muted">实例 ID</span>
-        <input class="qx-input w-full" type="text" bind:value={serverId} spellcheck="false" />
-      </label>
-      <label class="min-w-0 flex-1 space-y-1 text-sm">
-        <span class="text-muted">实例凭据</span>
+      {#if serverPair}
+        <div class="flex items-center gap-4 rounded-qx-lg border border-line bg-surface p-qx-3">
+          <canvas bind:this={serverPairCanvas} class="size-44 shrink-0 rounded bg-white p-1"></canvas>
+          <div class="min-w-0 flex-1 space-y-2">
+            <p class="font-mono text-lg tracking-widest text-fg">{serverPair.code}</p>
+            <p class="break-all font-mono text-qx-xs text-muted">{serverPair.pairUrl}</p>
+            {#if serverPairRemaining > 0}
+              <p class="text-qx-xs text-muted tabular-nums">
+                剩余 {formatCountdown(serverPairRemaining)}
+              </p>
+            {:else}
+              <p class="text-qx-xs text-danger">配对码已过期</p>
+            {/if}
+            <div class="flex gap-2">
+              <button
+                class="qx-btn qx-btn-outline qx-btn-sm"
+                onclick={() => void copyServerPairLink()}
+              >
+                复制链接
+              </button>
+              {#if serverPairRemaining === 0}
+                <button
+                  class="qx-btn qx-btn-primary qx-btn-sm"
+                  onclick={() => void createServerPair()}
+                >
+                  重新生成
+                </button>
+              {/if}
+              <button class="qx-btn qx-btn-ghost qx-btn-sm" onclick={() => (serverPair = null)}>
+                完成
+              </button>
+            </div>
+          </div>
+        </div>
+      {:else}
+        <p class="text-qx-xs text-muted">
+          {serverStatus?.state === 'online'
+            ? '生成配对码，手机扫码或打开链接输入配对码完成绑定。'
+            : '先在「连接状态」分区连接服务器。'}
+        </p>
+      {/if}
+    </section>
+
+    <section class="qx-card space-y-3 p-4">
+      <div class="flex items-center justify-between">
+        <h2 class="qx-h">局域网配对设备</h2>
+        <button class="qx-btn qx-btn-primary qx-btn-sm" onclick={() => (pairDialogOpen = true)}>
+          配对新设备
+        </button>
+      </div>
+
+      {#if pairUrl}
+        <div class="flex items-center gap-4 rounded-qx-lg border border-line bg-surface p-qx-3">
+          <canvas bind:this={pairCanvas} class="size-44 shrink-0 rounded bg-white p-1"></canvas>
+          <div class="min-w-0 flex-1 space-y-2">
+            <p class="text-sm text-fg">{pairName}</p>
+            <p class="break-all font-mono text-qx-xs text-muted">{pairUrl}</p>
+            {#if lanPairRemaining > 0}
+              <p class="text-qx-xs text-muted tabular-nums">剩余 {formatCountdown(lanPairRemaining)}</p>
+            {:else}
+              <p class="text-qx-xs text-danger">配对码已过期</p>
+            {/if}
+            <div class="flex gap-2">
+              <button class="qx-btn qx-btn-outline qx-btn-sm" onclick={() => void copyPairLink()}>
+                复制链接
+              </button>
+              <button class="qx-btn qx-btn-ghost qx-btn-sm" onclick={closePair}> 完成 </button>
+            </div>
+          </div>
+        </div>
+      {/if}
+
+      {#if devices.length === 0}
+        <p class="text-qx-xs text-muted">还没有设备</p>
+      {:else}
+        <ul class="divide-y divide-line/60">
+          {#each devices as device (device.id)}
+            <li class="flex items-center gap-3 py-2 text-sm">
+              <span
+                class="min-w-0 flex-1 truncate {device.revoked
+                  ? 'text-muted line-through'
+                  : 'text-fg'}"
+              >
+                {device.name}
+              </span>
+              <span class="shrink-0 text-qx-xs text-muted tabular-nums"
+                >{formatDate(device.createdAt)}</span
+              >
+              {#if device.revoked}
+                <span class="qx-badge bg-surface text-muted">已删除</span>
+              {:else}
+                <button
+                  class="shrink-0 rounded px-1.5 py-0.5 text-xs text-danger transition-colors hover:bg-danger/10"
+                  onclick={() => (revokeTarget = device)}
+                >
+                  删除
+                </button>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+  {/if}
+
+  <!-- ============ 连接状态 ============ -->
+  {#if section === 'connect'}
+    <section class="qx-card space-y-3 p-4">
+      <div class="flex items-center justify-between">
+        <h2 class="qx-h">服务器</h2>
+        {#if serverStatus}
+          <span
+            class="qx-badge {serverStatus.state === 'online'
+              ? 'bg-accent-soft text-accent'
+              : serverStatus.state === 'invalid_config'
+                ? 'text-danger'
+                : 'bg-surface text-muted'}"
+          >
+            {serverStateText[serverStatus.state] ?? serverStatus.state}
+          </span>
+        {/if}
+      </div>
+      <p class="text-qx-xs leading-5 text-muted">
+        主通道：接入千寻服务端后，手机在任意网络都能访问本机——无需 EasyTier 组网。地址形如
+        <span class="font-mono">wss://relay.example.com</span> 或
+        <span class="font-mono">ws://192.168.1.5:23100</span>。
+      </p>
+      <label class="block space-y-1 text-sm">
+        <span class="text-muted">服务器地址</span>
         <input
-          class="qx-input w-full font-mono"
-          type="password"
-          bind:value={serverToken}
+          class="qx-input w-full"
+          type="text"
+          placeholder="wss://relay.example.com"
+          bind:value={serverUrl}
           spellcheck="false"
         />
       </label>
-    </div>
-    <div class="flex items-center gap-2">
-      <button
-        class="qx-btn qx-btn-primary qx-btn-sm"
-        disabled={serverSaving}
-        onclick={() => void saveServer()}
-      >
-        {serverSaving ? '保存中…' : '保存并连接'}
-      </button>
-      <button
-        class="qx-btn qx-btn-outline qx-btn-sm"
-        disabled={serverStatus?.state !== 'online'}
-        onclick={() => void createServerPair()}
-      >
-        生成配对码
-      </button>
-      {#if serverError}
-        <span class="min-w-0 flex-1 truncate text-xs text-danger" title={serverError}>
-          {serverError}
-        </span>
-      {:else if serverStatus?.detail}
-        <span class="min-w-0 flex-1 truncate text-xs text-muted" title={serverStatus.detail}>
-          {serverStatus.detail}
-        </span>
-      {/if}
-    </div>
-
-    {#if serverPair}
-      <div class="flex items-center gap-4 rounded-xl border border-line bg-surface p-3">
-        <canvas bind:this={serverPairCanvas} class="size-44 shrink-0 rounded bg-white p-1"></canvas>
-        <div class="min-w-0 flex-1 space-y-2">
-          <p class="font-mono text-lg tracking-widest text-fg">{serverPair.code}</p>
-          <p class="break-all font-mono text-xs text-muted">{serverPair.pairUrl}</p>
-          <div class="flex gap-2">
-            <button
-              class="qx-btn qx-btn-outline qx-btn-sm"
-              onclick={() => void copyServerPairLink()}
-            >
-              复制链接
-            </button>
-            <button class="qx-btn qx-btn-ghost qx-btn-sm" onclick={() => (serverPair = null)}>
-              完成
-            </button>
-          </div>
-          <p class="text-xs text-muted">手机扫码或打开链接，输入配对码完成绑定（5 分钟内有效）。</p>
-        </div>
+      <div class="flex gap-3">
+        <label class="min-w-0 flex-1 space-y-1 text-sm">
+          <span class="text-muted">实例 ID</span>
+          <input class="qx-input w-full" type="text" bind:value={serverId} spellcheck="false" />
+        </label>
+        <label class="min-w-0 flex-1 space-y-1 text-sm">
+          <span class="text-muted">实例凭据</span>
+          <input
+            class="qx-input w-full font-mono"
+            type="password"
+            bind:value={serverToken}
+            spellcheck="false"
+          />
+        </label>
       </div>
-    {/if}
-
-    <!-- fleet 克制消费（R5）：服务端 fleet 快照（Rust 侧就绪后自动出现）。 -->
-    {#if serverStatus && serverStatus.state === 'online' && serverStatus.fleet !== undefined}
-      <div class="space-y-1">
-        <p class="text-xs text-muted">同服务器的其它实例</p>
-        {#if peers.length === 0}
-          <p class="text-xs text-muted">还没有其它实例注册到该服务器。</p>
-        {:else}
-          <ul class="divide-y divide-line/60">
-            {#each peers as peer (peer.instanceId)}
-              <li class="flex items-center gap-3 py-2 text-sm">
-                <span
-                  class="qx-badge {peer.online
-                    ? 'bg-accent-soft text-accent'
-                    : 'bg-surface text-muted'} shrink-0"
-                >
-                  {peer.online ? '在线' : '离线'}
-                </span>
-                <span class="min-w-0 flex-1 truncate text-fg">
-                  {peer.name}
-                  <span class="text-xs text-muted">{peer.instanceId}</span>
-                </span>
-                {#if peer.qianxun}
-                  <span class="shrink-0 text-xs text-muted tabular-nums">千寻 {peer.qianxun}</span>
-                {/if}
-                {#if peer.dsh}
-                  <span class="shrink-0 text-xs text-muted tabular-nums">DSH {peer.dsh}</span>
-                {/if}
-              </li>
-            {/each}
-          </ul>
+      <div class="flex items-center gap-2">
+        <button
+          class="qx-btn qx-btn-primary qx-btn-sm"
+          disabled={serverSaving}
+          onclick={() => void saveServer()}
+        >
+          {serverSaving ? '保存中…' : '保存并连接'}
+        </button>
+        {#if serverError}
+          <span class="min-w-0 flex-1 truncate text-qx-xs text-danger" title={serverError}>
+            {serverError}
+          </span>
+        {:else if serverStatus?.detail}
+          <span class="min-w-0 flex-1 truncate text-qx-xs text-muted" title={serverStatus.detail}>
+            {serverStatus.detail}
+          </span>
         {/if}
       </div>
+
+      <!-- fleet 克制消费（R5）：服务端 fleet 快照（Rust 侧就绪后自动出现）。 -->
+      {#if serverStatus && serverStatus.state === 'online' && serverStatus.fleet !== undefined}
+        <div class="space-y-1">
+          <p class="text-qx-xs text-muted">同服务器的其它实例</p>
+          {#if peers.length === 0}
+            <p class="text-qx-xs text-muted">还没有其它实例注册到该服务器。</p>
+          {:else}
+            <ul class="divide-y divide-line/60">
+              {#each peers as peer (peer.instanceId)}
+                <li class="flex items-center gap-3 py-2 text-sm">
+                  <span
+                    class="qx-badge {peer.online
+                      ? 'bg-accent-soft text-accent'
+                      : 'bg-surface text-muted'} shrink-0"
+                  >
+                    {peer.online ? '在线' : '离线'}
+                  </span>
+                  <span class="min-w-0 flex-1 truncate text-fg">
+                    {peer.name}
+                    <span class="text-qx-xs text-muted">{peer.instanceId}</span>
+                  </span>
+                  {#if peer.qianxun}
+                    <span class="shrink-0 text-qx-xs text-muted tabular-nums">千寻 {peer.qianxun}</span>
+                  {/if}
+                  {#if peer.dsh}
+                    <span class="shrink-0 text-qx-xs text-muted tabular-nums">DSH {peer.dsh}</span>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+      {/if}
+
+      {#if serverStatus && serverStatus.state === 'online'}
+        <div class="space-y-1">
+          <p class="text-qx-xs text-muted">已配对设备（服务器级，所有实例共用）</p>
+          {#if serverDevices.length === 0}
+            <p class="text-qx-xs text-muted">还没有设备——在「配对」分区生成配对码让手机扫码。</p>
+          {:else}
+            <ul class="divide-y divide-line/60">
+              {#each serverDevices as device (device.id)}
+                <li class="flex items-center gap-3 py-2 text-sm">
+                  <span class="min-w-0 flex-1 truncate text-fg">{device.name}</span>
+                  <span class="shrink-0 text-qx-xs text-muted tabular-nums">
+                    {formatDate(device.createdAt * 1000)}
+                  </span>
+                  <button
+                    class="shrink-0 rounded px-1.5 py-0.5 text-xs text-danger transition-colors hover:bg-danger/10"
+                    onclick={() => {
+                      serverRevokeId = device.id;
+                      serverRevokeName = device.name;
+                    }}
+                  >
+                    删除
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+      {/if}
+    </section>
+
+    {#if easytierAbsent}
+      <div class="qx-card p-3 text-qx-xs">
+        <p class="font-medium text-fg">未检测到 EasyTier 虚拟网卡</p>
+        <p class="mt-1 leading-5 text-muted">
+          安装并启动 EasyTier 组网（本机与手机同一虚拟网）后，选择名称含 “EasyTier” 的网卡。
+        </p>
+      </div>
     {/if}
+
+    <section class="qx-card space-y-3 p-4">
+      <div class="flex items-center justify-between">
+        <h2 class="qx-h">局域网网关（兜底）</h2>
+      </div>
+      <p class="text-qx-xs leading-5 text-muted">
+        不经服务器的局域网 / EasyTier 直连通道，仅作服务器不可达或同一局域网时的兜底；日常接入请用上方「服务器」卡片。回环
+        127.0.0.1 恒可用，启用后才对局域网开放。
+      </p>
+      <label class="flex items-center justify-between text-sm">
+        <span>启用远程访问</span>
+        <Switch
+          label="启用远程访问"
+          checked={settings.current?.remote.enabled ?? false}
+          onchange={toggleEnabled}
+        />
+      </label>
+      <label class="flex items-center justify-between gap-4 text-sm">
+        <span class="shrink-0">绑定网卡</span>
+        <select
+          class="qx-select min-w-0 flex-1"
+          disabled={!interfaces.length}
+          value={bindIp}
+          onchange={(event) => setBindIp(event.currentTarget.value)}
+        >
+          <option value="" disabled hidden>选择网卡…</option>
+          {#each interfaces as item (item.ip)}
+            <option value={item.ip}>
+              {item.easytier ? '⚡ ' : ''}{item.name}（{item.ip}）
+            </option>
+          {/each}
+        </select>
+      </label>
+      <label class="flex items-center justify-between gap-4 text-sm">
+        <span class="shrink-0">端口</span>
+        <input
+          class="qx-input w-32 py-1 text-right invalid:border-danger"
+          type="text"
+          inputmode="numeric"
+          bind:value={portInput}
+          onblur={setPort}
+          onkeydown={(event) => {
+            if (event.key === 'Enter') setPort();
+          }}
+        />
+      </label>
+      {#if !portValid}
+        <p class="text-qx-xs text-danger">端口范围 1024–65535</p>
+      {/if}
+      <div class="flex h-5 items-center gap-2 text-qx-xs">
+        {#if error}
+          <span class="text-danger">{error}</span>
+        {:else if status}
+          {#if status.listening}
+            <span class="qx-badge bg-accent-soft text-accent tabular-nums">
+              监听 {status.listening}
+            </span>
+          {:else}
+            <span class="text-muted">未监听</span>
+          {/if}
+          <span class="text-muted">DSH {status.dshRunning ? '运行中' : '未运行'}</span>
+          <span class="text-muted tabular-nums">设备 {status.activeCount}/{status.deviceCount}</span>
+          {#if dshUrl}
+            <button
+              class="shrink-0 rounded px-1.5 py-0.5 text-muted transition-colors hover:bg-accent-soft hover:text-fg"
+              title="在系统浏览器打开 DSH Web 界面（带启动 token）"
+              onclick={openDsh}
+            >
+              打开 DSH Web
+            </button>
+          {/if}
+        {:else}
+          <span class="text-muted">状态加载中…</span>
+        {/if}
+      </div>
+    </section>
+
+    <section class="qx-card space-y-3 p-4">
+      <h2 class="qx-h">本地服务反代</h2>
+      <p class="text-qx-xs leading-5 text-muted">
+        在 LAN 上另开一个端口（网关端口 + 2），把整个源代理给本机的一个服务——手机浏览器打开
+        <span class="font-mono">http://&lt;电脑IP&gt;:&lt;反代端口&gt;/?_qx_to=127.0.0.1:5173</span>
+        即可访问本机 dev server（子资源与 WebSocket 一并代理，vite 热更新可用）。
+      </p>
+      <label class="flex items-center justify-between text-sm">
+        <span>启用本地服务反代</span>
+        <Switch
+          label="启用本地服务反代"
+          checked={settings.current?.remote.proxyEnabled ?? false}
+          onchange={toggleProxy}
+        />
+      </label>
+      <label class="flex items-center justify-between gap-4 text-sm">
+        <span class="min-w-0">
+          允许内网目标
+          <span class="block text-qx-xs text-muted"
+            >默认仅本机（127.0.0.1 / localhost）；打开后可代理内网 IP 服务</span
+          >
+        </span>
+        <Switch
+          label="允许内网目标"
+          checked={settings.current?.remote.proxyAllowLan ?? false}
+          onchange={toggleProxyAllowLan}
+        />
+      </label>
+      {#if status}
+        <div class="flex h-5 items-center gap-2 text-qx-xs">
+          {#if status.proxyListening}
+            <span class="qx-badge bg-accent-soft text-accent tabular-nums">
+              反代 {status.proxyListening}
+            </span>
+            <span class="text-muted tabular-nums">端口 {status.proxyPort}</span>
+          {:else if status.proxyEnabled && status.listening}
+            <span class="text-muted">反代随网关绑定后自动监听（端口 {status.proxyPort}）</span>
+          {:else if status.proxyEnabled}
+            <span class="text-muted">未监听：先启用远程访问并选择网卡</span>
+          {:else}
+            <span class="text-muted">反代已关闭</span>
+          {/if}
+        </div>
+      {/if}
+    </section>
+
+    <section class="qx-card space-y-2 p-4">
+      <div class="flex items-center justify-between">
+        <h2 class="qx-h">自检</h2>
+        <button
+          class="qx-btn qx-btn-outline qx-btn-sm"
+          disabled={checking}
+          onclick={() => void runSelfCheck()}
+        >
+          {checking ? '检查中…' : '检查网关'}
+        </button>
+      </div>
+      {#if selfCheck}
+        <p class="text-qx-xs {selfCheck.ok ? 'text-ok' : 'text-danger'}">
+          {selfCheck.ok ? '✓ ' : '✗ '}{selfCheck.detail}
+          {#if selfCheck.latencyMs > 0}
+            <span class="text-muted tabular-nums"> · {selfCheck.latencyMs} ms</span>
+          {/if}
+        </p>
+      {/if}
+    </section>
+  {/if}
+
+  <!-- ============ 同步 ============ -->
+  {#if section === 'sync'}
+    <section class="qx-card space-y-2 p-4">
+      <div class="flex items-center gap-2">
+        <h2 class="qx-h flex-1">远程同步</h2>
+        {#if syncStatus?.state !== 'off'}
+          <button
+            class="qx-btn qx-btn-ghost qx-btn-sm"
+            disabled={syncBusy || syncStatus?.state === 'syncing'}
+            onclick={() => void runSyncNow()}
+          >
+            {syncBusy || syncStatus?.state === 'syncing' ? '同步中…' : '立即同步'}
+          </button>
+        {/if}
+      </div>
+      <p class="text-qx-xs text-muted">笔记 / AGENTS.md / skills 与服务端共享层同步。</p>
+      {#if syncStatus === null}
+        <p class="text-qx-xs text-muted">读取同步状态失败。</p>
+      {:else if syncStatus.state === 'off'}
+        <p class="text-qx-xs text-muted">
+          未启用：配置服务器连接与笔记库后，每 30 秒自动同步一次。
+        </p>
+      {:else}
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-qx-xs text-muted">
+          <span
+            class="qx-badge {syncStatus.state === 'idle'
+              ? 'bg-accent-soft text-accent'
+              : syncStatus.state === 'error'
+                ? 'text-danger'
+                : 'bg-surface text-muted'}"
+          >
+            {syncStateText[syncStatus.state] ?? syncStatus.state}
+          </span>
+          <span class="tabular-nums">拉取 {formatDateTime(syncStatus.lastPullAt)}</span>
+          <span class="tabular-nums">推送 {formatDateTime(syncStatus.lastPushAt)}</span>
+          <span class="tabular-nums">游标 {syncStatus.cursor}</span>
+        </div>
+        {#if syncStatus.lastReport}
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-qx-xs text-muted">
+            <span class="tabular-nums">上行 {syncStatus.lastReport.pushed}</span>
+            <span class="tabular-nums">下行 {syncStatus.lastReport.pulled}</span>
+            {#if syncStatus.lastReport.conflicts > 0}
+              <span class="text-warning">冲突 {syncStatus.lastReport.conflicts}</span>
+            {/if}
+            {#if syncStatus.lastReport.localConflicts > 0}
+              <span class="text-warning">本地改动 {syncStatus.lastReport.localConflicts}</span>
+            {/if}
+            {#if syncStatus.lastReport.skipped > 0}
+              <span class="tabular-nums">跳过 {syncStatus.lastReport.skipped}</span>
+            {/if}
+          </div>
+        {/if}
+        {#if syncStatus.lastError}
+          <p class="truncate text-qx-xs text-danger" title={syncStatus.lastError}>
+            {syncStatus.lastError}
+          </p>
+        {/if}
+      {/if}
+    </section>
 
     <!-- 信箱（R5 克制版）：服务端支持 mailbox 且在线才显示。 -->
     {#if mailboxSupported}
-      <div class="space-y-2">
+      <section class="qx-card space-y-2 p-4">
         <div class="flex items-center gap-2">
-          <p class="flex-1 text-xs text-muted">信箱（投递给其它实例，离线由服务端暂存）</p>
+          <h2 class="qx-h flex-1">信箱</h2>
           <button class="qx-btn qx-btn-ghost qx-btn-sm" onclick={() => (mailOpen = !mailOpen)}>
             {mailOpen ? '收起' : '写一封'}
           </button>
         </div>
+        <p class="text-qx-xs text-muted">投递给其它实例，离线由服务端暂存。</p>
         {#if mailOpen}
-          <div class="space-y-2 rounded-xl border border-line bg-surface p-3">
+          <div class="space-y-2 rounded-qx-lg border border-line bg-surface p-qx-3">
             <div class="flex gap-3">
               <label class="min-w-0 flex-1 space-y-1 text-sm">
                 <span class="text-muted">目标实例</span>
@@ -578,17 +974,17 @@
                 {mailSending ? '投递中…' : '投递'}
               </button>
               {#if mailError}
-                <span class="min-w-0 flex-1 truncate text-xs text-danger" title={mailError}>
+                <span class="min-w-0 flex-1 truncate text-qx-xs text-danger" title={mailError}>
                   {mailError}
                 </span>
               {:else if mailNotice}
-                <span class="text-xs text-accent">{mailNotice}</span>
+                <span class="text-qx-xs text-accent">{mailNotice}</span>
               {/if}
             </div>
           </div>
         {/if}
         {#if mails.length === 0}
-          <p class="text-xs text-muted">还没有收到信。</p>
+          <p class="text-qx-xs text-muted">还没有收到信。</p>
         {:else}
           <ul class="divide-y divide-line/60">
             {#each mails.slice(0, 20) as mail (mail.id)}
@@ -596,314 +992,25 @@
                 <div class="flex items-center gap-2 text-sm">
                   <span class="qx-badge bg-surface text-muted shrink-0">{mail.kind}</span>
                   <span class="min-w-0 flex-1 truncate text-fg">{mailPreview(mail.payload)}</span>
-                  <span class="shrink-0 text-xs text-muted tabular-nums">
+                  <span class="shrink-0 text-qx-xs text-muted tabular-nums">
                     {formatDateTime(mail.createdAt)}
                   </span>
                 </div>
-                <p class="text-xs text-muted">来自 {mail.from}</p>
+                <p class="text-qx-xs text-muted">来自 {mail.from}</p>
               </li>
             {/each}
           </ul>
           {#if mails.length > 20}
-            <p class="text-xs text-muted">仅展示最近 20 封（共 {mails.length} 封）。</p>
+            <p class="text-qx-xs text-muted">仅展示最近 20 封（共 {mails.length} 封）。</p>
           {/if}
         {/if}
-      </div>
-    {/if}
-
-    <!-- 远程同步状态（R4）：共享层（笔记/AGENTS/skills）与服务端的同步面貌。 -->
-    <div class="space-y-1">
-      <div class="flex items-center gap-2">
-        <p class="flex-1 text-xs text-muted">远程同步（笔记 / AGENTS.md / skills）</p>
-        {#if syncStatus?.state !== 'off'}
-          <button
-            class="qx-btn qx-btn-ghost qx-btn-sm"
-            disabled={syncBusy || syncStatus?.state === 'syncing'}
-            onclick={() => void runSyncNow()}
-          >
-            {syncBusy || syncStatus?.state === 'syncing' ? '同步中…' : '立即同步'}
-          </button>
-        {/if}
-      </div>
-      {#if syncStatus === null}
-        <p class="text-xs text-muted">读取同步状态失败。</p>
-      {:else if syncStatus.state === 'off'}
-        <p class="text-xs text-muted">
-          未启用：配置服务器连接与笔记库后，每 30 秒自动同步一次。
-        </p>
-      {:else}
-        <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted">
-          <span
-            class="qx-badge {syncStatus.state === 'idle'
-              ? 'bg-accent-soft text-accent'
-              : syncStatus.state === 'error'
-                ? 'text-danger'
-                : 'bg-surface text-muted'}"
-          >
-            {syncStateText[syncStatus.state] ?? syncStatus.state}
-          </span>
-          <span class="tabular-nums">拉取 {formatDateTime(syncStatus.lastPullAt)}</span>
-          <span class="tabular-nums">推送 {formatDateTime(syncStatus.lastPushAt)}</span>
-          <span class="tabular-nums">游标 {syncStatus.cursor}</span>
-        </div>
-        {#if syncStatus.lastReport}
-          <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted">
-            <span class="tabular-nums">上行 {syncStatus.lastReport.pushed}</span>
-            <span class="tabular-nums">下行 {syncStatus.lastReport.pulled}</span>
-            {#if syncStatus.lastReport.conflicts > 0}
-              <span class="text-warning">冲突 {syncStatus.lastReport.conflicts}</span>
-            {/if}
-            {#if syncStatus.lastReport.localConflicts > 0}
-              <span class="text-warning">本地改动 {syncStatus.lastReport.localConflicts}</span>
-            {/if}
-            {#if syncStatus.lastReport.skipped > 0}
-              <span class="tabular-nums">跳过 {syncStatus.lastReport.skipped}</span>
-            {/if}
-          </div>
-        {/if}
-        {#if syncStatus.lastError}
-          <p class="truncate text-xs text-danger" title={syncStatus.lastError}>
-            {syncStatus.lastError}
-          </p>
-        {/if}
-      {/if}
-    </div>
-
-    {#if serverStatus && serverStatus.state === 'online'}
-      <div class="space-y-1">
-        <p class="text-xs text-muted">已配对设备（服务器级，所有实例共用）</p>
-        {#if serverDevices.length === 0}
-          <p class="text-xs text-muted">还没有设备——生成配对码让手机扫码。</p>
-        {:else}
-          <ul class="divide-y divide-line/60">
-            {#each serverDevices as device (device.id)}
-              <li class="flex items-center gap-3 py-2 text-sm">
-                <span class="min-w-0 flex-1 truncate text-fg">{device.name}</span>
-                <span class="shrink-0 text-xs text-muted tabular-nums">
-                  {formatDate(device.createdAt * 1000)}
-                </span>
-                <button
-                  class="shrink-0 rounded px-1.5 py-0.5 text-xs text-danger transition-colors hover:bg-danger/10"
-                  onclick={() => {
-                    serverRevokeId = device.id;
-                    serverRevokeName = device.name;
-                  }}
-                >
-                  删除
-                </button>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </div>
-    {/if}
-  </section>
-
-  {#if easytierAbsent}
-    <div class="qx-card p-3 text-xs">
-      <p class="font-medium text-fg">未检测到 EasyTier 虚拟网卡</p>
-      <p class="mt-1 leading-5 text-muted">
-        安装并启动 EasyTier 组网（本机与手机同一虚拟网）后，选择名称含 “EasyTier” 的网卡。
-      </p>
-    </div>
-  {/if}
-
-  <section class="qx-card space-y-3 p-4">
-    <div class="flex items-center justify-between">
-      <h2 class="qx-h">局域网网关（兜底）</h2>
-    </div>
-    <p class="text-xs leading-5 text-muted">
-      不经服务器的局域网 / EasyTier 直连通道，仅作服务器不可达或同一局域网时的兜底；日常接入请用
-      上方「服务器」卡片。回环 127.0.0.1 恒可用，启用后才对局域网开放。
-    </p>
-    <label class="flex items-center justify-between text-sm">
-      <span>启用远程访问</span>
-      <Switch
-        label="启用远程访问"
-        checked={settings.current?.remote.enabled ?? false}
-        onchange={toggleEnabled}
-      />
-    </label>
-    <label class="flex items-center justify-between gap-4 text-sm">
-      <span class="shrink-0">绑定网卡</span>
-      <select
-        class="qx-select min-w-0 flex-1"
-        disabled={!interfaces.length}
-        value={bindIp}
-        onchange={(event) => setBindIp(event.currentTarget.value)}
-      >
-        <option value="" disabled hidden>选择网卡…</option>
-        {#each interfaces as item (item.ip)}
-          <option value={item.ip}>
-            {item.easytier ? '⚡ ' : ''}{item.name}（{item.ip}）
-          </option>
-        {/each}
-      </select>
-    </label>
-    <label class="flex items-center justify-between gap-4 text-sm">
-      <span class="shrink-0">端口</span>
-      <input
-        class="qx-input w-32 py-1 text-right invalid:border-danger"
-        type="text"
-        inputmode="numeric"
-        bind:value={portInput}
-        onblur={setPort}
-        onkeydown={(event) => {
-          if (event.key === 'Enter') setPort();
-        }}
-      />
-    </label>
-    {#if !portValid}
-      <p class="text-xs text-danger">端口范围 1024–65535</p>
-    {/if}
-    <div class="flex h-5 items-center gap-2 text-xs">
-      {#if error}
-        <span class="text-danger">{error}</span>
-      {:else if status}
-        {#if status.listening}
-          <span class="qx-badge bg-accent-soft text-accent tabular-nums">
-            监听 {status.listening}
-          </span>
-        {:else}
-          <span class="text-muted">未监听</span>
-        {/if}
-        <span class="text-muted">DSH {status.dshRunning ? '运行中' : '未运行'}</span>
-        <span class="text-muted tabular-nums">设备 {status.activeCount}/{status.deviceCount}</span>
-        {#if dshUrl}
-          <button
-            class="shrink-0 rounded px-1.5 py-0.5 text-muted transition-colors hover:bg-accent-soft hover:text-fg"
-            title="在系统浏览器打开 DSH Web 界面（带启动 token）"
-            onclick={openDsh}
-          >
-            打开 DSH Web
-          </button>
-        {/if}
-      {:else}
-        <span class="text-muted">状态加载中…</span>
-      {/if}
-    </div>
-  </section>
-
-  <section class="qx-card space-y-3 p-4">
-    <h2 class="qx-h">本地服务反代</h2>
-    <p class="text-xs leading-5 text-muted">
-      在 LAN 上另开一个端口（网关端口 + 2），把整个源代理给本机的一个服务——手机浏览器打开
-      <span class="font-mono">http://&lt;电脑IP&gt;:&lt;反代端口&gt;/?_qx_to=127.0.0.1:5173</span>
-      即可访问本机 dev server（子资源与 WebSocket 一并代理，vite 热更新可用）。
-    </p>
-    <label class="flex items-center justify-between text-sm">
-      <span>启用本地服务反代</span>
-      <Switch
-        label="启用本地服务反代"
-        checked={settings.current?.remote.proxyEnabled ?? false}
-        onchange={toggleProxy}
-      />
-    </label>
-    <label class="flex items-center justify-between gap-4 text-sm">
-      <span class="min-w-0">
-        允许内网目标
-        <span class="block text-xs text-muted"
-          >默认仅本机（127.0.0.1 / localhost）；打开后可代理内网 IP 服务</span
-        >
-      </span>
-      <Switch
-        label="允许内网目标"
-        checked={settings.current?.remote.proxyAllowLan ?? false}
-        onchange={toggleProxyAllowLan}
-      />
-    </label>
-    {#if status}
-      <div class="flex h-5 items-center gap-2 text-xs">
-        {#if status.proxyListening}
-          <span class="qx-badge bg-accent-soft text-accent tabular-nums">
-            反代 {status.proxyListening}
-          </span>
-          <span class="text-muted tabular-nums">端口 {status.proxyPort}</span>
-        {:else if status.proxyEnabled && status.listening}
-          <span class="text-muted">反代随网关绑定后自动监听（端口 {status.proxyPort}）</span>
-        {:else if status.proxyEnabled}
-          <span class="text-muted">未监听：先启用远程访问并选择网卡</span>
-        {:else}
-          <span class="text-muted">反代已关闭</span>
-        {/if}
-      </div>
-    {/if}
-  </section>
-
-  <section class="qx-card space-y-3 p-4">
-    <div class="flex items-center justify-between">
-      <h2 class="qx-h">配对设备</h2>
-      <button class="qx-btn qx-btn-primary qx-btn-sm" onclick={() => (pairDialogOpen = true)}>
-        配对新设备
-      </button>
-    </div>
-
-    {#if pairUrl}
-      <div class="flex items-center gap-4 rounded-xl border border-line bg-surface p-3">
-        <canvas bind:this={pairCanvas} class="size-44 shrink-0 rounded bg-white p-1"></canvas>
-        <div class="min-w-0 flex-1 space-y-2">
-          <p class="text-sm text-fg">{pairName}</p>
-          <p class="break-all font-mono text-xs text-muted">{pairUrl}</p>
-          <div class="flex gap-2">
-            <button class="qx-btn qx-btn-outline qx-btn-sm" onclick={() => void copyPairLink()}>
-              复制链接
-            </button>
-            <button class="qx-btn qx-btn-ghost qx-btn-sm" onclick={closePair}> 完成 </button>
-          </div>
-          <p class="text-xs text-muted">扫码或打开链接完成配对。</p>
-        </div>
-      </div>
-    {/if}
-
-    {#if devices.length === 0}
-      <p class="text-xs text-muted">还没有设备</p>
+      </section>
     {:else}
-      <ul class="divide-y divide-line/60">
-        {#each devices as device (device.id)}
-          <li class="flex items-center gap-3 py-2 text-sm">
-            <span
-              class="min-w-0 flex-1 truncate {device.revoked
-                ? 'text-muted line-through'
-                : 'text-fg'}"
-            >
-              {device.name}
-            </span>
-            <span class="shrink-0 text-xs text-muted tabular-nums"
-              >{formatDate(device.createdAt)}</span
-            >
-            {#if device.revoked}
-              <span class="qx-badge bg-surface text-muted">已删除</span>
-            {:else}
-              <button
-                class="shrink-0 rounded px-1.5 py-0.5 text-xs text-danger transition-colors hover:bg-danger/10"
-                onclick={() => (revokeTarget = device)}
-              >
-                删除
-              </button>
-            {/if}
-          </li>
-        {/each}
-      </ul>
+      <section class="qx-card p-4">
+        <p class="text-qx-xs text-muted">连接支持信箱的服务器后可用。</p>
+      </section>
     {/if}
-  </section>
-
-  <section class="qx-card space-y-2 p-4">
-    <div class="flex items-center justify-between">
-      <h2 class="qx-h">自检</h2>
-      <button
-        class="qx-btn qx-btn-outline qx-btn-sm"
-        disabled={checking}
-        onclick={() => void runSelfCheck()}
-      >
-        {checking ? '检查中…' : '检查网关'}
-      </button>
-    </div>
-    {#if selfCheck}
-      <p class="text-xs {selfCheck.ok ? 'text-ok' : 'text-danger'}">
-        {selfCheck.ok ? '✓ ' : '✗ '}{selfCheck.detail}
-      </p>
-    {/if}
-  </section>
+  {/if}
 </section>
 
 <PromptDialog

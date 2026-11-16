@@ -1,21 +1,23 @@
-/* 笔记域最小设计 scale（B1 0.3）：间距 / 圆角 / 字号 / 阴影。
-   additive :root 变量，与 app.css 颜色 token 并存；全局提升为移交项。 */
+/* 笔记域设计 scale 别名（B3 任务 5：权威源已提升为 app.css @theme 的
+   qx-* 命名空间；这里只留旧变量名 → 新 token 的映射，笔记域既有
+   var(--qx-space-*) 用法不破坏）。新代码直接用 utility（p-qx-3 等）
+   或 @theme 变量，不要再引用本文件的旧名。 */
 :root {
-  --qx-space-1: 4px;
-  --qx-space-2: 8px;
-  --qx-space-3: 12px;
-  --qx-space-4: 16px;
-  --qx-space-5: 20px;
-  --qx-space-6: 24px;
-  --qx-space-8: 32px;
-  --qx-radius-sm: 4px;
-  --qx-radius-md: 8px;
-  --qx-radius-lg: 12px;
-  --qx-radius-full: 9999px;
-  --qx-text-xs: 11px;
-  --qx-text-sm: 12px;
-  --qx-text-base: 14px;
-  --qx-text-lg: 16px;
-  --qx-shadow-1: 0 1px 2px rgb(0 0 0 / 0.08);
-  --qx-shadow-2: 0 4px 12px rgb(0 0 0 / 0.12);
+  --qx-space-1: var(--spacing-qx-1);
+  --qx-space-2: var(--spacing-qx-2);
+  --qx-space-3: var(--spacing-qx-3);
+  --qx-space-4: var(--spacing-qx-4);
+  --qx-space-5: var(--spacing-qx-5);
+  --qx-space-6: var(--spacing-qx-6);
+  --qx-space-8: var(--spacing-qx-8);
+  --qx-radius-sm: var(--radius-qx-sm);
+  --qx-radius-md: var(--radius-qx-md);
+  --qx-radius-lg: var(--radius-qx-lg);
+  --qx-radius-full: var(--radius-qx-full);
+  --qx-text-xs: var(--text-qx-xs);
+  --qx-text-sm: var(--text-qx-sm);
+  --qx-text-base: var(--text-qx-base);
+  --qx-text-lg: var(--text-qx-lg);
+  --qx-shadow-1: var(--shadow-qx-1);
+  --qx-shadow-2: var(--shadow-qx-2);
 }

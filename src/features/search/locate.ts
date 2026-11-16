@@ -1,4 +1,5 @@
 import { openPath, revealItemsInDir } from '@tauri-apps/plugin-opener';
+import { recentFiles } from '../../stores/recentFiles.svelte';
 import { search } from '../../stores/search.svelte';
 import { toast } from '../../stores/toast.svelte';
 
@@ -17,15 +18,32 @@ export function openFile(relative: string): void {
     toast.show('未选择搜索根目录');
     return;
   }
-  void openPath(target).catch((error: unknown) => {
-    toast.show(`打开失败：${relative}`, {
-      label: '重试',
-      run: () => openFile(relative),
+  void openPath(target)
+    .then(() => recentFiles.record(target))
+    .catch((error: unknown) => {
+      toast.show(`打开失败：${relative}`, {
+        label: '重试',
+        run: () => openFile(relative),
+      });
+      if (import.meta.env.DEV) {
+        console.error('[locate.openFile] failed', target, error);
+      }
     });
-    if (import.meta.env.DEV) {
-      console.error('[locate.openFile] failed', target, error);
-    }
-  });
+}
+
+/** 按绝对路径打开（命令面板「最近文件」用；不依赖当前搜索根）。 */
+export function openAbsolutePath(target: string): void {
+  void openPath(target)
+    .then(() => recentFiles.record(target))
+    .catch((error: unknown) => {
+      toast.show(`打开失败：${target}`, {
+        label: '重试',
+        run: () => openAbsolutePath(target),
+      });
+      if (import.meta.env.DEV) {
+        console.error('[locate.openAbsolutePath] failed', target, error);
+      }
+    });
 }
 
 /** 在资源管理器中定位文件。失败弹 toast。 */

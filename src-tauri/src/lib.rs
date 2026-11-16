@@ -10,6 +10,8 @@ mod bridge;
 #[cfg(target_os = "linux")]
 mod cef;
 mod child_output;
+mod cred;
+mod diagnostics;
 mod disk;
 mod dsh_upstream;
 mod error;
@@ -334,6 +336,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             app_meta,
             app_restart,
+            diagnostics::app_diagnostics,
             backup::commands::backup_export,
             backup::commands::backup_inspect,
             backup::commands::backup_restore,
@@ -363,6 +366,7 @@ pub fn run() {
             search::commands::search_cancel,
             search::commands::search_wait_ready,
             search::commands::search_list_drives,
+            search::commands::search_read_file,
             shots::commands::shots_capture,
             shots::commands::shots_start,
             shots::commands::shots_window_at,

@@ -27,6 +27,9 @@ const MANIFEST_NAME: &str = "manifest.json";
 const SETTINGS_ENTRY: &str = "settings.json";
 /// 数据根里的 DSH_HOME 目录（隔离模式，ADR-009）。
 const DSH_HOME_ENTRY: &str = "dsh-home";
+/// DSH 凭据文件（dsh-home 相对名）：LLM/供应商 API Key 明文。
+/// B3 起不进备份包；还原时保留本机现值。
+const CREDENTIALS_FILE: &str = ".credentials.yaml";
 /// 还原回滚包目录（数据根相对）。
 const BACKUPS_DIR: &str = "backups";
 /// 回滚包文件名前缀。
@@ -124,12 +127,15 @@ pub struct BackupRestoreReport {
 /// 单个相对路径是否排除在备份外。按路径段判断：
 /// - `node_modules`：可由 pnpm 重建（DSH 插件栈）；
 /// - `logs`：外壳日志，无还原价值；
-/// - `*.tmp`：原子写（atomic.rs）的潜在残迹。
+/// - `*.tmp`：原子写（atomic.rs）的潜在残迹；
+/// - `.credentials.yaml`：DSH 凭据（LLM API Key 明文）——B3 起凭据
+///   不随备份旅行；还原时保留本机现值（见 preserve_credentials）。
 fn excluded(relative: &Path) -> bool {
     relative.components().any(|component| match component {
         Component::Normal(name) => {
             name == OsStr::new("node_modules")
                 || name == OsStr::new("logs")
+                || name == OsStr::new(CREDENTIALS_FILE)
                 || Path::new(name)
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
@@ -153,7 +159,9 @@ fn collect_backup_files(data_root: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// 把 settings.json 的 `server.instanceToken` 置空（其余原样保留）。
+/// 把 settings.json 的 `server.instanceToken` 置空、删除密文槽
+/// `server.instanceTokenEnc`（B3：密文绑定单机 DPAPI，带走也解不开，
+/// 且不应让备份包携带任何凭据形态）。其余原样保留。
 /// 解析失败时原样返回——备份域不因设置文件损坏而失败（还原后重载会报）。
 fn strip_server_token(payload: &[u8]) -> Result<Vec<u8>> {
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(payload) else {
@@ -161,6 +169,7 @@ fn strip_server_token(payload: &[u8]) -> Result<Vec<u8>> {
     };
     if let Some(server) = value.get_mut("server").and_then(|v| v.as_object_mut()) {
         server.insert("instanceToken".into(), serde_json::json!(""));
+        server.remove("instanceTokenEnc");
         let pretty = serde_json::to_vec_pretty(&value)
             .map_err(|cause| Error::Backup(format!("settings 序列化失败：{cause}")))?;
         return Ok(pretty);
@@ -320,6 +329,10 @@ fn restore_archive(archive_path: &Path, data_root: &Path) -> Result<BackupRestor
     }
     let restored_files = extract_into(archive_path, &staging)?;
 
+    // B3：备份不含凭据，而换入是整目录替换——把本机现有凭据补进暂存，
+    // 还原后 DSH 凭据不丢（包里没有 dsh-home 时 swap_one 整体跳过，无需补）。
+    preserve_credentials(data_root, &staging)?;
+
     // 换入。staging 无论成败都清掉；换入失败时磁盘上是「旧数据完整、
     // 新数据在回滚包里」的状态，不会半新半旧地留在正式位置。
     let swap = swap_in(&staging, data_root);
@@ -404,6 +417,11 @@ fn extract_into(archive_path: &Path, staging: &Path) -> Result<u64> {
         if entry.is_dir() {
             continue;
         }
+        // B3 之前的旧包可能带凭据文件：一律不落盘（凭据不随备份旅行，
+        // 本机现值由 preserve_credentials 保留）。
+        if relative.file_name() == Some(OsStr::new(CREDENTIALS_FILE)) {
+            continue;
+        }
         let target = staging.join(&relative);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)
@@ -416,6 +434,28 @@ fn extract_into(archive_path: &Path, staging: &Path) -> Result<u64> {
         count += 1;
     }
     Ok(count)
+}
+
+/// 还原本机凭据保留（B3）：备份包已剥离 `.credentials.yaml`，暂存的
+/// dsh-home 里没有它；把数据根现值拷进暂存，换入后凭据依旧。
+/// 本机没有凭据 / 包里没有 dsh-home → no-op。
+fn preserve_credentials(data_root: &Path, staging: &Path) -> Result<()> {
+    let current = data_root.join(DSH_HOME_ENTRY).join(CREDENTIALS_FILE);
+    let staged_home = staging.join(DSH_HOME_ENTRY);
+    if !current.is_file() || !staged_home.is_dir() {
+        return Ok(());
+    }
+    let staged = staged_home.join(CREDENTIALS_FILE);
+    if staged.exists() {
+        return Ok(());
+    }
+    fs::copy(&current, &staged).map_err(|cause| {
+        Error::Backup(format!(
+            "保留本机凭据失败（{}）：{cause}",
+            current.display()
+        ))
+    })?;
+    Ok(())
 }
 
 /// 把暂存目录里的数据换入数据根。Windows 的 rename 不覆盖已存在目标，
@@ -700,12 +740,16 @@ mod tests {
 
     #[test]
     fn 备份剥离服务端实例凭据() {
-        let settings = br#"{"theme":"dark","server":{"url":"wss://r.example.com","instanceId":"i1","instanceToken":"secret-token"}}"#;
+        let settings = br#"{"theme":"dark","server":{"url":"wss://r.example.com","instanceId":"i1","instanceToken":"secret-token","instanceTokenEnc":"dpapi:v1:AAAA"}}"#;
         let stripped = strip_server_token(settings).expect("剥离成功");
         let text = std::str::from_utf8(&stripped).expect("UTF-8");
         assert!(
             text.contains("\"instanceToken\": \"\""),
             "token 必须置空：{text}"
+        );
+        assert!(
+            !text.contains("instanceTokenEnc"),
+            "密文槽必须整键删除：{text}"
         );
         assert!(text.contains("wss://r.example.com"), "url 保留便于迁移");
         assert!(text.contains("\"instanceId\": \"i1\""), "实例 ID 保留");
@@ -724,8 +768,12 @@ mod tests {
             .collect();
         assert!(names.contains(&"settings.json".to_owned()));
         assert!(names.contains(&"dsh-home/settings.yaml".to_owned()));
-        assert!(names.contains(&"dsh-home/.credentials.yaml".to_owned()));
         assert!(names.contains(&"dsh-home/sessions/s1.jsonl".to_owned()));
+        // B3：凭据文件不进包。
+        assert!(
+            !names.iter().any(|name| name.contains(CREDENTIALS_FILE)),
+            "凭据不应进包：{names:?}"
+        );
         // node_modules 整支剪枝。
         assert!(
             !names.iter().any(|name| name.contains("node_modules")),
@@ -742,9 +790,9 @@ mod tests {
         assert_eq!(manifest.workspace_count, 2);
         assert_eq!(manifest.session_count, 1);
         assert_eq!(manifest.dsh_version.as_deref(), Some("0.1.2"));
-        // 文件数 = 收集数：设置 + settings.yaml + credentials + workspace + 会话
-        // 共 5 个（node_modules 已排除），不含 manifest 自身。
-        assert_eq!(manifest.file_count, 5);
+        // 文件数 = 收集数：设置 + settings.yaml + workspace + 会话
+        // 共 4 个（node_modules 与凭据已排除），不含 manifest 自身。
+        assert_eq!(manifest.file_count, 4);
 
         let inspected = read_manifest(&target).unwrap();
         assert_eq!(inspected.kind, MANIFEST_KIND);
@@ -766,7 +814,7 @@ mod tests {
         fs::remove_file(root.join(DSH_HOME_ENTRY).join("sessions").join("s1.jsonl")).unwrap();
 
         let report = restore_archive(&archive, &root).unwrap();
-        assert_eq!(report.restored_files, 5);
+        assert_eq!(report.restored_files, 4);
         let pre = report.pre_restore_backup.expect("应有回滚包");
         assert!(Path::new(&pre).is_file(), "回滚包应真实存在：{pre}");
         // 还原后：设置回到包内值，会话文件回来了，暂存目录已清理。
@@ -779,6 +827,11 @@ mod tests {
             .join("sessions")
             .join("s1.jsonl")
             .is_file());
+        // B3：包里没有凭据，本机现值必须原样保留。
+        assert_eq!(
+            fs::read_to_string(root.join(DSH_HOME_ENTRY).join(CREDENTIALS_FILE)).unwrap(),
+            "refs: {KEY: abc}"
+        );
         assert!(!root.join(STAGING_DIR).exists(), "暂存目录应清理");
         // 回滚包捕获的是「篡改后」的现状（light）。
         let pre_text = {
@@ -792,6 +845,55 @@ mod tests {
         assert_eq!(pre_text, "{\"theme\":\"light\"}");
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_file(&archive);
+    }
+
+    #[test]
+    fn 还原保留本机凭据且旧包凭据不落盘() {
+        let root = scratch("cred-preserve");
+        let archive = root.parent().unwrap().join("backup-cred.zip");
+        write_archive(&root, &archive, None).unwrap();
+
+        // 本机凭据在备份后被改过：还原不得回滚它。
+        let cred = root.join(DSH_HOME_ENTRY).join(CREDENTIALS_FILE);
+        fs::write(&cred, "refs: {KEY: rotated}").unwrap();
+        restore_archive(&archive, &root).unwrap();
+        assert_eq!(fs::read_to_string(&cred).unwrap(), "refs: {KEY: rotated}");
+
+        // 旧版包（B3 之前）带凭据条目：解压时跳过，本机现值不被覆盖。
+        let legacy = root.parent().unwrap().join("legacy-cred.zip");
+        let file = fs::File::create(&legacy).unwrap();
+        let mut writer = ZipWriter::new(file);
+        writer
+            .start_file(MANIFEST_NAME, SimpleFileOptions::default())
+            .unwrap();
+        let manifest = BackupManifest {
+            kind: MANIFEST_KIND.to_owned(),
+            schema_version: SCHEMA_VERSION,
+            created_at: "t".to_owned(),
+            app_version: "0".to_owned(),
+            dsh_version: None,
+            workspace_count: 0,
+            session_count: 0,
+            plugin_count: 0,
+            file_count: 1,
+        };
+        writer
+            .write_all(serde_json::to_vec(&manifest).unwrap().as_slice())
+            .unwrap();
+        writer
+            .start_file("dsh-home/.credentials.yaml", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"refs: {KEY: leaked}").unwrap();
+        writer.finish().unwrap();
+        restore_archive(&legacy, &root).unwrap();
+        assert_eq!(
+            fs::read_to_string(&cred).unwrap(),
+            "refs: {KEY: rotated}",
+            "旧包凭据不应覆盖本机现值"
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(&archive);
+        let _ = fs::remove_file(&legacy);
     }
 
     #[test]

@@ -12,6 +12,7 @@
   import { formatBytes, formatTime } from './format';
   import { absolutePath, copyText, openFile } from './locate';
   import RootBar from './RootBar.svelte';
+  import PreviewPane from './PreviewPane.svelte';
   import type { FileHit, SearchFilesMode } from '../../lib/ipc/contract';
 
   // ---- 严格度切换（汇总 P1）---------------------------------------------
@@ -166,6 +167,9 @@
   let anchor = $state(-1);
   let cursor = $state(-1);
 
+  /** 预览目标（B3 任务 2）：光标行；未移动光标时默认首行。多选时仍预览光标行。 */
+  const previewPath = $derived(sorted[cursor >= 0 ? cursor : 0]?.path ?? null);
+
   function selectRow(event: MouseEvent, hit: FileHit, index: number): void {
     if (event.ctrlKey || event.metaKey) {
       toggleSelect(hit, index, true);
@@ -250,7 +254,7 @@
   }
 </script>
 
-<section class="mx-auto w-full max-w-5xl space-y-4">
+<section class="mx-auto w-full max-w-7xl space-y-4">
   <RootBar />
 
   <div class="flex items-center gap-3">
@@ -312,10 +316,6 @@
           {mode.label}
         </button>
       {/each}
-      <!-- 调试：当前 mode 显示（汇总 P1 严格度切换是否生效的肉眼证据）。 -->
-      <span class="ml-1 text-xs text-muted" data-testid="files-mode-debug">
-        当前：{search.filesMode}
-      </span>
     </div>
     {#if search.filesBusy}
       <span
@@ -356,7 +356,9 @@
       {/each}
     </div>
 
-    <div class="qx-card overflow-hidden">
+    <div class="flex items-start gap-4">
+      <div class="min-w-0 flex-1">
+        <div class="qx-card overflow-hidden">
       <div
         class="flex items-center border-b border-line/60 bg-surface/40 px-3 py-1.5 text-xs text-muted"
       >
@@ -436,6 +438,11 @@
           </button>
         </div>
       {/if}
+        </div>
+      </div>
+      <div class="w-[38%] shrink-0">
+        <PreviewPane path={previewPath} />
+      </div>
     </div>
   {:else if search.filesResult}
     <div class="flex flex-col items-center gap-1 py-16 text-center">

@@ -20,6 +20,7 @@
   import { harness } from '../../stores/harness.svelte';
   import { theme } from '../../stores/theme.svelte';
   import { toast } from '../../stores/toast.svelte';
+  import { paletteIntents } from '../../lib/commandPalette/intents.svelte';
   import ConfirmDialog from '../../components/ConfirmDialog.svelte';
   import PromptDialog from '../../components/PromptDialog.svelte';
   import NoteEditor from './NoteEditor.svelte';
@@ -78,6 +79,11 @@
   let removeOpen = $state(false);
   let discardOpen = $state(false);
   let saveAsTitleOpen = $state(false);
+
+  // 命令面板「新建笔记」动作（B3 任务 3）：切到本页时消费意图，打开新建对话框。
+  $effect(() => {
+    if (paletteIntents.consumeNotesCreate()) createOpen = true;
+  });
 
   // ---- 笔记桥（qx-bridge：agent 工具 + AI 整理的通道） ----
   let bridge = $state<BridgeStatus | null>(null);

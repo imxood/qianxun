@@ -11,6 +11,8 @@
     DshSource,
     HarnessEnvironment,
     HarnessStatus,
+    RemoteStatus,
+    ServerStatus,
     SyncItemResult,
     SyncStatus,
     ThemePreference,
@@ -118,6 +120,11 @@
         'M3 12h18',
         'M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z',
       ],
+    },
+    {
+      id: 'remote',
+      label: '远程访问',
+      icon: ['M12 20h.01', 'M8.5 16.5a5 5 0 017 0', 'M5 13a10 10 0 0114 0', 'M2 9.5a15 15 0 0120 0'],
     },
     {
       id: 'data',
@@ -262,8 +269,24 @@
         // 环境信息拿不到不影响设置编辑：锁定版本显示为「…」。
       }
       await refreshSync();
+      await refreshRemoteSummary();
     })();
   });
+
+  // ---- 远程访问分区摘要（B3 任务 1：设置页内嵌入口，详情仍在远程页）----
+  let remoteServer = $state<ServerStatus | null>(null);
+  let remoteLan = $state<RemoteStatus | null>(null);
+  async function refreshRemoteSummary(): Promise<void> {
+    remoteServer = await call<ServerStatus>('server_status').catch(() => null);
+    remoteLan = await call<RemoteStatus>('remote_status').catch(() => null);
+  }
+  const remoteServerStateText: Record<string, string> = {
+    off: '未配置',
+    connecting: '连接中…',
+    online: '已连接',
+    backoff: '重连中',
+    invalid_config: '配置无效',
+  };
 
   // 设置加载完成后把输入框回显（一次性同步，之后由输入事件维护）。
   $effect(() => {
@@ -384,8 +407,6 @@
   let restoreReport = $state<BackupRestoreReport | null>(null);
   /** 导出时 DSH 正在运行的一致性提醒。 */
   let exportWarnOpen = $state(false);
-  /** 导出含明文 API Key 的知情确认（docs/18 A2）。 */
-  let credentialWarnOpen = $state(false);
 
   const BACKUP_FILTER = { name: '千寻备份', extensions: ['zip'] };
 
@@ -394,7 +415,7 @@
       ? `${restoreSummary.createdAt} · 千寻 v${restoreSummary.appVersion}` +
           `${restoreSummary.dshVersion ? ` · DSH ${restoreSummary.dshVersion}` : ''}` +
           ` · ${restoreSummary.fileCount} 个文件。` +
-          '将覆盖全部设置与 DSH 数据（含 API Key）；还原前自动快照，DSH 会先停止。'
+          '将覆盖设置与 DSH 数据（本机 API Key 凭据保留）；还原前自动快照，DSH 会先停止。'
       : '',
   );
 
@@ -455,14 +476,13 @@
   async function exportBackup(): Promise<void> {
     if (backupBusy) return;
     backupError = '';
-    // 凭据确认（docs/18 A2）：备份包必然含 .credentials.yaml 明文 API Key
-    // （backup::excluded 只排 node_modules/logs/*.tmp），原先只有一行 warn
-    // 文案、无 danger 确认。凭据外泄是不可逆的，先让用户明确知情。
-    credentialWarnOpen = true;
+    // B3 任务 6：备份已剥离 .credentials.yaml 与服务器实例凭据，不再有明文
+    // 外泄风险，去掉原「含明文 API Key」danger 确认层；仅保留 DSH 运行提醒。
+    void continueExport();
   }
 
-  /** 凭据确认通过后再判 DSH 是否在跑（两层提醒各自独立）。 */
-  async function afterCredentialAck(): Promise<void> {
+  /** 判 DSH 是否在跑（运行中导出可能备份到半截会话文件）。 */
+  async function continueExport(): Promise<void> {
     // 会话是追加写：运行中导出可能备份到半截文件，再提醒一次。
     if (await dshRunning()) {
       exportWarnOpen = true;
@@ -734,11 +754,6 @@
             {#if hotkeyError}
               <div class="py-3 text-sm text-danger">{hotkeyError}</div>
             {/if}
-            <SettingRow label="远程访问">
-              <button class="qx-btn qx-btn-outline qx-btn-md" onclick={() => nav.go('remote')}>
-                打开远程页
-              </button>
-            </SettingRow>
           </div>
         </section>
 
@@ -995,6 +1010,34 @@
         </section>
       {/if}
 
+      <!-- 远程访问（B3 任务 1：内嵌分区入口，状态摘要 + 打开远程页）-->
+      <section id="remote" bind:this={sectionEls.remote} class="qx-card scroll-mt-6 px-5 pt-4 pb-3.5">
+        <h2 class="qx-h pb-2">远程访问</h2>
+        <div class="divide-y divide-line/60">
+          <SettingRow label="服务器隧道" hint={remoteServer?.url || '未配置服务器地址'}>
+            <span
+              class="qx-badge {remoteServer?.state === 'online'
+                ? 'bg-accent-soft text-accent'
+                : remoteServer?.state === 'invalid_config'
+                  ? 'text-danger'
+                  : 'bg-surface text-muted'}"
+            >
+              {remoteServer ? (remoteServerStateText[remoteServer.state] ?? remoteServer.state) : '…'}
+            </span>
+          </SettingRow>
+          <SettingRow label="局域网网关" hint="不经服务器的直连兜底通道">
+            <span class="qx-badge {remoteLan?.enabled ? 'bg-accent-soft text-accent' : 'bg-surface text-muted'}">
+              {remoteLan ? (remoteLan.enabled ? (remoteLan.listening ?? '未监听') : '未启用') : '…'}
+            </span>
+          </SettingRow>
+          <SettingRow label="配对与同步" hint="配对码、设备管理、远程同步在远程页">
+            <button class="qx-btn qx-btn-outline qx-btn-md" onclick={() => nav.go('remote')}>
+              打开远程页
+            </button>
+          </SettingRow>
+        </div>
+      </section>
+
       <!-- 数据：笔记同步 + 备份还原 -->
       <section id="data" bind:this={sectionEls.data} class="qx-card scroll-mt-6 px-5 pt-4 pb-3.5">
         <h2 class="qx-h pb-2">数据</h2>
@@ -1096,7 +1139,7 @@
           <SettingRow
             label="备份与还原"
             hint="千寻设置 + DSH 用户数据 · zip 包"
-            warn="备份含 API Key 明文，妥善保管"
+            warn="不含 DSH 凭据（.credentials.yaml）与服务器实例凭据"
           >
             <button
               class="qx-btn qx-btn-primary qx-btn-md"
@@ -1180,20 +1223,6 @@
     </div>
   </div>
 </section>
-
-<ConfirmDialog
-  open={credentialWarnOpen}
-  danger
-  title="备份包含明文 API Key"
-  confirmLabel="我已了解，继续导出"
-  cancelLabel="取消"
-  message="导出包会原样包含 DSH 的 .credentials.yaml（LLM / 供应商 API Key 明文）与全部设置。请只保存到本地可信位置，不要上传网盘或 IM。凭据一旦外泄无法从备份中撤回。"
-  onconfirm={() => {
-    credentialWarnOpen = false;
-    void afterCredentialAck();
-  }}
-  oncancel={() => (credentialWarnOpen = false)}
-/>
 
 <ConfirmDialog
   open={exportWarnOpen}

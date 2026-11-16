@@ -911,6 +911,9 @@ mod tests {
             public_host: addr.to_string(),
             public_proto: "http",
             limiter: std::sync::Arc::new(qx_server::web::AttemptLimiter::default()),
+            // console 线给 EdgeState 加了 trusted_proxies（XFF 受信代理表）；
+            // 本测试替身不模拟代理，空表 = 仅回环受信（默认行为）。
+            trusted_proxies: Vec::new(),
         });
         tokio::spawn(web::serve(listener, state));
 

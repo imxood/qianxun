@@ -15,6 +15,7 @@
   } from '../../lib/ipc/contract';
   import { pinnedDshVersion } from '../../lib/utils/dsh-version';
   import { nav } from '../../stores/nav.svelte';
+  import { filterLogs, type LevelFilter } from './logLevel';
 
   // ---- DSH harness（沿用既有域逻辑） ----
   onMount(() => {
@@ -270,13 +271,28 @@
   let procLogs = $state<string[]>([]);
   /** DSH 托管日志 + 侧车进程输出合并展示（侧车行自带 [tool.stream] 前缀）。 */
   const displayLogs = $derived([...harness.logs, ...procLogs]);
+  /** 级别过滤（B3 任务 7）：全部 / info / warn / error。 */
+  let levelFilter = $state<LevelFilter>('all');
+  const LEVEL_CHIPS: Array<{ id: LevelFilter; label: string }> = [
+    { id: 'all', label: '全部' },
+    { id: 'info', label: 'info' },
+    { id: 'warn', label: 'warn' },
+    { id: 'error', label: 'error' },
+  ];
+  const filteredLogs = $derived(filterLogs(displayLogs, levelFilter));
   let logBox = $state<HTMLDivElement | null>(null);
-  let pinnedToBottom = true;
+  /** 跟随开关（B3 任务 7）：开启时新日志自动吸底；手动上滚即关闭。 */
+  let pinnedToBottom = $state(true);
 
   $effect(() => {
-    void displayLogs.length;
+    void filteredLogs.length;
     if (logBox && pinnedToBottom) logBox.scrollTop = logBox.scrollHeight;
   });
+
+  function scrollToBottom(): void {
+    pinnedToBottom = true;
+    if (logBox) logBox.scrollTop = logBox.scrollHeight;
+  }
 
   // ---- 状态点着色 ----
   const dot = (tone: 'ok' | 'warn' | 'off' | 'busy'): string =>
@@ -782,10 +798,31 @@
     <!-- 日志 -->
     <div class="qx-card flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <div
-        class="flex h-8 shrink-0 items-center justify-between border-b border-line/70 px-3 text-xs"
+        class="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-line/70 px-3 text-xs"
       >
-        <span class="font-medium text-muted">日志</span>
-        <span class="font-mono tabular-nums text-muted/70">{displayLogs.length}</span>
+        <div class="flex items-center gap-1">
+          <span class="font-medium text-muted">日志</span>
+          {#each LEVEL_CHIPS as chip (chip.id)}
+            <button
+              class="qx-chip {levelFilter === chip.id ? 'qx-chip-on' : 'qx-chip-off'}"
+              onclick={() => (levelFilter = chip.id)}
+            >
+              {chip.label}
+            </button>
+          {/each}
+        </div>
+        <div class="flex items-center gap-2">
+          <button
+            class="qx-chip {pinnedToBottom ? 'qx-chip-on' : 'qx-chip-off'}"
+            onclick={scrollToBottom}
+            title="跟随最新日志"
+          >
+            跟随
+          </button>
+          <span class="font-mono tabular-nums text-muted/70">
+            {filteredLogs.length}{levelFilter === 'all' ? '' : ` / ${displayLogs.length}`}
+          </span>
+        </div>
       </div>
       <div
         bind:this={logBox}
@@ -795,12 +832,11 @@
           pinnedToBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 24;
         }}
       >
-        {#if displayLogs.length === 0}
-          <p class="text-muted/70">暂无日志</p>
+        {#if filteredLogs.length === 0}
+          <p class="text-muted/70">{displayLogs.length === 0 ? '暂无日志' : '无该级别日志'}</p>
         {:else}
-          <!-- 只渲染尾部 150 行：store 保留 2000 行，DSH 启动刷屏时每条
-               IPC 都触发 keep-alive 页的列表 diff，全量渲染是卡顿源之一。 -->
-          {#each displayLogs.slice(-150) as line, index (index)}
+          <!-- 全量渲染（B3 任务 7）：store 上限 2000 行，级别过滤后通常更少。 -->
+          {#each filteredLogs as line, index (index)}
             <div class="whitespace-pre-wrap break-all">{line}</div>
           {/each}
         {/if}

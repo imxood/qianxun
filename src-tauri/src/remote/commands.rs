@@ -489,6 +489,8 @@ pub async fn server_configure(
             url,
             instance_id,
             instance_token,
+            // 新凭据使旧密文槽作废；save 投影会重新加密（B3）。
+            instance_token_enc: None,
         };
     })?;
     sync(app).await;

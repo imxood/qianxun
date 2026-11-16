@@ -1,5 +1,30 @@
 export type PageId =
-  'env' | 'dsh' | 'files' | 'web' | 'intel' | 'remote' | 'notes' | 'games' | 'plugins' | 'settings';
+  | 'env'
+  | 'dsh'
+  | 'files'
+  | 'web'
+  | 'intel'
+  | 'remote'
+  | 'notes'
+  | 'games'
+  | 'plugins'
+  | 'diagnostics'
+  | 'settings';
+
+/** 功能页元信息（侧栏与命令面板共用的唯一来源；settings 沉底单列）。
+ * 顺序即侧栏顺序与数字键 1-9 顺序。 */
+export const NAV_PAGES: Array<{ id: PageId; label: string }> = [
+  { id: 'env', label: '环境' },
+  { id: 'dsh', label: 'DSH' },
+  { id: 'files', label: '文件' },
+  { id: 'remote', label: '远程' },
+  { id: 'notes', label: '笔记' },
+  { id: 'web', label: '联网' },
+  { id: 'intel', label: '情报' },
+  { id: 'games', label: '游戏' },
+  { id: 'plugins', label: '插件' },
+  { id: 'diagnostics', label: '诊断' },
+];
 
 /** 外壳导航域。功能域随里程碑各自追加（截屏/笔记…）。 */
 class NavStore {

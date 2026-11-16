@@ -123,5 +123,11 @@ pub struct ServerSettings {
     /// 实例身份（admin add-instance 预置；fail-closed）。
     pub instance_id: String,
     /// 实例凭据（32 字节 hex；**不入备份**，见 backup 过滤）。
+    /// 内存态始终是明文（load 时从密文槽解出）；磁盘态经 settings::save
+    /// 投影后只留密文槽（B3 凭据加密）。
     pub instance_token: String,
+    /// 实例凭据密文槽（B3）：`dpapi:v1:<base64>`，serde default——
+    /// 旧设置文件无此字段照常解析，**不升 SCHEMA_VERSION**。
+    /// 与明文槽仅在迁移中间态共存；解密失败时保留本槽等待重新配置。
+    pub instance_token_enc: Option<String>,
 }

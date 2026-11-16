@@ -129,6 +129,10 @@ const RESPONSE_TYPES = [
   'NoteMeta',
   'NoteContent',
   'NoteSearchHit',
+  // B3：搜索预览 / 诊断页 / 服务端凭据密文槽
+  'FilePreview',
+  'AppDiagnostics',
+  'ServerSettings',
 ] as const;
 
 /**
