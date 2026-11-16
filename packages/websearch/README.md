@@ -2,7 +2,7 @@
 
 千寻安装包自带的联网能力包（DSH 插件 + CLI 引擎链）：
 
-- agent 会话的原生 `web_search` 跑在本包引擎链上：Firecrawl 免注册免费通道开箱即用，可配置 Antigravity CLI / Tavily / Exa，多密钥轮换 + 配额冷却自动故障转移
+- agent 会话的原生 `web_search` 跑在本包引擎链上：Firecrawl 免注册免费通道开箱即用，可配置 Antigravity CLI / Tavily / Exa，多密钥轮换 + 配额冷却自动故障转移；DuckDuckGo 免 key 免账号，额度用光时兜底
 - `read_page`：带焦点读单页，返回结构化证据（summary / 正文提取 / 外链 / uncertainty / warnings），默认拦截私网目标
 - `x_search`：X（推特）检索；Grok CLI 不可用时显式标注降级为网页顶替
 - 设置卡片挂在 DSH 网页「设置 → 插件」，写入 `~/.qianxun/websearch/config.json`（与 CLI `config set` 共用一份）

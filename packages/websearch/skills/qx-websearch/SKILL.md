@@ -69,7 +69,7 @@ Three jobs, each with its own engines:
 
 | Role | Engines (best first) | Notes |
 | :-- | :-- | :-- |
-| search the web | `firecrawl`, `antigravity-cli`, `tavily`, `exa` | Firecrawl works keyless with no signup (1,000 free credits/month). agy is free with a browser sign-in. Tavily, Exa, and a free Firecrawl key add personal quotas. |
+| search the web | `firecrawl`, `antigravity-cli`, `tavily`, `exa`, `duckduckgo` | Firecrawl works keyless with no signup (1,000 free credits/month). agy is free with a browser sign-in. Tavily, Exa, and a free Firecrawl key add personal quotas. DuckDuckGo needs no key, no signup, and no credit: it is the fallback that still answers when a keyed quota is spent. |
 | fetch a page | `firecrawl`, `antigravity-cli`, `local` | Firecrawl runs a cloud browser, keyless by default (`firecrawl.keylessFetch false` opts out). `local` needs nothing and is the default floor. |
 | search X | `grok-cli` | Needs Grok Build with SuperGrok or X Premium. |
 

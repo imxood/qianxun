@@ -688,7 +688,15 @@ function renderFetchEvidence(value) {
 // ---------------------------------------------------------------------------
 
 /** The engines the card offers, in the order the docs introduce them. */
-const CARD_ENGINES = ['antigravity-cli', 'tavily', 'exa', 'firecrawl', 'grok-cli', 'local'];
+const CARD_ENGINES = [
+  'antigravity-cli',
+  'tavily',
+  'exa',
+  'firecrawl',
+  'duckduckgo',
+  'grok-cli',
+  'local',
+];
 /** The HTTP engines: the only ones with a key and an endpoint to configure. */
 const KEYED_ENGINES = ['tavily', 'exa', 'firecrawl'];
 /**
@@ -709,6 +717,7 @@ const ENGINE_ALIASES = {
   grok: 'grok-cli',
   http: 'local',
   direct: 'local',
+  ddg: 'duckduckgo',
 };
 /**
  * The variables that override the file per field, mirroring ENV_BINDINGS in
@@ -719,6 +728,7 @@ const ENGINE_ENV_BINDINGS = {
   tavily: { apiKey: 'TAVILY_API_KEY', baseURL: 'TAVILY_BASE_URL' },
   exa: { apiKey: 'EXA_API_KEY', baseURL: 'EXA_BASE_URL' },
   firecrawl: { apiKey: 'FIRECRAWL_API_KEY', baseURL: 'FIRECRAWL_BASE_URL' },
+  duckduckgo: { baseURL: 'DUCKDUCKGO_BASE_URL' },
 };
 
 /** The canonical engine a stored name means, or '' when it names none. */

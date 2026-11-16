@@ -79,6 +79,9 @@ const ENV_BINDINGS: Record<string, Partial<Record<StringEngineSetting, string>>>
   tavily: { apiKey: 'TAVILY_API_KEY', baseURL: 'TAVILY_BASE_URL' },
   exa: { apiKey: 'EXA_API_KEY', baseURL: 'EXA_BASE_URL' },
   firecrawl: { apiKey: 'FIRECRAWL_API_KEY', baseURL: 'FIRECRAWL_BASE_URL' },
+  // DuckDuckGo has no key. Only the endpoint is configurable, for a mirror or
+  // a self-hosted gateway.
+  duckduckgo: { baseURL: 'DUCKDUCKGO_BASE_URL' },
 };
 
 const SETTABLE_ENGINE_FIELDS: Array<keyof EngineSettings> = [
@@ -109,6 +112,7 @@ const CANONICAL_ENGINE: Record<string, string> = {
   grok: 'grok-cli',
   http: 'local',
   direct: 'local',
+  ddg: 'duckduckgo',
 };
 
 /**

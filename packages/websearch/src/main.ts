@@ -46,7 +46,7 @@ program
   )
   .option(
     '-e, --engine <name>',
-    'Engine for this run, overriding config (antigravity-cli, tavily, exa, firecrawl, grok-cli, local)',
+    'Engine for this run, overriding config (antigravity-cli, tavily, exa, firecrawl, grok-cli, duckduckgo, local)',
   )
   .option('-m, --model <name>', 'Engine model, where the engine has one')
   .option('--prompt <text>', 'Extra constraints for this run')
@@ -140,11 +140,11 @@ config
         [
           `Created ${CONFIG_PATH}`,
           'Everything is optional. Things you can set:',
-          '  qx-websearch config set engine <antigravity-cli|tavily|exa|firecrawl>   which engine searches',
+          '  qx-websearch config set engine <antigravity-cli|tavily|exa|firecrawl|duckduckgo>   which engine searches',
           '  qx-websearch config set <engine>.<apiKey|bin|model|baseURL|keylessFetch> <value>   engine settings',
           '  qx-websearch config set cooldown <on|off>   quota cooldown failover (default on)',
           '  qx-websearch config set allowPrivateNetwork <true|false>   reach reserved/private ranges (default false)',
-          'Search, page fetch, and X need no settings at all: keyless Firecrawl works out of the box.',
+          'Search, page fetch, and X need no settings at all: keyless Firecrawl and DuckDuckGo work out of the box.',
           '',
         ].join('\n'),
       );

@@ -108,7 +108,9 @@ describe('doctor: search engines', () => {
     const firecrawl = engine(report, 'search', 'firecrawl');
     expect(firecrawl?.ready).toBe(true);
     expect(firecrawl?.enabled).toBe(false);
-    expect(role(report, 'search')?.resolved).toBeNull();
+    // The disabled engine is skipped, but search still resolves: DuckDuckGo
+    // needs no key and no signup either.
+    expect(role(report, 'search')?.resolved).toBe('duckduckgo');
     expect(formatDoctorReport(report)).toMatch(/firecrawl.*disabled/i);
   });
 });

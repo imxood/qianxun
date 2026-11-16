@@ -10,22 +10,22 @@
 
 | 工作 | 引擎 | 可配置吗 |
 | :-- | :-- | :-- |
-| 搜公开网页 | `firecrawl`、`antigravity-cli`、`tavily`、`exa` | 首选引擎加每引擎参与开关 |
+| 搜公开网页 | `firecrawl`、`antigravity-cli`、`tavily`、`exa`、`duckduckgo` | 首选引擎加每引擎参与开关 |
 | 读一个 URL | 首选引擎（若它能抓取），然后是 `firecrawl`、`antigravity-cli`、`local` | 每引擎参与开关 |
 | 搜 X（推特） | `grok-cli` | 每引擎参与开关 |
 
-搜索顺序固定为 `firecrawl`、`antigravity-cli`、`tavily`、`exa`。抓取顺序是 `firecrawl`、`antigravity-cli`、`local`。每个引擎默认都参与。`engines.<name>.enabled: false` 会先排除一个引擎，可用性再过滤剩余名单，额度冷却最后重排就绪链（见下文）。Firecrawl 领跑两条链，因为它的免注册通道在裸机上就能用，不要账号不要 key。
+搜索顺序固定为 `firecrawl`、`antigravity-cli`、`tavily`、`exa`、`duckduckgo`。抓取顺序是 `firecrawl`、`antigravity-cli`、`local`。每个引擎默认都参与。`engines.<name>.enabled: false` 会先排除一个引擎，可用性再过滤剩余名单，额度冷却最后重排就绪链（见下文）。Firecrawl 领跑两条链，因为它的免注册通道在裸机上就能用，不要账号不要 key。DuckDuckGo 收在搜索链末尾，因为它不要 key、不要账号、不要额度，额度用光时它仍能答。
 
 从这张表能推出两个事实，它们回答大多数问题：
 
 - **单页抓取零配置可用。** `local` 引擎零安装，默认是抓取的最后兜底。只有用户明确禁用它时才会离开自动链。
-- **网页搜索可在 Firecrawl 免注册免费额度上运行**（每月 1,000 credits，无需注册）。配置了 `engine` 时以配置为准。搜索链不含 `local`，因为 `local` 不能搜索。Firecrawl 被限流时，搜索至少还需要一个带 key 的引擎或 `agy` 作为后备。抓取仍有 `local` 兜底。
+- **网页搜索可在 Firecrawl 免注册免费额度上运行**（每月 1,000 credits，无需注册）。配置了 `engine` 时以配置为准。搜索链不含 `local`，因为 `local` 不能搜索。Firecrawl 被限流时，搜索还有 `duckduckgo` 兜底（免 key），另外也可以配一个带 key 的引擎或 `agy`。抓取仍有 `local` 兜底。
 
 X 是独立语料，不是竞争的搜索引擎，所以它永远不会顶替网页搜索。`--source` 选语料，`--engine` 选工具。
 
 ## 零配置
 
-qx-websearch 没有配置文件也能跑：抓取有 `local` 兜底，搜索走 Firecrawl 的免注册免费额度。搜索没有 local 后备（`local` 不能搜索），所以 Firecrawl 被限流时需要一个带 key 的引擎或 `agy`。它看这台机器上有什么，用最好的那个。只有用户想改变这一点时才需要建配置。
+qx-websearch 没有配置文件也能跑：抓取有 `local` 兜底，搜索走 Firecrawl 的免注册免费额度，额度用光时还有免 key 的 `duckduckgo` 兜底。它看这台机器上有什么，用最好的那个。只有用户想改变这一点时才需要建配置。
 
 首选的免费升级是 Antigravity CLI，它写带引用的综述，一个工具同时覆盖搜索和抓取，还不要 key：
 
@@ -66,18 +66,18 @@ JSON 不支持注释，所以每个字段的说明在这里：
 
 | 字段 | 类型 | 作用范围 | 含义 |
 | :-- | :-- | :-- | :-- |
-| `engine` | string | 顶层 | 由哪个引擎搜索。空表示自动（用本机可用的最好那个）。取值 `antigravity-cli`、`tavily`、`exa`、`firecrawl` 之一。别名 `agy`、`antigravity`、`grok`、`http`、`direct` 也接受，会归一为正式名。 |
+| `engine` | string | 顶层 | 由哪个引擎搜索。空表示自动（用本机可用的最好那个）。取值 `antigravity-cli`、`tavily`、`exa`、`firecrawl`、`duckduckgo` 之一。别名 `agy`、`antigravity`、`grok`、`http`、`direct`、`ddg` 也接受，会归一为正式名。 |
 | `cooldown` | `"on"` / `"off"` | 顶层 | 额度冷却故障转移。默认开。关掉后不读不写任何状态，路由与从前完全一致。 |
 | `allowPrivateNetwork` | boolean | 顶层 | 允许本地抓取器访问私有或保留地址，包括 VPN 使用的其他保留地址段和 hosts 文件加速器。默认 `false`。DNS 返回的 `198.18.0.0/15` 地址已按 fake-ip 占位值放行，无需此开关。在 URL 中直写该地址段，开关关闭时仍会被拦截。此设置从不授权 Firecrawl 云端披露，URL 中直写的私有和保留目标始终不会发往云端。对于 DNS 结果，只有应用 fake-ip 例外后所有地址仍被判为私有或保留地址时，Firecrawl 才会拒绝披露。 |
 | `engines` | object | 顶层 | 按引擎正式名分组的每引擎设置。 |
 | `engines.<name>.enabled` | boolean | 所有引擎 | 是否允许自动路由使用该引擎。省略表示启用。设为 `false` 会排除它，设为 `true` 会删除覆盖并回到内置默认。单次显式 `--engine` 仍会强制使用该引擎。 |
 | `engines.<name>.apiKey` | string | `tavily`、`exa`、`firecrawl` | 一个 API key，或用英文逗号分隔的多个 key。解析时会忽略空白和空项。鉴权、限流或配额失败时按顺序轮换 key。网络、5xx 或解析失败时直接切换下一个引擎。也可用环境变量 `TAVILY_API_KEY` / `EXA_API_KEY` / `FIRECRAWL_API_KEY`，环境变量优先于文件。 |
-| `engines.<name>.baseURL` | string | `tavily`、`exa`、`firecrawl` | 替换官方主机的接口地址：兼容的第三方网关、代理、自建部署。必须是完整的 http(s) URL。也可用环境变量 `TAVILY_BASE_URL` / `EXA_BASE_URL` / `FIRECRAWL_BASE_URL`。设为空即取消。详见下方端点一节。 |
+| `engines.<name>.baseURL` | string | `tavily`、`exa`、`firecrawl`、`duckduckgo` | 替换官方主机的接口地址：兼容的第三方网关、代理、自建部署。必须是完整的 http(s) URL。也可用环境变量 `TAVILY_BASE_URL` / `EXA_BASE_URL` / `FIRECRAWL_BASE_URL` / `DUCKDUCKGO_BASE_URL`。设为空即取消。详见下方端点一节。 |
 | `engines.firecrawl.keylessFetch` | boolean | `firecrawl` | 允许 Firecrawl 在无 key 时抓取公网页面。默认 `true`（免注册抓取开箱即开）。设为 `false` 可让自动抓取远离 Firecrawl 云端。配置了 key 或显式选择 Firecrawl 引擎时仍会启用。 |
 | `engines.<name>.bin` | string | `antigravity-cli`、`grok-cli` | 该引擎 CLI 的路径。默认在 `PATH` 上找 `agy` 和 `grok`。 |
 | `engines.<name>.model` | string | `antigravity-cli` | 引擎使用的模型。默认 `gemini-3.6-flash-low`。 |
 
-`local`（内置抓取器）和 `grok-cli` 不需要凭据，但都接受通用的 `enabled` 开关。老文件把 `allowPrivateNetwork` 存在 `engines.http.allowPrivateNetwork` 下，或存成字符串 `"true"`/`"false"` 的，读取时会自动提升为顶层布尔值。
+`local`（内置抓取器）、`duckduckgo` 和 `grok-cli` 不需要凭据，但三者都接受通用的 `enabled` 开关。老文件把 `allowPrivateNetwork` 存在 `engines.http.allowPrivateNetwork` 下，或存成字符串 `"true"`/`"false"` 的，读取时会自动提升为顶层布尔值。
 
 ```bash
 qx-websearch config set engine tavily            # 选定搜索引擎
@@ -149,6 +149,18 @@ qx-websearch config set firecrawl.keylessFetch false   # 让自动抓取不走�
 
 每次 Firecrawl 抓取花一个 credit 并强制重新爬。qx-websearch 发送 `maxAge: 0`，关掉 Firecrawl 默认的多天缓存，所以抓取永远不会拿到过期内容。这个取舍是故意的：一次抓取一个 credit，换来内容是新的，这正是工具的意义。想省 credits 不要新鲜度的话，Firecrawl 不是该选的引擎。
 
+### duckduckgo（搜索，免密钥）
+
+搜索链的最后一个引擎，也是唯一永远用不完的：DuckDuckGo 的公开搜索页不要 key、不要账号、不要额度。无需任何配置。
+
+```bash
+qx-websearch -q "<query>" -e duckduckgo     # 单次强制使用
+```
+
+它读的是 DuckDuckGo 自己的 HTML 搜索页，所以结果是排好序的链接加摘要，没有综述：证据在 `items` 里，`summary` 只是前几条标题的机械拼接。它先读 `html.duckduckgo.com`，这一页没有结果时回落到 `lite.duckduckgo.com`；两页模板不同，一处改版不会同时瞎。端点只答浏览器，其他 UA 会拿到挑战页且没有结果，所以引擎发浏览器 UA，拿到挑战页时报错而不是报空结果。
+
+整条搜索链都是免费的，但排在它前面的引擎通常更好：Firecrawl 写综述，agy 会读页面思考，Tavily 和 Exa 用自己的模型作答。DuckDuckGo 是它们底下的地板，不是替代品。它只把查询词发给 DuckDuckGo，只读公开搜索页。
+
 ### 第三方兼容端点（tavily、exa、firecrawl）
 
 三个 HTTP 引擎可以指向任何与官方 API 同协议的端点：转售网关、区域代理、自建部署。设置 `baseURL` 后，引擎在它上面拼各自的文档路径（tavily 和 exa 是 `/search`，firecrawl 是 `/v2/search` 和 `/v2/scrape`），所以 base 为 `https://gw.example.com/tavily` 时会请求 `https://gw.example.com/tavily/search`。
@@ -162,6 +174,8 @@ qx-websearch config set tavily.baseURL ""        # 回到官方端点
 ```
 
 API key 会发给 base 指定的主机。这正是功能的意义，也正是信任决定：只指向你愿意把这个 key 交出去的主机。
+
+DuckDuckGo 也接受 `baseURL`，同样不涉及 key：它替换两个官方主机，并在后面拼 `/html/`，所以 base 为 `https://mirror.example.com` 时读的是 `https://mirror.example.com/html/`。配了 base 就只用它，不再回落到官方 lite 页，查询词因此不会跑到 DuckDuckGo。
 
 ### grok-cli（X，随 SuperGrok 或 X Premium 订阅）
 
@@ -209,7 +223,8 @@ qx-websearch state clear               # 立即忘掉所有冷却
 
 ## 故障排查
 
-- `firecrawl rejected the keyless request`：免注册访问暂不可用或达到限额。配置免费 Firecrawl key，等待每日额度恢复，或改用其他引擎。搜索没有 `local` 后备（`local` 不能搜索）。
+- `firecrawl rejected the keyless request`：免注册访问暂不可用或达到限额。配置免费 Firecrawl key，等待每日额度恢复，或改用其他引擎。搜索没有 `local` 后备（`local` 不能搜索），但 `duckduckgo` 不要 key，额度用光时它照样能答。
+- `DuckDuckGo answered HTTP 202 with a bot challenge`：DuckDuckGo 限流了这台机器的 IP。等一会儿，或用 `-e` 强制换引擎。
 - agy 的额度报错：每周免费额度用完了。加一个带 key 的搜索引擎，或等报错里写的重置时间。冷却开着时，agy 会被自动挪到最后直到重置。
 - `exa is out of credits` / `firecrawl is out of credits`：当前额度用完了。其他搜索引擎会自动接手，冷却把耗尽的挪到最后直到恢复。
 - `Blocked private network target`：SSRF 防护。用户在 VPN 后面的话，用 `--allow-private-network` 重试。

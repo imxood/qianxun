@@ -110,6 +110,7 @@ const SUMMARY = {
     },
     exa: { baseURL: '', model: '', hasKey: false, keySource: null, enabled: false },
     firecrawl: { baseURL: '', model: '', hasKey: false, keySource: null, enabled: true },
+    duckduckgo: { baseURL: '', model: '', hasKey: false, keySource: null, enabled: true },
     'grok-cli': { baseURL: '', model: '', hasKey: false, keySource: null, enabled: true },
     local: { baseURL: '', model: '', hasKey: false, keySource: null, enabled: true },
   },
@@ -248,6 +249,7 @@ describe('a save carries only what the save is about', () => {
         tavily: true,
         exa: false,
         firecrawl: true,
+        duckduckgo: true,
         'grok-cli': true,
         local: true,
       },
@@ -567,6 +569,7 @@ describe('the automatic engine chain lists what this machine can actually search
       'tavily',
       'exa',
       'firecrawl',
+      'duckduckgo',
       'grok-cli X search only',
     ]);
     expect(view.texts.some((text) => /status is unavailable/i.test(text))).toBe(true);
@@ -737,6 +740,7 @@ describe('the preference list offers only engines a preference can mean', () => 
       'tavily',
       'exa',
       'firecrawl',
+      'duckduckgo',
       'grok-cli',
     ]);
   });
@@ -756,6 +760,17 @@ describe('the preference list offers only engines a preference can mean', () => 
       'firecrawl (keyless free tier)',
     );
     expect(view.options.find((option) => option.value === 'tavily')?.label).toBe('tavily');
+  });
+
+  it('marks duckduckgo as keyless too', () => {
+    // It needs no key and no signup, so the menu says so instead of leaving a
+    // reader to wonder what configuring it takes.
+    const view = render(SUMMARY);
+    expect(view.options.find((option) => option.value === 'duckduckgo')?.label).toBe(
+      'duckduckgo (keyless free tier)',
+    );
+    const picked = render({ ...SUMMARY, engine: 'duckduckgo' });
+    expect(picked.texts.some((text) => /no key, no endpoint, no signup/.test(text))).toBe(true);
   });
 
   it('says it in Chinese under a Chinese card', () => {

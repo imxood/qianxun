@@ -20,7 +20,15 @@ window.__ModuleLoader__.load({
 
     // The engines the card offers, in the order the docs introduce them. The
     // host half carries the same list; both sides name what they show.
-    var ENGINES = ['antigravity-cli', 'tavily', 'exa', 'firecrawl', 'grok-cli', 'local'];
+    var ENGINES = [
+      'antigravity-cli',
+      'tavily',
+      'exa',
+      'firecrawl',
+      'duckduckgo',
+      'grok-cli',
+      'local',
+    ];
 
     // The chain is a row of search engines, so the page fetcher is not in it.
     // `local` reads a URL it is handed and searches for nothing, and a tickbox
@@ -55,6 +63,7 @@ window.__ModuleLoader__.load({
         discard: 'Discard',
         cliNote: 'This engine runs a local command-line tool: no key, no endpoint.',
         localNote: 'The built-in fetcher reads pages directly: no key, no endpoint.',
+        ddgNote: 'Keyless web search: no key, no endpoint, no signup.',
         envNote:
           'This key comes from an environment variable, which overrides the config file. Clear the variable to let a saved key take effect.',
         autoTitle: 'Automatic engine chain',
@@ -92,6 +101,7 @@ window.__ModuleLoader__.load({
         discard: '放弃修改',
         cliNote: '该引擎走本机命令行工具，无需密钥和接口地址。',
         localNote: '内置抓取器直连读取网页，无需密钥和接口地址。',
+        ddgNote: '免密钥网页搜索：无需密钥、接口地址和注册。',
         envNote: '该密钥来自环境变量，环境变量优先于配置文件。清掉变量后保存的密钥才会生效。',
         autoTitle: '自动引擎链',
         autoHint: '勾选后可参与故障转移。这里只列出本机已就绪的引擎。',
@@ -717,7 +727,9 @@ window.__ModuleLoader__.load({
                       h(
                         'option',
                         { key: name, value: name, style: optionPaint },
-                        name === 'firecrawl' ? `${name}${t.keylessSuffix}` : name,
+                        name === 'firecrawl' || name === 'duckduckgo'
+                          ? `${name}${t.keylessSuffix}`
+                          : name,
                       ),
                     ),
                   ),
@@ -728,7 +740,14 @@ window.__ModuleLoader__.load({
                 ? hint(t.pickToConfigure, 'unpinned')
                 : canKey
                   ? secretField(t.apiKey, 'apiKey', current.hasKey ? t.stored : t.unset)
-                  : hint(draft.engine === 'local' ? t.localNote : t.cliNote, 'keyless'),
+                  : hint(
+                      draft.engine === 'local'
+                        ? t.localNote
+                        : draft.engine === 'duckduckgo'
+                          ? t.ddgNote
+                          : t.cliNote,
+                      'keyless',
+                    ),
               canKey ? hint(t.apiKeyHint, 'api-key-rotation') : null,
               // The default engine asks for no signup at all. Silence here
               // reads as a key being required, which is the one thing this

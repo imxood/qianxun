@@ -149,7 +149,7 @@ function safeFromCodePoint(codePoint: number): string | null {
   return String.fromCodePoint(codePoint);
 }
 
-function decodeHtmlEntities(text: string): string {
+export function decodeHtmlEntities(text: string): string {
   const namedEntities: Record<string, string> = {
     amp: '&',
     lt: '<',

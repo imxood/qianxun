@@ -1,5 +1,6 @@
 import type { EngineSettings, Role } from '../config.ts';
 import { antigravityCliProvider } from './antigravity.ts';
+import { duckduckgoProvider } from './duckduckgo.ts';
 import { exaProvider } from './exa.ts';
 import { firecrawlProvider } from './firecrawl.ts';
 import { grokCliProvider } from './grok.ts';
@@ -85,6 +86,11 @@ const ENGINES: Record<string, SearchEngine> = {
   tavily: tavilyProvider,
   exa: exaProvider,
   firecrawl: firecrawlProvider,
+  // DuckDuckGo needs no key and no signup: the zero-setup fallback that still
+  // answers when every keyed or cloud engine is out of quota. `ddg` is an
+  // alias so `--engine ddg` reads naturally.
+  duckduckgo: duckduckgoProvider,
+  ddg: duckduckgoProvider,
   'grok-cli': grokCliProvider,
   grok: grokCliProvider,
   // The built-in direct fetcher, canonically `local`. `http` and `direct` stay
@@ -102,8 +108,10 @@ export const ROLE_PREFERENCE: Record<Role, string[]> = {
   // Firecrawl leads: its keyless allowance works on a bare machine with no
   // signup, which is the product's zero-setup promise. agy synthesizes and
   // cites but its weekly quota is small, so it backs Firecrawl up rather than
-  // fronting the chain. Tavily and Exa are keyed backups.
-  search: ['firecrawl', 'antigravity-cli', 'tavily', 'exa'],
+  // fronting the chain. Tavily and Exa are keyed backups. DuckDuckGo closes
+  // the chain: it needs no key and no signup, so it still answers when
+  // Firecrawl's free tier is out of credits and no key was configured.
+  search: ['firecrawl', 'antigravity-cli', 'tavily', 'exa', 'duckduckgo'],
   // Firecrawl runs a cloud browser for JS-heavy pages, keyless by default
   // (opt out with firecrawl.keylessFetch false). agy extracts to a focus. The
   // local needs no setup and returns the page as served, so it stays the

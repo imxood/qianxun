@@ -69,6 +69,7 @@ describe('engine chains per role', () => {
       'firecrawl',
       'antigravity-cli',
       'tavily',
+      'duckduckgo',
     ]);
   });
 
@@ -79,6 +80,7 @@ describe('engine chains per role', () => {
       'antigravity-cli',
       'tavily',
       'exa',
+      'duckduckgo',
     ]);
   });
 
@@ -91,6 +93,7 @@ describe('engine chains per role', () => {
       'antigravity-cli',
       'tavily',
       'exa',
+      'duckduckgo',
     ]);
   });
 
@@ -108,14 +111,19 @@ describe('engine chains per role', () => {
   it('searches through keyless firecrawl on a bare machine', () => {
     // Zero config, nothing installed: search still works, because Firecrawl's
     // REST API accepts unauthenticated calls against its free keyless
-    // allowance (no signup).
-    expect(names(planRole('search', config(), undefined, BARE).chain)).toEqual(['firecrawl']);
+    // allowance (no signup). DuckDuckGo closes the chain: it needs no key
+    // either, so a machine whose keyless quota is spent still has an engine.
+    expect(names(planRole('search', config(), undefined, BARE).chain)).toEqual([
+      'firecrawl',
+      'duckduckgo',
+    ]);
   });
 
   it('leaves a disabled ready engine out of the automatic chain', () => {
     const disabled = config({ engines: { firecrawl: { enabled: false } } });
     expect(names(planRole('search', disabled, undefined, WITH_AGY).chain)).toEqual([
       'antigravity-cli',
+      'duckduckgo',
     ]);
   });
 
@@ -127,7 +135,8 @@ describe('engine chains per role', () => {
         exa: { apiKey: ',,' },
       },
     });
-    expect(planRole('search', commaOnly, undefined, BARE).chain).toEqual([]);
+    // No keyed engine joins the chain; the keyless DuckDuckGo still does.
+    expect(names(planRole('search', commaOnly, undefined, BARE).chain)).toEqual(['duckduckgo']);
 
     const firecrawlOptOut = config({
       engines: { firecrawl: { apiKey: ',,', keylessFetch: false }, local: { enabled: false } },
@@ -348,7 +357,7 @@ describe('cooldown reorders the chain without changing the base order', () => {
       WITH_AGY,
       cooling({ tavily: FUTURE }),
     );
-    expect(names(chain)).toEqual(['firecrawl', 'antigravity-cli', 'exa', 'tavily']);
+    expect(names(chain)).toEqual(['firecrawl', 'antigravity-cli', 'exa', 'duckduckgo', 'tavily']);
     expect(notes.join(' ')).toMatch(/tavily engine is cooling until 2999/);
   });
 
@@ -366,11 +375,12 @@ describe('cooldown reorders the chain without changing the base order', () => {
       'antigravity-cli',
       'tavily',
       'exa',
+      'duckduckgo',
     ]);
 
     const fullyCooling = cooling({ 'tavily::key:0': FUTURE, 'tavily::key:1': FUTURE });
     const { chain, notes } = planRole('search', multiKey, undefined, WITH_AGY, fullyCooling);
-    expect(names(chain)).toEqual(['firecrawl', 'antigravity-cli', 'exa', 'tavily']);
+    expect(names(chain)).toEqual(['firecrawl', 'antigravity-cli', 'exa', 'duckduckgo', 'tavily']);
     expect(notes.join(' ')).toMatch(/tavily engine is cooling/);
   });
 
@@ -382,8 +392,9 @@ describe('cooldown reorders the chain without changing the base order', () => {
       firecrawl: FUTURE,
     });
     const { chain } = planRole('search', keyed, undefined, WITH_AGY, cd);
-    // All cooling means the base order is unchanged, and nothing is dropped.
-    expect(names(chain)).toEqual(['firecrawl', 'antigravity-cli', 'tavily', 'exa']);
+    // Every keyed engine is cooling, so only the keyless DuckDuckGo is not
+    // demoted, and it leads. Nothing is dropped.
+    expect(names(chain)).toEqual(['duckduckgo', 'firecrawl', 'antigravity-cli', 'tavily', 'exa']);
   });
 
   it('demotes a cooling firecrawl below the local floor on fetch', () => {
@@ -418,7 +429,7 @@ describe('cooldown reorders the chain without changing the base order', () => {
       WITH_AGY,
       cooling({ tavily: PAST }),
     );
-    expect(names(chain)).toEqual(['firecrawl', 'antigravity-cli', 'tavily', 'exa']);
+    expect(names(chain)).toEqual(['firecrawl', 'antigravity-cli', 'tavily', 'exa', 'duckduckgo']);
     expect(notes).toEqual([]);
   });
 });

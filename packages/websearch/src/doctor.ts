@@ -253,6 +253,17 @@ function diagnoseEngine(
     };
   }
 
+  if (engine.name === 'duckduckgo') {
+    // Keyless by design: no key, no signup, nothing to install.
+    return {
+      engine: engine.name,
+      enabled,
+      ready: true,
+      reason:
+        'keyless: works with no key and no signup (reads DuckDuckGo\'s public search page).',
+    };
+  }
+
   if (engine.name === 'grok-cli') {
     const bin = settings.bin || 'grok';
     const binPresent = commandOnPath(bin, env);
