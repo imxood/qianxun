@@ -1862,11 +1862,13 @@ impl Db {
 pub const SESSION_SLIDING_SECS: i64 = 7 * 24 * 3600;
 pub const SESSION_ABSOLUTE_SECS: i64 = 30 * 24 * 3600;
 
-/// KV 同步命名空间白名单（docs/19 §契约四命名空间）：写路径与 console 浏览共用。
-/// `dsh.profile.<名>.config` 是模式族，中段非空；其余三个精确匹配。
+/// KV 同步命名空间白名单（docs/19 §7.2 四族 + 实测实现两族）：写路径与 console 浏览共用。
+/// `dsh.profile.<名>.config` 是模式族，中段非空；其余精确匹配。
+/// `dsh-home`/`skills` 是 PC 同步实际认领的两族（src-tauri/src/sync/remote.rs:531-534），
+/// 2026-11-17 补入：B3 首版只放 docs/19 四族导致线上 skills/dsh-home 推送被 403 拒收。
 pub fn kv_namespace_allowed(namespace: &str) -> bool {
     match namespace {
-        "qianxun.settings" | "qianxun.mobileui" | "plugins.pinned" => true,
+        "qianxun.settings" | "qianxun.mobileui" | "plugins.pinned" | "dsh-home" | "skills" => true,
         _ => {
             namespace.starts_with("dsh.profile.")
                 && namespace.ends_with(".config")
@@ -2570,6 +2572,8 @@ mod tests {
         assert!(kv_namespace_allowed("qianxun.settings"));
         assert!(kv_namespace_allowed("qianxun.mobileui"));
         assert!(kv_namespace_allowed("plugins.pinned"));
+        assert!(kv_namespace_allowed("dsh-home"));
+        assert!(kv_namespace_allowed("skills"));
         assert!(kv_namespace_allowed("dsh.profile.default.config"));
         assert!(!kv_namespace_allowed("dsh.profile..config"));
         assert!(!kv_namespace_allowed("dsh.profile.x.config.extra"));

@@ -2596,6 +2596,9 @@ async fn kv白名单写拦截与console只读() {
     assert_eq!(put("dsh.profile..config", "k").await, StatusCode::FORBIDDEN);
     assert_eq!(put("qianxun.settings", "theme").await, StatusCode::OK);
     assert_eq!(put("dsh.profile.default.config", "ui").await, StatusCode::OK);
+    // 实测实现两族（PC sync 认领 dsh-home/skills）必须放行，否则线上同步被拒收。
+    assert_eq!(put("skills", "manifest").await, StatusCode::OK);
+    assert_eq!(put("dsh-home", "AGENTS.md").await, StatusCode::OK);
 
     let session = console_session(&client, &edge).await;
     let (status, _, body) =
@@ -2603,7 +2606,7 @@ async fn kv白名单写拦截与console只读() {
     assert_eq!(status, StatusCode::OK);
     let list: serde_json::Value = serde_json::from_slice(&body).expect("kv 列表");
     let entries = list["entries"].as_array().expect("entries");
-    assert_eq!(entries.len(), 2, "白名单外条目不可见");
+    assert_eq!(entries.len(), 4, "白名单外条目不可见");
     // 只读查看：值本体回 JSON；白名单外/不存在一律 404。
     let (status, _, body) = request_with_session(
         &client,
