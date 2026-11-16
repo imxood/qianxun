@@ -91,6 +91,10 @@ dependencies:
   # 运行时授权才允许 grant。11.x 要求 compileSdk 34+（本工程 36）。
   permission_handler: ^11.4.0
 
+  # 外链交系统浏览器（docs/34 §5 B0）：DSH 页面里的 http/https/mailto
+  # 链接此前只写日志不打开。canLaunchUrl 兜底 + 失败 SnackBar。
+  url_launcher: ^6.3.0
+
 dev_dependencies:
   flutter_test:
     sdk: flutter

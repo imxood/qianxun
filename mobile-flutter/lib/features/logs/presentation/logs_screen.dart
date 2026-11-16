@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -7,6 +9,7 @@ import '../../../app/theme/qx_type.dart';
 import '../../../core/qx_log.dart';
 import '../../../../app/theme/qx_semantic.dart';
 import '../../../app/theme/qx_tokens.dart';
+import '../../../shared/widgets/confirm_dialog.dart';
 
 /// 日志页。
 ///
@@ -26,26 +29,45 @@ class LogsScreen extends ConsumerStatefulWidget {
 class _LogsScreenState extends ConsumerState<LogsScreen> {
   /// null = 全部。
   QxLevel? _minLevel;
-  final bool _autoScroll = true;
   final _scroll = ScrollController();
   String _query = '';
+
+  /// 用户是否停在底部。只有贴底时新条目才自动跟随；上翻阅读时不打扰。
+  bool _atBottom = true;
+  StreamSubscription<QxLogEntry>? _logSub;
+
+  /// 距底部 24px 以内都算「在底部」（容忍一行半行的误差）。
+  static const double _bottomSlack = 24;
 
   @override
   void initState() {
     super.initState();
-    // 新条目到达时贴底——除非用户正在往上翻找东西。
-    qxlog.stream.listen((_) {
-      if (!mounted || !_autoScroll) return;
+    _scroll.addListener(_onScroll);
+    _logSub = qxlog.stream.listen((_) {
+      if (!mounted) return;
+      // 先记下跟随意图再 setState：新行撑高内容的瞬间，滚动度量通知
+      // 可能把 _atBottom 暂时翻成 false，不能让它吞掉这次跟随。
+      final follow = _atBottom;
+      setState(() {});
+      if (!follow) return;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_scroll.hasClients) {
-          _scroll.jumpTo(_scroll.position.maxScrollExtent);
-        }
+        if (!mounted || !_scroll.hasClients) return;
+        _scroll.jumpTo(_scroll.position.maxScrollExtent);
+        _atBottom = true;
       });
     });
   }
 
+  void _onScroll() {
+    if (!_scroll.hasClients) return;
+    final pos = _scroll.position;
+    _atBottom = pos.pixels >= pos.maxScrollExtent - _bottomSlack;
+  }
+
   @override
   void dispose() {
+    _logSub?.cancel();
+    _scroll.removeListener(_onScroll);
     _scroll.dispose();
     super.dispose();
   }
@@ -155,29 +177,19 @@ class _LogsScreenState extends ConsumerState<LogsScreen> {
     );
   }
 
-  void _onMenu(String value) {
+  Future<void> _onMenu(String value) async {
     if (value != 'clear') return;
-    showDialog<void>(
-      context: context,
-      builder: (d) => AlertDialog(
-        title: const Text('清空日志？'),
-        content: const Text('内存与磁盘上的日志都会被删除，且不可恢复。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(d),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () {
-              qxlog.clear();
-              Navigator.pop(d);
-              setState(() {});
-            },
-            child: const Text('清空'),
-          ),
-        ],
-      ),
+    final ok = await showConfirmDialog(
+      context,
+      title: '清空日志？',
+      message: '内存与磁盘上的日志都会被删除，且不可恢复。',
+      confirmLabel: '清空',
+      destructive: true,
     );
+    if (!ok || !mounted) return;
+    await qxlog.clear();
+    // clear() 不发 stream 事件，手动刷新一次回到空态。
+    if (mounted) setState(() {});
   }
 
   Future<void> _share(int count) async {

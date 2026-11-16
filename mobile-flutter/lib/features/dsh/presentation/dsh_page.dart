@@ -26,7 +26,9 @@ import '../../../data/dsh/pair_url.dart';
 import '../../../data/server/qx_server_client.dart';
 import '../../../data/store/connection_store.dart';
 import 'dsh_credential.dart';
+import 'external_link.dart';
 import 'webview_file_chooser.dart';
+import 'webview_progress.dart';
 // 原生 WebSocket 桥（华为 WebView send() 丢帧 bug 的绕行，§16）。
 // 原生 WS 桥门控(§16):仅华为系设备启用桥;非华为走标准 WebView WS。
 // 返回键三级递进的判定（`decideBackAction` / `DshBackAction`）在
@@ -68,6 +70,9 @@ class _DshPageState extends ConsumerState<DshPage> {
   WebViewController? _controller;
 
   String? _loadError;
+
+  /// 主文档加载进度 0–100（onProgressChanged 驱动，100 隐藏进度条）。
+  int _progress = 0;
 
   // 老 WebView API 补丁(§16.8 华为 114 内核缺 Promise.withResolvers/
   // AbortSignal.any/URL.canParse,client 每次连接尝试即崩)。通用注入:
@@ -252,7 +257,12 @@ class _DshPageState extends ConsumerState<DshPage> {
             final parsed = Uri.tryParse(uri);
             qxlog.info(
                 'dsh', '页面开始加载 ${parsed?.host ?? '?'}${parsed?.path ?? ''}');
-            if (mounted) setState(() => _loadError = null);
+            if (mounted) {
+              setState(() {
+                _loadError = null;
+                _progress = 0;
+              });
+            }
             // 老 WebView polyfill(§16.8):通用注入,先于页面 bundle。
             // 用 State 字段而非局部变量:链式构造期局部变量还没声明。
             final live = _controller;
@@ -266,6 +276,9 @@ class _DshPageState extends ConsumerState<DshPage> {
             // 的 custom.js,部署在 <DSH_HOME>/mobile-access/custom.js)没
             // 生效时注入壳自带的兜底。机理见 [_ensureKeyboardFallback]。
             await _ensureKeyboardFallback();
+          },
+          onProgress: (progress) {
+            if (mounted) setState(() => _progress = progress);
           },
           onWebResourceError: (error) {
             // ⚠️ 只上报**主文档**错误。子资源（字体/图片）失败在移动网络上
@@ -475,7 +488,7 @@ class _DshPageState extends ConsumerState<DshPage> {
   /// `?token=<64hex>` 会跟着进路由栈与浏览历史，token 只进 cookie。
 
   void _openExternally(String url) {
-    qxlog.info('dsh', '外部链接交系统浏览器：$url');
+    unawaited(openExternalLink(context, url));
   }
 
   void _onShellMessage(String raw) {
@@ -632,7 +645,18 @@ class _DshPageState extends ConsumerState<DshPage> {
     //   AndroidWebViewWidgetCreationParams(
     //     controller: controller.platform,
     //     displayWithHybridComposition: true)));
-    return WebViewWidget(controller: controller);
+    // 进度条 overlay 在 WebView 顶部：不改 WebView 尺寸（键盘策略依赖）。
+    return Stack(
+      children: [
+        WebViewWidget(controller: controller),
+        Positioned(
+          top: 0,
+          left: 0,
+          right: 0,
+          child: DshProgressBar(progress: _progress),
+        ),
+      ],
+    );
   }
 }
 

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 启动窗口背景 = app 深色主题画布色，消除启动白闪（docs/34 §5 B0）。
+         色值来源：lib/app/theme/qx_semantic.dart QxSemantic.dark.canvas。
+         改主题画布色时同步改这里。 -->
+    <color name="qx_canvas">#FF0B0E13</color>
+</resources>

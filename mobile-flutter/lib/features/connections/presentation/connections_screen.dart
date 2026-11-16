@@ -12,6 +12,7 @@ import '../../../data/dsh/pair_url.dart';
 import '../../../data/server/pair_code.dart';
 import '../../../data/server/qx_server_client.dart' show FleetDevice;
 import '../../../data/store/connection_store.dart';
+import '../../../shared/widgets/confirm_dialog.dart';
 import '../../../shared/widgets/primitives.dart';
 import '../../server/application/server_fleet_controller.dart';
 import '../../server/presentation/pair_scan_sheet.dart';
@@ -427,9 +428,17 @@ Future<void> _showRowMenu(
             label: '删除连接',
             icon: Icons.delete_outline,
             destructive: true,
-            onTap: () {
+            onTap: () async {
               Navigator.pop(sheetContext);
-              controller.remove(conn.id);
+              if (!context.mounted) return;
+              final ok = await showConfirmDialog(
+                context,
+                title: '删除连接',
+                message: '「${conn.name}」的配对信息将被删除，需重新配对才能连接。',
+                confirmLabel: '删除',
+                destructive: true,
+              );
+              if (ok) controller.remove(conn.id);
             },
           ),
           const SizedBox(height: QxSpace.s),
@@ -648,36 +657,49 @@ class _ServerDeviceRow extends StatelessWidget {
   }
 }
 
-/// 服务器段空态/加载中。
-class _ServerEmptyHint extends StatelessWidget {
+/// 服务器段空态/加载中。空态给一个动作（docs/34 §4.1）。
+class _ServerEmptyHint extends ConsumerWidget {
   const _ServerEmptyHint({required this.loading});
 
   final bool loading;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: QxSpace.l),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (loading) ...[
-            const SizedBox(
-              width: 14,
-              height: 14,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            ),
-            const SizedBox(width: QxSpace.s),
-          ],
-          Expanded(
-            child: Text(
-              loading ? '正在从服务器同步设备…' : '服务器上还没有设备',
-              style: QxType.caption.copyWith(
-                color:
-                    theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
+          Row(
+            children: [
+              if (loading) ...[
+                const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: QxSpace.s),
+              ],
+              Expanded(
+                child: Text(
+                  loading ? '正在从服务器同步设备…' : '服务器上还没有设备',
+                  style: QxType.caption.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant
+                        .withValues(alpha: 0.7),
+                  ),
+                ),
               ),
-            ),
+            ],
           ),
+          if (!loading) ...[
+            const SizedBox(height: QxSpace.s),
+            TextButton.icon(
+              onPressed: () => showAddConnectionSheet(context, ref),
+              icon: const Icon(Icons.add, size: 18),
+              label: const Text('添加设备'),
+            ),
+          ],
         ],
       ),
     );
@@ -738,9 +760,18 @@ Future<void> _showServerMenu(BuildContext context, WidgetRef ref) {
             label: '移除此服务器',
             icon: Icons.cloud_off_outlined,
             destructive: true,
-            onTap: () {
+            onTap: () async {
               Navigator.pop(sheetContext);
-              _clearServerAndNotify(context, fleetController);
+              if (!context.mounted) return;
+              final ok = await showConfirmDialog(
+                context,
+                title: '移除此服务器',
+                message: '将删除本机的服务器配对记录，服务器侧注册不受影响。',
+                confirmLabel: '移除',
+                destructive: true,
+              );
+              if (!ok || !context.mounted) return;
+              await _clearServerAndNotify(context, fleetController);
             },
           ),
           const SizedBox(height: QxSpace.s),

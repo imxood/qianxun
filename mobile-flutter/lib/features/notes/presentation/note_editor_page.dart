@@ -8,6 +8,7 @@ import '../../../app/theme/qx_semantic.dart';
 import '../../../app/theme/qx_tokens.dart';
 import '../../../app/theme/qx_type.dart';
 import '../../../data/notes/notes_store.dart';
+import '../../../shared/widgets/confirm_dialog.dart';
 import '../../server/application/server_fleet_controller.dart'
     show fleetConnectionsProvider;
 import '../application/notes_controller.dart';
@@ -38,11 +39,15 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
   Timer? _max;
   bool _loaded = false;
   bool _deleted = false;
+  // initState 捕获控制器引用:dispose 里不能用 ref——整树卸载时
+  // ProviderScope 先于本页销毁,ref 已失效(riverpod 限制)。
+  late final NotesController _controller;
 
   @override
   void initState() {
     super.initState();
-    final entry = ref.read(notesControllerProvider.notifier).store.entry(widget.noteId);
+    _controller = ref.read(notesControllerProvider.notifier);
+    final entry = _controller.store.entry(widget.noteId);
     _title = TextEditingController(text: entry?.title ?? '');
     _body = TextEditingController(text: entry?.body ?? '');
     _loaded = entry != null;
@@ -54,8 +59,7 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
     _idle?.cancel();
     _max?.cancel();
     if (_loaded && !_deleted) {
-      final controller = ref.read(notesControllerProvider.notifier);
-      controller.flushIdle();
+      _controller.flushIdle();
     }
     _title.dispose();
     _body.dispose();
@@ -95,12 +99,39 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
     }
     if (_deleted || entry == null) {
       // 已被删(本地/远端墓碑):直接回列表。
+      // entry 只是还没装载好(冷启动深链)时先转圈等待;没有列表可回
+      // (canPop=false,深链直达)就留在本页,等下面的补装载接管。
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (context.mounted && Navigator.of(context).canPop()) {
           Navigator.of(context).pop();
         }
       });
-      return const Scaffold(body: SizedBox.shrink());
+      return Scaffold(
+        body: _deleted
+            ? const SizedBox.shrink()
+            : const Center(child: CircularProgressIndicator()),
+      );
+    }
+
+    if (!_loaded) {
+      // initState 时 entry 未就绪(冷启动深链):现在出现了,补装载。
+      // 此前输入会被 _onChanged 静默丢弃——这里把已输入的内容保留并
+      // 触发补保存;没输入过则装入现有内容。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _loaded || _deleted) return;
+        final current = ref
+            .read(notesControllerProvider.notifier)
+            .store
+            .entry(widget.noteId);
+        if (current == null || current.deleted) return;
+        final typed = _title.text.isNotEmpty || _body.text.isNotEmpty;
+        if (!typed) {
+          _title.text = current.title;
+          _body.text = current.body;
+        }
+        _loaded = true;
+        if (typed) _onChanged();
+      });
     }
 
     return PopScope(
@@ -161,24 +192,14 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
   }
 
   Future<void> _delete(BuildContext context) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('删除笔记'),
-        content: const Text('将从服务器删除这条笔记。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
+    final ok = await showConfirmDialog(
+      context,
+      title: '删除笔记',
+      message: '将从服务器删除这条笔记。',
+      confirmLabel: '删除',
+      destructive: true,
     );
-    if (ok != true) return;
+    if (!ok) return;
     _deleted = true;
     await ref.read(notesControllerProvider.notifier).deleteNote(widget.noteId);
     if (context.mounted && Navigator.of(context).canPop()) {

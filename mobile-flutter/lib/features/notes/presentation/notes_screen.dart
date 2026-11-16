@@ -1,10 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../../app/theme/qx_semantic.dart';
 import '../../../app/theme/qx_tokens.dart';
 import '../../../app/theme/qx_type.dart';
 import '../../../data/notes/notes_store.dart';
+import '../../../shared/widgets/confirm_dialog.dart';
+import '../../../shared/widgets/primitives.dart';
 import '../application/notes_controller.dart';
 import 'note_editor_page.dart';
 
@@ -82,54 +85,56 @@ class NotesScreen extends ConsumerWidget {
 }
 
 /// 未绑定服务器:笔记是服务端数据,没有服务器就没有列表。
+/// 空态给一个动作(docs/34 §4.1):去连接页配对。
 class _NoServerHint extends StatelessWidget {
   const _NoServerHint();
 
   @override
   Widget build(BuildContext context) {
-    final qx = context.qx;
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(QxSpace.xxl),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.cloud_off_outlined,
-                size: 40, color: qx.textTertiary),
-            const SizedBox(height: QxSpace.m),
-            Text('还没有连接服务器',
-                style: QxType.title.copyWith(color: qx.textPrimary)),
-          ],
-        ),
+    return EmptyHero(
+      title: '还没有连接服务器',
+      icon: Icons.cloud_off_outlined,
+      action: FilledButton.icon(
+        onPressed: () => context.go('/'),
+        icon: const Icon(Icons.link, size: 18),
+        label: const Text('去连接'),
       ),
     );
   }
 }
 
-class _EmptyNotes extends StatelessWidget {
+class _EmptyNotes extends ConsumerWidget {
   const _EmptyNotes({this.error});
   final String? error;
 
   @override
-  Widget build(BuildContext context) {
-    final qx = context.qx;
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (error != null) ...[
-            Text(error!,
-                style: QxType.caption.copyWith(color: qx.failed),
-                textAlign: TextAlign.center),
-            const SizedBox(height: QxSpace.m),
-          ],
-          Icon(Icons.sticky_note_2_outlined,
-              size: 40, color: qx.textTertiary),
-          const SizedBox(height: QxSpace.m),
-          Text('还没有笔记',
-              style: QxType.caption.copyWith(color: qx.textSecondary)),
-        ],
-      ),
+  Widget build(BuildContext context, WidgetRef ref) {
+    return Column(
+      children: [
+        if (error != null)
+          Padding(
+            padding:
+                const EdgeInsets.fromLTRB(QxSpace.l, QxSpace.s, QxSpace.l, 0),
+            child: InlineNotice(text: error!, isError: true),
+          ),
+        Expanded(
+          child: EmptyHero(
+            title: '还没有笔记',
+            icon: Icons.sticky_note_2_outlined,
+            action: FilledButton.icon(
+              onPressed: () async {
+                final controller = ref.read(notesControllerProvider.notifier);
+                final entry = await controller.createNote();
+                if (context.mounted) {
+                  await NoteEditorPage.open(context, entry.id);
+                }
+              },
+              icon: const Icon(Icons.add, size: 18),
+              label: const Text('新建'),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -212,23 +217,13 @@ class _NoteRow extends ConsumerWidget {
 
   Future<void> _confirmDelete(BuildContext context, WidgetRef ref) async {
     final controller = ref.read(notesControllerProvider.notifier);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('删除笔记'),
-        content: Text('「${note.title.isEmpty ? '未命名' : note.title}」将从服务器删除。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
+    final ok = await showConfirmDialog(
+      context,
+      title: '删除笔记',
+      message: '「${note.title.isEmpty ? '未命名' : note.title}」将从服务器删除。',
+      confirmLabel: '删除',
+      destructive: true,
     );
-    if (ok == true) await controller.deleteNote(note.id);
+    if (ok) await controller.deleteNote(note.id);
   }
 }
