@@ -17,6 +17,7 @@
 
 import argparse
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -130,17 +131,20 @@ def main():
         "echo -n 'loopback healthz: '; curl -fsS --max-time 5 http://127.0.0.1:23100/healthz; echo; "
         f"echo {stamp} > {args.remote_dir}/backup/last-deploy-stamp"
     )
-    rc, _ = run(["ssh", "-o", "BatchMode=yes", target, "bash", "-lc", remote_cmd], timeout=600)
+    rc, _ = run(["ssh", "-o", "BatchMode=yes", target,
+                 "bash -lc " + shlex.quote(remote_cmd)], timeout=600)
     if rc != 0:
         log("✗ 服务器端替换/重启失败（已自动回滚到备份二进制；DB 快照在", db_snap, "）")
         return 4
 
-    # 4) 公网验收
-    rc, _ = run(["curl", "-fsS", "-o", "os.devnull", "-w", "public /healthz -> %{http_code}\\n",
-                 f"https://{args.public_host}/healthz"], timeout=120)
+    # 4) 公网验收（healthz 正文应含本次构建 commit）
+    rc, out = run(["curl", "-fsS", "--max-time", "8",
+                   f"https://{args.public_host}/healthz"], timeout=120)
+    log("public /healthz ->", rc, out.strip())
     if args.device_token:
-        run(["curl", "-fsS", "-w", "\\npublic /api/fleet -> %{http_code}\\n",
-             f"https://{args.public_host}/api/fleet?token={args.device_token}"], timeout=120)
+        rc, out = run(["curl", "-fsS", "--max-time", "8",
+                       f"https://{args.public_host}/api/fleet?token={args.device_token}"], timeout=120)
+        log("public /api/fleet ->", rc, out.strip()[:200])
     log("完成。备份文件名：", f"{BIN_NAME}-{stamp}")
     return 0
 
