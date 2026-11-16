@@ -168,6 +168,10 @@ pub fn router(state: Arc<EdgeState>) -> Router {
             "/console/api/devices/{id}/rotate",
             post(console_device_rotate),
         )
+        .route(
+            "/console/api/instances/{id}/disconnect",
+            post(console_instance_disconnect),
+        )
         .route("/console/api/fleet", get(console_fleet))
         .route("/i/{iid}", get(instance_entry))
         .route("/i/{iid}/", get(instance_entry))
@@ -1143,6 +1147,28 @@ async fn console_fleet(State(state): State<Arc<EdgeState>>, headers: HeaderMap) 
     Json(json!({ "instances": state.hub.fleet() })).into_response()
 }
 
+/// 断开实例连接（docs/34 §3 设备治理 P0）：击杀会话 + 关隧道，与抢占同机制。
+/// 断开不是吊销——凭据仍有效，客户端可能自动重连，所以前端必须二次确认。
+async fn console_instance_disconnect(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if session_auth(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    }
+    if !state.hub.disconnect_instance(&id) {
+        return (StatusCode::NOT_FOUND, "实例不在线").into_response();
+    }
+    state.hub.db().audit(
+        "instance.disconnect",
+        Some(&id),
+        None,
+        "{\"via\":\"console\"}",
+    );
+    Json(json!({ "ok": true })).into_response()
+}
+
 /// 概览一页（docs/20 §4.3）：KPI、水位、实例表、24h 流量形状。
 async fn console_overview(State(state): State<Arc<EdgeState>>, headers: HeaderMap) -> Response {
     if session_auth(&state, &headers).is_none() {
@@ -1852,7 +1878,7 @@ try{{await fetch('/api/enter',{{method:'POST',headers:{{'content-type':'applicat
 
 const FLEET_HTML: &str = r#"<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>设备 · 千寻</title><style>
+<title>我的主机 · 千寻</title><style>
 body{font-family:system-ui;margin:0;background:#0f1115;color:#e6e8ee}
 .wrap{max-width:480px;margin:0 auto;padding:24px 16px}
 h1{font-size:18px} .hint{color:#8b93a7;font-size:13px}
@@ -1862,16 +1888,18 @@ h1{font-size:18px} .hint{color:#8b93a7;font-size:13px}
 .dot.off{background:#6e7681}
 .name{flex:1} .meta{color:#8b93a7;font-size:12px}
 </style></head><body><div class="wrap">
-<h1>我的设备</h1><p class="hint">点击在线主机进入会话；离线主机需先开机连网</p>
+<h1>我的主机</h1><p class="hint">点击在线主机进入会话；离线主机需先开机连网</p>
 <div id="list"><p class="hint">加载中…</p></div>
 <p class="hint"><a href="/qx-pair" style="color:#2563eb">重新配对</a></p>
 </div><script>
+let expired=false;
 async function load(){
+ if(expired)return;
  const token=localStorage.getItem('qx_token')||new URLSearchParams(location.search).get('token');
- if(!token){location.href='/login';return;}
+ if(!token){location.href='/qx-pair';return;}
  try{await fetch('/api/enter',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token:token})});}catch(e){}
  const r=await fetch('/api/fleet?token='+encodeURIComponent(token));
- if(r.status===401){location.href='/login';return;}
+ if(r.status===401){expired=true;document.getElementById('list').innerHTML='<p class="hint">凭据已过期，跳转重新配对…</p>';setTimeout(function(){location.href='/qx-pair';},1200);return;}
  const data=await r.json();
  const list=document.getElementById('list');
  list.innerHTML='';
@@ -1885,5 +1913,6 @@ async function load(){
  }
  if(!data.instances.length)list.innerHTML='<p class="hint">暂无主机实例（先在服务端预置实例，再让千寻连接）</p>';
 }
-load();setInterval(load,10000);
+load();setInterval(function(){if(!document.hidden)load();},10000);
+document.addEventListener('visibilitychange',function(){if(!document.hidden)load();});
 </script></body></html>"#;

@@ -2,6 +2,7 @@
   import { api, type AuditEvent } from '../lib/api';
   import { describeEvent, eventTone, isFailure } from '../lib/audit';
   import { stamp } from '../lib/fmt';
+  import { startPolling } from '../lib/poll';
   import { toast } from '../lib/toast.svelte';
 
   /** 审计是唯一的事件出口（docs/20 §2.1 规则 5），所以只有它需要筛选与导出。 */
@@ -66,9 +67,7 @@
     // filter 必须在这里同步读一次才成为依赖：$effect 只接受一个参数，
     // 换查询集靠的是「依赖变了就重跑」，不是给 effect 传参。
     const current = filter;
-    void refresh(current);
-    const timer = setInterval(() => void refresh(current), POLL_MS);
-    return () => clearInterval(timer);
+    return startPolling(() => void refresh(current), POLL_MS);
   });
 
   const liveSeconds = $derived(lastSync ? Math.floor((Date.now() - lastSync) / 1000) : 0);

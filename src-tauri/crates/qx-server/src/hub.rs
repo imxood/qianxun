@@ -202,6 +202,24 @@ impl Hub {
         }
     }
 
+    /// 控制台断开：唤醒目标会话让其退出，复用抢占的击杀机制（docs/34 §3 真·断开）。
+    /// 会话循环自行 unregister 并记 instance.offline；代际守卫保证断开后立刻重连
+    /// 的新连接不会被旧会话的退出误删。返回是否命中在线连接（离线/未预置 → false）。
+    pub fn disconnect_instance(&self, id: &str) -> bool {
+        let (kill, mut streams) = {
+            let inner = self.inner.lock().expect("hub 锁");
+            let Some(conn) = inner.online.get(id) else {
+                return false;
+            };
+            (conn.kill.clone(), conn.streams.clone())
+        };
+        kill.notify_one();
+        tokio::spawn(async move {
+            let _ = streams.close().await;
+        });
+        true
+    }
+
     /// 服务端签发配对码（千寻 pair.create 或 admin CLI 均可发起；服务器级，docs/19 §4.4）。
     pub fn create_pair_offer(&self, issued_via: &str) -> Result<(String, i64), String> {
         self.db.create_pair_code(issued_via)

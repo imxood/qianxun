@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, type Device } from '../lib/api';
   import { bytes, isoDate, percent, relativeTime } from '../lib/fmt';
+  import { startPolling } from '../lib/poll';
   import { toast } from '../lib/toast.svelte';
   import PairDialog from './PairDialog.svelte';
 
@@ -31,11 +32,7 @@
     }
   }
 
-  $effect(() => {
-    void refresh();
-    const timer = setInterval(() => void refresh(), POLL_MS);
-    return () => clearInterval(timer);
-  });
+  $effect(() => startPolling(() => void refresh(), POLL_MS));
 
   const liveSeconds = $derived(lastSync ? Math.floor((Date.now() - lastSync) / 1000) : 0);
 
@@ -113,7 +110,7 @@
 
 <div class="pagehead">
   <div class="flex items-center gap-3">
-    <h1>设备</h1>
+    <h1>设备治理</h1>
     <span class="live-pill">
       <span class="dot {failure ? 'dot-warn' : 'dot-on'}"></span>
       {#if failure}连接中断{:else}live · {liveSeconds}s{/if}

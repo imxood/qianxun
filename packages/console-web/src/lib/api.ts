@@ -15,6 +15,10 @@ export class ApiError extends Error {
   }
 }
 
+/** 会话过期广播：轮询/操作遇 401 时由 request() 发出，App 统一 toast + 回登录页。
+ *  login 的 401 是密码错、me 的 401 是首屏未登录、logout 自带退出流程，都不发广播。 */
+export const SESSION_EXPIRED_EVENT = 'qx:session-expired';
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     credentials: 'same-origin',
@@ -29,6 +33,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       if (body.error) message = body.error;
     } catch {
       // 非 JSON 错误体（如反代的 502 页面）：保留状态码口径的兜底文案。
+    }
+    if (
+      response.status === 401 &&
+      path.startsWith('/console/api/') &&
+      !path.startsWith('/console/api/login') &&
+      !path.startsWith('/console/api/me') &&
+      !path.startsWith('/console/api/logout')
+    ) {
+      window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
     }
     throw new ApiError(
       message,
@@ -57,6 +70,10 @@ export const api = {
   restore: (id: string) => post<{ ok: true }>(`/console/api/devices/${id}/restore`),
   revokeAll: () => post<{ revoked: number }>('/console/api/devices/revoke-all'),
   rotate: (id: string) => post<RotatedCredential>(`/console/api/devices/${id}/rotate`),
+
+  /** 真·断开实例连接（docs/34 §3）：服务端击杀会话；凭据不吊销，客户端可能自动重连。 */
+  disconnectInstance: (id: string) =>
+    post<{ ok: true }>(`/console/api/instances/${encodeURIComponent(id)}/disconnect`),
 
   overview: () => request<Overview>('/console/api/overview'),
   audit: (query: AuditQuery) => request<AuditPage>(`/console/api/audit${toQuery(query)}`),

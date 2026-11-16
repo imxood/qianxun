@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, ApiError } from './lib/api';
+  import { api, ApiError, SESSION_EXPIRED_EVENT } from './lib/api';
   import { toast } from './lib/toast.svelte';
   import Login from './components/Login.svelte';
   import Overview from './components/Overview.svelte';
@@ -22,7 +22,7 @@
     },
     {
       id: 'devices',
-      label: '设备',
+      label: '设备治理',
       icon: '<path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="M9.5 12l1.8 1.8L15 10"/>',
     },
     {
@@ -48,6 +48,18 @@
           toast(cause instanceof Error ? cause.message : '会话校验失败', 'fail');
         }
       });
+  });
+
+  // 会话过期（轮询/操作遇 401 的广播）：先提示再回登录页。并发 401 只提示一次。
+  $effect(() => {
+    const onExpired = () => {
+      if (authed === false) return;
+      authed = false;
+      toast('登录已过期', 'fail');
+      history.replaceState(null, '', '/login');
+    };
+    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
   });
 
   /** `/login` 与 `/console` 是同一份 SPA（docs/20 §4.1）。登录成功后把地址栏
@@ -101,7 +113,7 @@
             stroke-linecap="round"><path d="M5 12h14M13 6l6 6-6 6" /></svg
           >
         </div>
-        <div class="font-semibold">千寻中继</div>
+        <div class="font-semibold">千寻服务端</div>
       </div>
       <nav
         class="mt-[18px] flex flex-col gap-0.5 max-[900px]:mt-0 max-[900px]:ml-auto max-[900px]:flex-row max-[900px]:flex-wrap max-[900px]:gap-1"

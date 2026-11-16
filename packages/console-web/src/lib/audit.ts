@@ -32,6 +32,7 @@ export const SERVER_EVENTS = [
   'instance.add',
   'instance.rotate',
   'instance.offline',
+  'instance.disconnect',
   'device.enter',
   'device.enter_fail',
   'device.revoke',
@@ -86,6 +87,8 @@ export function describeEvent(event: AuditEventLike): string {
       return `${instance} 令牌已轮换`;
     case 'instance.offline':
       return `${instance} 掉线`;
+    case 'instance.disconnect':
+      return `${instance} 已被${where}断开`;
     // 设备
     case 'device.enter':
       return `${device} 建立连接${tail}`;

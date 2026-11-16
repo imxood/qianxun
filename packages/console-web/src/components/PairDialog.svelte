@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from '../lib/api';
   import { countdown } from '../lib/fmt';
+  import { startPolling } from '../lib/poll';
   import { qrSvgPath } from '../lib/qr';
 
   let { open = $bindable(false), onPaired }: { open?: boolean; onPaired: () => void } = $props();
@@ -22,8 +23,8 @@
   $effect(() => {
     if (!open) return;
     void issue();
-    const timer = setInterval(() => void tick(), POLL_MS);
-    return () => clearInterval(timer);
+    // 首拍是 issue 不是 tick，故 immediate=false；后台隐藏时暂停状态轮询。
+    return startPolling(() => void tick(), POLL_MS, false);
   });
 
   async function issue(): Promise<void> {

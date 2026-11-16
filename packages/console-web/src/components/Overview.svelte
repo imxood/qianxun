@@ -1,7 +1,9 @@
 <script lang="ts">
-  import { api, type Overview } from '../lib/api';
+  import { api, ApiError, type Overview, type OverviewInstance } from '../lib/api';
   import { bytes, percent, relativeTime } from '../lib/fmt';
+  import { startPolling } from '../lib/poll';
   import { toast } from '../lib/toast.svelte';
+  import ConfirmDialog from './ConfirmDialog.svelte';
 
   /** 概览一次请求拿全部：KPI + 水位 + 实例 + 流量，分四个请求会让 3 秒轮询
    *  的 round-trip 数翻倍，且四份数据的时间戳对不齐。 */
@@ -21,11 +23,7 @@
     }
   }
 
-  $effect(() => {
-    void refresh();
-    const timer = setInterval(() => void refresh(), POLL_MS);
-    return () => clearInterval(timer);
-  });
+  $effect(() => startPolling(() => void refresh(), POLL_MS));
 
   const liveSeconds = $derived(lastSync ? Math.floor((Date.now() - lastSync) / 1000) : 0);
   /** 柱高按峰值归一：24 桶里有一段尖峰时，其余桶才不会压成一条线。
@@ -40,8 +38,28 @@
     return { width: `${Math.min(100, Math.max(0, ratio * 100))}%`, warn: ratio > 0.6 };
   }
 
-  function disconnect(name: string): void {
-    toast(`${name} 已断开`, 'ok');
+  // 真·断开（docs/34 §3 P0）：二次确认后调 API 击杀会话。断开不是吊销，
+  // 客户端可能自动重连，所以确认文案必须说清后果。
+  let disconnectTarget = $state<OverviewInstance | null>(null);
+  let disconnecting = $state(false);
+
+  async function confirmDisconnect(): Promise<void> {
+    const target = disconnectTarget;
+    if (!target || disconnecting) return;
+    disconnecting = true;
+    try {
+      await api.disconnectInstance(target.id);
+      toast(`${target.name} 已断开`, 'ok');
+      disconnectTarget = null;
+      void refresh();
+    } catch (cause) {
+      // 401 由 App 统一提示并回登录页，这里不再重复 toast。
+      if (!(cause instanceof ApiError && cause.status === 401)) {
+        toast(cause instanceof Error ? cause.message : '断开失败', 'fail');
+      }
+    } finally {
+      disconnecting = false;
+    }
   }
 </script>
 
@@ -129,7 +147,7 @@
       </div>
       {#if data.instances.length === 0}
         <div class="px-6 py-10 text-center text-[13px] leading-[1.9] text-muted">
-          还没有实例。<br />在千寻桌面端里填入这里的中继地址即可接入。
+          还没有实例。<br />在千寻桌面端里填入这里的服务端地址即可接入。
         </div>
       {:else}
         <table>
@@ -181,7 +199,7 @@
                   {#if instance.online}
                     <button
                       class="btn btn-danger btn-sm focus-ring"
-                      onclick={() => disconnect(instance.name)}>断开</button
+                      onclick={() => (disconnectTarget = instance)}>断开</button
                     >
                   {:else}
                     <span class="text-muted">—</span>
@@ -221,3 +239,13 @@
     </div>
   </div>
 {/if}
+
+<ConfirmDialog
+  open={disconnectTarget !== null}
+  title="断开实例"
+  body={disconnectTarget ? `将断开「${disconnectTarget.name}」的连接，客户端可能自动重连。` : ''}
+  confirmLabel="断开"
+  busy={disconnecting}
+  onConfirm={() => void confirmDisconnect()}
+  onClose={() => (disconnectTarget = null)}
+/>

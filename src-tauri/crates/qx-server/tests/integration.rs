@@ -1366,6 +1366,195 @@ async fn 配对兑换限流() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "第 6 次被限流");
 }
 
+/// 登录控制台并返回会话 cookie（断开测试用；每个测试自带全新 edge）。
+async fn console_session(client: &HttpClient, edge: &Edge) -> String {
+    edge.db.add_user("admin", "pass-123456").expect("预置用户");
+    let (status, headers, _) = json_post(
+        client,
+        edge,
+        "/console/api/login",
+        None,
+        serde_json::json!({"username": "admin", "password": "pass-123456"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    headers
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// 控制台断开：未登录 401 → 断开在线实例 → 控制通道真关 + 舰队离线 + 审计；
+/// 再断 / 未知实例 → 404（docs/34 §3 设备治理 P0 真·断开）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn 控制台断开在线实例并留审计() {
+    let edge = start_edge().await;
+    let token = register_instance(&edge.db, "i-disc", "主机待断").await;
+    let mut instance = fake_instance(&edge, "i-disc", "主机待断", &token, None).await;
+    let client = http_client();
+    let _ = wait_welcome(&mut instance).await;
+
+    // 未登录 → 401。
+    let (status, _, _) = json_post(
+        &client,
+        &edge,
+        "/console/api/instances/i-disc/disconnect",
+        None,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let session = console_session(&client, &edge).await;
+
+    // 断开 → 200，控制通道应真的关闭（不是只弹个提示）。
+    let (status, _, body) = json_post(
+        &client,
+        &edge,
+        "/console/api/instances/i-disc/disconnect",
+        Some(&session),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(String::from_utf8_lossy(&body), "{\"ok\":true}");
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match instance.ctrl_rx.recv().await {
+                Some(_) => continue,
+                None => return true,
+            }
+        }
+    })
+    .await;
+    assert!(closed.unwrap_or(false), "断开后控制通道应被关闭");
+
+    // 等 hub 完成注销 → 舰队离线。
+    for _ in 0..40 {
+        if !edge
+            .state
+            .hub
+            .fleet()
+            .iter()
+            .any(|i| i.id == "i-disc" && i.online)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !edge
+            .state
+            .hub
+            .fleet()
+            .iter()
+            .any(|i| i.id == "i-disc" && i.online),
+        "断开后舰队应离线"
+    );
+
+    // 审计：instance.disconnect 带 via=console，落「实例」筛选。
+    let (status, _, body) = request_with_session(
+        &client,
+        &edge,
+        "GET",
+        "/console/api/audit?type=instance",
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("instance.disconnect"), "审计应记断开：{text}");
+    assert!(
+        text.contains("\"via\":\"console\""),
+        "来源应是控制台：{text}"
+    );
+
+    // 已离线再断 / 未知实例 → 404。
+    let (status, _, _) = json_post(
+        &client,
+        &edge,
+        "/console/api/instances/i-disc/disconnect",
+        Some(&session),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = json_post(
+        &client,
+        &edge,
+        "/console/api/instances/i-nope/disconnect",
+        Some(&session),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// 断开 ≠ 吊销：凭据仍有效，实例用同一 token 重连即可恢复在线
+/// （docs/34 §4.2 二次确认文案「客户端可能自动重连」的服务端依据）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn 控制台断开后实例可重连() {
+    let edge = start_edge().await;
+    let token = register_instance(&edge.db, "i-back", "主机回连").await;
+    let mut first = fake_instance(&edge, "i-back", "主机回连", &token, None).await;
+    let client = http_client();
+    let _ = wait_welcome(&mut first).await;
+    let session = console_session(&client, &edge).await;
+
+    let (status, _, _) = json_post(
+        &client,
+        &edge,
+        "/console/api/instances/i-back/disconnect",
+        Some(&session),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 等旧连接真退出并注销，再重连（避免与旧会话退出竞态）。
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match first.ctrl_rx.recv().await {
+                Some(_) => continue,
+                None => return true,
+            }
+        }
+    })
+    .await;
+    assert!(closed.unwrap_or(false), "断开后旧连接应关闭");
+    for _ in 0..40 {
+        if !edge
+            .state
+            .hub
+            .fleet()
+            .iter()
+            .any(|i| i.id == "i-back" && i.online)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 同一 token 重连 → Welcome → 重新在线。
+    let mut second = fake_instance(&edge, "i-back", "主机回连", &token, None).await;
+    let _ = wait_welcome(&mut second).await;
+    assert!(
+        edge.state
+            .hub
+            .fleet()
+            .iter()
+            .any(|i| i.id == "i-back" && i.online),
+        "断开后应能用原凭据重连"
+    );
+    drop(first);
+    drop(second);
+}
+
 /// JSON POST 帮手（Content-Type: application/json）。
 async fn json_post(
     client: &HttpClient,

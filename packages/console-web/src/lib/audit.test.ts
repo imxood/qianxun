@@ -47,6 +47,11 @@ describe('审计事件词表', () => {
     expect(describeEvent(withEvent('pair.create', { detail: { via: 'cli' } }))).toBe(
       '命令行生成配对码',
     );
+    expect(
+      describeEvent(
+        withEvent('instance.disconnect', { instanceId: 'i1', detail: { via: 'console' } }),
+      ),
+    ).toBe('i1 已被控制台断开');
   });
 
   it('detail 缺字段时退到 id，再缺才写「设备」，不编造', () => {

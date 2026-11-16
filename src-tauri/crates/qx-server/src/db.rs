@@ -1901,7 +1901,7 @@ mod tests {
     }
 
     #[test]
-    fn 笔记CAS创建更新冲突与墓碑() {
+    fn 笔记cas创建更新冲突与墓碑() {
         let db = db();
         let put = |base, body: &[u8], deleted| {
             db.note_put("n-1", base, "标题", "[]", body, deleted, None, "dev-1")
@@ -1982,7 +1982,7 @@ mod tests {
     }
 
     #[test]
-    fn kvCAS与墓碑() {
+    fn kv_cas与墓碑() {
         let db = db();
         let put = |base, value: Option<&[u8]>, deleted| {
             db.kv_put("qianxun.settings", "theme", base, value, deleted, "dev")

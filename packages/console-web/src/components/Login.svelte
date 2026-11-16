@@ -47,7 +47,7 @@
           stroke-linecap="round"><path d="M5 12h14M13 6l6 6-6 6" /></svg
         >
       </div>
-      <div class="font-semibold">千寻中继</div>
+      <div class="font-semibold">千寻服务端</div>
     </div>
     <h1 class="my-[18px] text-lg font-semibold">登录控制台</h1>
 
