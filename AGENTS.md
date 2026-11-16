@@ -78,6 +78,8 @@ CDP 端口固定 **10222**（release 默认 0，不暴露）。user-data-dir 隔
 
 **移动端真机调试**（Android/Flutter 踩坑知识库，活文档）：`docs/30-移动端调试笔记.md`——后续移动端相关调试问题可直接查询，或按文末模板新增条目。
 
+**手机 UI 自动化**：点屏幕/填字/读树/截图统一用 `mobile-flutter/scripts/phone_ui.py`（uinput 虚拟触摸屏，免 ROOT）；⛔ 不要用 `adb shell input tap/text`——MIUI 拦输入注入（无 SIM 机器上必抛 SecurityException），细节见 docs/30 §3.5。
+
 ---
 
 ## 5. 项目命令速查
@@ -101,6 +103,7 @@ CDP 端口固定 **10222**（release 默认 0，不暴露）。user-data-dir 隔
 - `docs/` — 实战提炼文档（产品/架构/编码规范/Tauri 窗口/CDP 经验）
 - `e2e/` — Playwright e2e 与 CDP 探针脚本
 - `mobile/examples/` — 移动端 `mobile-access/` 的可复制示例（按场景分子目录）
+- `mobile-flutter/scripts/phone_ui.py` — 手机 UI 自动化封装（uinput 点击/滑动 + uiautomator2 填字读树 + 截图）；`mobile-flutter/scripts/uinput_touch.c` — 虚拟 touchscreen 驱动源码（详见 docs/30 §3.5）
 - `.tmp/` — agent 调试临时文件
 
 ### 移动端 mobile-access 写法
