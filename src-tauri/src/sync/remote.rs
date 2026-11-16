@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
+use crate::notes::commands::{compose_frontmatter, parse_frontmatter, strip_frontmatter};
 
 /// 单文件内联上限（与服务端 SYNC_INLINE_MAX 同值：≤ 此值正文随 changes 行
 /// 内联；超过走 blob 通道）。
@@ -448,6 +449,12 @@ struct RemoteChange {
     /// 规范化取它）。
     #[serde(default)]
     title: Option<String>,
+    /// note 行的标签。服务端 db.rs `SyncChange.tags` 是 String（存
+    /// `serde_json::to_string(tags)` 的 JSON 文本），changes 行原样下发——
+    /// 故线上可能是 JSON 字符串 `"[\"a\"]"`，也可能是数组（对端/未来修正）。
+    /// 用 Value 容错兼收，经 `remote_tags` 归一成 `Vec<String>`。
+    #[serde(default)]
+    tags: Option<serde_json::Value>,
     #[serde(default)]
     rev: u64,
 }
@@ -455,6 +462,11 @@ struct RemoteChange {
 impl RemoteChange {
     fn content(&self) -> Option<&str> {
         self.content.as_deref().or(self.value.as_deref())
+    }
+
+    /// note 行标签归一（容错服务端字符串形态与数组形态）。
+    fn tags(&self) -> Vec<String> {
+        remote_tags(self.tags.as_ref())
     }
 
     /// note 行取 `id`，kv 行取 `key`（服务端 note 行只有 id、kv 行只有 key）。
@@ -577,7 +589,10 @@ async fn pull(cfg: &SyncConfig, state: &mut SyncState, report: &mut SyncReport) 
         let text = if kind == SyncKind::Kv {
             serde_json::from_str::<String>(&raw).unwrap_or(raw)
         } else {
-            raw
+            // note：服务端 body 是纯 markdown 正文，title/tags 独立字段——
+            // compose 回 frontmatter 再落盘，与桌面本地 notes 存储格式一致。
+            let stem = file_stem(Path::new(&local_rel));
+            note_pull_text(change.title.as_deref(), &change.tags(), &stem, &raw)
         };
         let known_fp = state.fingerprints.get(&id).cloned();
         match apply_remote_content(cfg, &local_rel, kind, &text, known_fp.as_deref()) {
@@ -641,23 +656,18 @@ async fn push_one(
     // 首推语义 baseRev=0（空键 cur_rev=0，CAS 相等通过）。
     let base = base_rev.unwrap_or_default();
     let (url, payload) = match entry.kind {
-        // note：URL 用服务端原始 id（sync_id，flutter 笔为随机串），title 取
-        // 文件名 stem（展示元数据）；tags 空。
+        // note：URL 用服务端原始 id（sync_id，flutter 笔为随机串）；title/tags
+        // 取自文件 frontmatter（无则 title 回退文件名 stem、tags 空），body 只发
+        // 剥去 YAML frontmatter 的 markdown 正文（三端契约：body 不含 frontmatter）。
         SyncKind::Note => {
-            let title = entry
-                .id
-                .rsplit('/')
-                .next()
-                .unwrap_or(&entry.id)
-                .trim_end_matches(".md")
-                .to_owned();
+            let (title, tags, body) = note_push_fields(&entry.id, content);
             (
                 format!("{}/api/notes/{}", cfg.api_base, encode_segments(sync_id)),
                 serde_json::json!({
                     "baseRev": base,
                     "title": title,
-                    "tags": [],
-                    "body": content,
+                    "tags": tags,
+                    "body": body,
                 }),
             )
         }
@@ -746,6 +756,16 @@ fn apply_remote_content(
     let local = std::fs::read_to_string(&path).ok();
     if local.as_deref() == Some(text) {
         return Ok(ApplyOutcome::Unchanged);
+    }
+    // note 语义去抖：compose 出的 frontmatter 不含本地 created 字段、tags
+    // 排版也可能与本地不同——字节不等但 (title,tags,body) 语义一致时视为
+    // 未变更，避免回拉自己的推送时误覆盖丢 created / 误判 dirty 生成副本。
+    if kind == SyncKind::Note {
+        if let Some(local_text) = local.as_deref() {
+            if note_semantically_equal(&path, local_text, text) {
+                return Ok(ApplyOutcome::Unchanged);
+            }
+        }
     }
     let local_dirty = match (&local, known_fp) {
         (Some(local_text), Some(fp)) => sha_hex(local_text.as_bytes()) != fp,
@@ -1078,6 +1098,72 @@ fn resolve_local(cfg: &SyncConfig, id: &str, kind: SyncKind) -> Result<PathBuf> 
     Ok(root.join(id))
 }
 
+// ---------------------------------------------------------------------------
+// 笔记元数据纯函数（push/pull 共用，无 IO，可单测）
+// ---------------------------------------------------------------------------
+
+/// 同步 id → 文件名 stem（去末段路径与 `.md` 后缀），push 无 frontmatter 时
+/// 的 title 兜底，与 pull 落盘文件名规范化同源。
+fn id_stem(id: &str) -> String {
+    id.rsplit('/')
+        .next()
+        .unwrap_or(id)
+        .trim_end_matches(".md")
+        .to_owned()
+}
+
+/// 服务端 tags 归一成 `Vec<String>`：兼容数组形态与 JSON 字符串形态
+/// （db.rs `SyncChange.tags: String` 存 `to_string(tags)`，changes 原样下发）。
+/// 字符串解析失败/非数组非字符串/缺省 → 空（容错，不阻断同步）。
+fn remote_tags(raw: Option<&serde_json::Value>) -> Vec<String> {
+    match raw {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect(),
+        Some(serde_json::Value::String(s)) => {
+            serde_json::from_str::<Vec<String>>(s).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// push payload 的 note 三元组 (title, tags, body)：从文件内容解析 frontmatter
+/// 取 title/tags；title 缺失或空回退文件名 stem；body 只取剥去 YAML 的正文。
+fn note_push_fields(id: &str, content: &str) -> (String, Vec<String>, String) {
+    let (title, tags) = match parse_frontmatter(content) {
+        Some((t, tags)) if !t.trim().is_empty() => (t, tags),
+        Some((_, tags)) => (id_stem(id), tags),
+        None => (id_stem(id), Vec::new()),
+    };
+    let body = strip_frontmatter(content).to_owned();
+    (title, tags, body)
+}
+
+/// pull 落盘文本：用服务端 title/tags compose frontmatter + 纯正文 body。
+/// title 空/缺省回退文件名 stem（与 note_filename 落盘名一致）。
+fn note_pull_text(title: Option<&str>, tags: &[String], fallback_stem: &str, body: &str) -> String {
+    let effective = title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(fallback_stem);
+    compose_frontmatter(effective, tags, None, body)
+}
+
+/// note 语义相等判定（拉取去抖）：忽略 frontmatter 排版与 created 等附加字段，
+/// 只比 (title, tags, 正文)。无 frontmatter 的本地文件 title 回退文件名 stem、
+/// tags 空、正文取整文——与 compose 出的远端文本按同口径归一后比较。
+fn note_semantically_equal(path: &Path, local: &str, remote: &str) -> bool {
+    fn norm(text: &str, fallback_stem: &str) -> (String, Vec<String>, String) {
+        match parse_frontmatter(text) {
+            Some((title, tags)) => (title, tags, strip_frontmatter(text).to_owned()),
+            None => (fallback_stem.to_owned(), Vec::new(), text.to_owned()),
+        }
+    }
+    let stem = file_stem(path);
+    norm(local, &stem) == norm(remote, &stem)
+}
+
 /// 路径段百分号编码（URL path 未保留字符直通）。
 fn encode_segments(id: &str) -> String {
     id.split('/')
@@ -1171,6 +1257,8 @@ mod tests {
         key: String,
         /// note 行展示标题（flutter 端 id 与文件名解耦时由行携带）。
         title: String,
+        /// note 行标签（服务端存 JSON 文本，changes 行以字符串形态下发）。
+        tags: Vec<String>,
         rev: u64,
     }
 
@@ -1199,7 +1287,13 @@ mod tests {
             // 行形状对齐服务端 change_json：note 行带 id、kv 行带 namespace+key；
             // content 统一字段（null = 删除墓碑或超限走 blob），超限行带 contentHash。
             let mut item = if entry.kind == "note" {
-                serde_json::json!({ "kind": "note", "id": entry.id, "title": entry.title })
+                let mut note =
+                    serde_json::json!({ "kind": "note", "id": entry.id, "title": entry.title });
+                // 忠实服务端：db.rs SyncChange.tags 是 String（to_string(tags)），
+                // changes 行原样下发 JSON 字符串文本（非数组）。
+                note["tags"] =
+                    serde_json::Value::String(serde_json::to_string(&entry.tags).unwrap());
+                note
             } else {
                 serde_json::json!({
                     "kind": "kv", "namespace": entry.ns, "key": entry.key
@@ -1240,6 +1334,14 @@ mod tests {
         //（模拟服务端 note_put）。
         let body = payload["body"].as_str().unwrap_or_default().to_owned();
         let title = payload["title"].as_str().unwrap_or_default().to_owned();
+        let tags: Vec<String> = payload["tags"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
         mirror_blob(&mock, &body);
         let deleted = payload["deleted"].as_bool().unwrap_or(false);
         put_entry(
@@ -1252,6 +1354,7 @@ mod tests {
             &body,
             deleted,
             &title,
+            &tags,
             payload["baseRev"].as_u64(),
         )
         .await
@@ -1286,6 +1389,7 @@ mod tests {
             &stored,
             deleted,
             "",
+            &[],
             payload["baseRev"].as_u64(),
         )
         .await
@@ -1302,6 +1406,7 @@ mod tests {
         content: &str,
         deleted: bool,
         title: &str,
+        tags: &[String],
         base: Option<u64>,
     ) -> Response {
         let mut guard = table.lock().unwrap();
@@ -1339,6 +1444,7 @@ mod tests {
             ns: ns.to_owned(),
             key: key.to_owned(),
             title: title.to_owned(),
+            tags: tags.to_vec(),
             rev,
         });
         (StatusCode::OK, Json(serde_json::json!({ "rev": rev }))).into_response()
@@ -1444,12 +1550,18 @@ mod tests {
 
     /// 带 title 的注入（flutter 随机 id 形态：id 无 .md、title 独立）。
     fn push_note_log_titled(mock: &Mock, id: &str, rev: u64, title: &str) {
+        push_note_log_tagged(mock, id, rev, title, &[]);
+    }
+
+    /// 带 title + tags 的注入（验证三端 tags 契约：服务端字符串形态下发）。
+    fn push_note_log_tagged(mock: &Mock, id: &str, rev: u64, title: &str, tags: &[String]) {
         mock.log.lock().unwrap().push(LogEntry {
             kind: "note",
             id: id.to_owned(),
             ns: String::new(),
             key: id.to_owned(),
             title: title.to_owned(),
+            tags: tags.to_vec(),
             rev,
         });
     }
@@ -1466,6 +1578,7 @@ mod tests {
             ns: ns.to_owned(),
             key: key.to_owned(),
             title: String::new(),
+            tags: Vec::new(),
             rev,
         });
     }
@@ -1578,8 +1691,8 @@ mod tests {
         let landed = vault.join("手机笔记.md");
         assert_eq!(
             std::fs::read_to_string(&landed).expect("按 title 落盘"),
-            "marker from tablet\n",
-            "落盘文件名应为 <sanitize(title)>.md"
+            compose_frontmatter("手机笔记", &[], None, "marker from tablet\n"),
+            "落盘文件名应为 <sanitize(title)>.md，内容含 compose 的 frontmatter"
         );
 
         // 幂等：重复 pull 不换文件名、不重复应用。
@@ -1638,11 +1751,11 @@ mod tests {
         assert_eq!(report.pulled, 2);
         assert_eq!(
             std::fs::read_to_string(vault.join("同名.md")).unwrap(),
-            "内容一\n"
+            compose_frontmatter("同名", &[], None, "内容一\n")
         );
         assert_eq!(
             std::fs::read_to_string(vault.join("同名-2.md")).unwrap(),
-            "内容二\n"
+            compose_frontmatter("同名", &[], None, "内容二\n")
         );
 
         let _ = std::fs::remove_dir_all(&vault);
@@ -1675,8 +1788,8 @@ mod tests {
         assert_eq!(report_b.pulled, 1, "B 端应经 blob 取回大文件");
         assert_eq!(
             std::fs::read_to_string(vault_b.join("big.md")).unwrap(),
-            big,
-            "blob 往返内容应一致"
+            compose_frontmatter("big", &[], None, &big),
+            "blob 往返正文应一致（落盘含 compose 的 frontmatter）"
         );
 
         // 双端各自稳定轮：零动作（B 端 fingerprint 已建立）。
@@ -1766,8 +1879,8 @@ mod tests {
         assert_eq!(report3.pulled, 1, "应拉到远端变更");
         assert_eq!(
             std::fs::read_to_string(vault.join("a.md")).unwrap(),
-            "服务端新内容",
-            "远端内容应落地本地"
+            compose_frontmatter("a", &[], None, "服务端新内容"),
+            "远端内容应 compose frontmatter 后落地本地"
         );
 
         let _ = std::fs::remove_dir_all(&vault);
@@ -1811,8 +1924,8 @@ mod tests {
             .expect("应有远端内容副本");
         assert_eq!(
             std::fs::read_to_string(vault.join(remote_copy)).unwrap(),
-            "另一端的改动",
-            "副本必须保留远端内容"
+            compose_frontmatter("a", &[], None, "另一端的改动"),
+            "副本必须保留远端内容（compose 后形态）"
         );
 
         // 同一轮内收敛：冲突（远端落副本、本地保留）后以新 baseRev
@@ -1994,6 +2107,193 @@ mod tests {
         assert!(
             !ids.iter().any(|id| id.contains(".env")),
             "隐藏 skills 文件排除"
+        );
+
+        let _ = std::fs::remove_dir_all(&vault);
+        let _ = std::fs::remove_dir_all(&dsh);
+    }
+
+    // -----------------------------------------------------------------------
+    // 笔记元数据纯函数单测（docs/34 §1.1：push 解析 frontmatter / pull compose）
+    // -----------------------------------------------------------------------
+
+    /// push payload 构造：title/tags 取自 frontmatter，body 只发剥去 YAML 的正文。
+    #[test]
+    fn push_fields_解析frontmatter且body无yaml() {
+        let content =
+            "---\ntitle: 我的笔记\ntags: [rust, 工具]\ncreated: 2026-09-03\n---\n\n# 标题\n\n正文段落\n";
+        let (title, tags, body) = note_push_fields("我的笔记.md", content);
+        assert_eq!(title, "我的笔记");
+        assert_eq!(tags, vec!["rust".to_owned(), "工具".to_owned()]);
+        assert_eq!(body, "# 标题\n\n正文段落\n", "body 应为纯 markdown 正文");
+        assert!(!body.contains("---"), "body 不得含 frontmatter 分隔符");
+        assert!(!body.contains("title:"), "body 不得含 YAML title 行");
+        assert!(!body.contains("tags:"), "body 不得含 YAML tags 行");
+    }
+
+    /// 无 frontmatter 文件兜底：title 回退文件名 stem（去路径与 .md），tags 空。
+    #[test]
+    fn push_fields_无frontmatter回退stem() {
+        let (title, tags, body) = note_push_fields("目录/我的笔记.md", "纯正文没有frontmatter\n");
+        assert_eq!(title, "我的笔记");
+        assert!(tags.is_empty());
+        assert_eq!(body, "纯正文没有frontmatter\n");
+    }
+
+    /// frontmatter 存在但 title 空：title 回退 stem，tags 仍保留。
+    #[test]
+    fn push_fields_空title回退stem保留tags() {
+        let content = "---\ntitle: \ntags: [仅标签]\n---\n\nbody\n";
+        let (title, tags, body) = note_push_fields("路径/笔记.md", content);
+        assert_eq!(title, "笔记");
+        assert_eq!(tags, vec!["仅标签".to_owned()]);
+        assert_eq!(body, "body\n");
+    }
+
+    /// 服务端 tags 两形态容错：数组直取；JSON 字符串解析；非法/缺省→空。
+    #[test]
+    fn remote_tags_兼容数组与字符串形态() {
+        let arr = serde_json::json!(["a", "b"]);
+        assert_eq!(remote_tags(Some(&arr)), vec!["a".to_owned(), "b".to_owned()]);
+        // 服务端 db.rs SyncChange.tags 是 String（to_string(tags)）→ 线上字符串形态。
+        let s = serde_json::json!("[\"a\",\"b\"]");
+        assert_eq!(remote_tags(Some(&s)), vec!["a".to_owned(), "b".to_owned()]);
+        let bad = serde_json::json!("not json");
+        assert!(remote_tags(Some(&bad)).is_empty(), "非法字符串容错为空");
+        let num = serde_json::json!(5);
+        assert!(remote_tags(Some(&num)).is_empty(), "非数组非字符串容错为空");
+        assert!(remote_tags(None).is_empty(), "缺省容错为空");
+        let mixed = serde_json::json!(["a", 3]);
+        assert_eq!(remote_tags(Some(&mixed)), vec!["a".to_owned()], "非字符串元素跳过");
+    }
+
+    /// round-trip：本地文件 → push fields → pull compose → 与原文语义一致。
+    #[test]
+    fn pull_compose_roundtrip语义一致() {
+        let tags = vec!["a".to_owned(), "b".to_owned()];
+        let original = compose_frontmatter("往返笔记", &tags, Some("2026-01-01"), "正文\n");
+        let (title, ptags, body) = note_push_fields("往返笔记.md", &original);
+        let pulled = note_pull_text(Some(&title), &ptags, "往返笔记", &body);
+        let (rt, rtags) = parse_frontmatter(&pulled).expect("compose 应可解析");
+        assert_eq!(rt, "往返笔记");
+        assert_eq!(rtags, tags);
+        assert_eq!(strip_frontmatter(&pulled), "正文\n");
+        // 原文含 created、compose 不含——语义去抖应判相等（不丢 created 的根据）。
+        assert!(
+            note_semantically_equal(Path::new("往返笔记.md"), &original, &pulled),
+            "round-trip 语义应一致（忽略 created）"
+        );
+    }
+
+    /// pull title 空/缺省/纯空白回退文件名 stem。
+    #[test]
+    fn pull_text_title空回退stem() {
+        for t in [None, Some(""), Some("   ")] {
+            let text = note_pull_text(t, &[], "兜底", "b");
+            let (title, _) = parse_frontmatter(&text).unwrap();
+            assert_eq!(title, "兜底", "title={t:?} 应回退 stem");
+        }
+        let text = note_pull_text(Some("真标题"), &[], "兜底", "b");
+        assert_eq!(parse_frontmatter(&text).unwrap().0, "真标题");
+    }
+
+    /// 语义去抖：忽略 created 与排版差异；正文不同则不相等；无 frontmatter 本地
+    /// 文件按 stem/[]/整文归一后与 compose 远端文本相等。
+    #[test]
+    fn 语义去抖_忽略created与排版() {
+        let tags = vec!["生活".to_owned()];
+        let local = compose_frontmatter("日记", &tags, Some("2026-11-16"), "今天天气好\n");
+        let remote = note_pull_text(Some("日记"), &tags, "日记", "今天天气好\n");
+        assert!(note_semantically_equal(Path::new("日记.md"), &local, &remote));
+        let remote_diff = note_pull_text(Some("日记"), &tags, "日记", "别的正文\n");
+        assert!(!note_semantically_equal(Path::new("日记.md"), &local, &remote_diff));
+        // 本地无 frontmatter（旧文件）：title 回退 stem、tags 空、正文整文。
+        let plain = "今天天气好\n";
+        let remote_plain = note_pull_text(Some("日记"), &[], "日记", "今天天气好\n");
+        assert!(note_semantically_equal(Path::new("日记.md"), plain, &remote_plain));
+    }
+
+    /// 集成：带 tags 笔记跨端往返——A push 发真数组 tags + 纯正文 body，
+    /// B pull 经服务端字符串形态 tags compose 回 frontmatter，三端语义对齐。
+    #[tokio::test]
+    async fn 带tags笔记跨端往返() {
+        let (base, mock) = spawn_mock().await;
+        let (vault_a, dsh_a) = temp_roots("tags-rt-a");
+        let (vault_b, dsh_b) = temp_roots("tags-rt-b");
+        let tags = vec!["旅行".to_owned(), "2026".to_owned()];
+        let local = compose_frontmatter("旅行计划", &tags, Some("2026-11-16"), "正文内容\n");
+        std::fs::write(vault_a.join("旅行计划.md"), &local).unwrap();
+
+        // A 端推送。
+        let cfg_a = test_cfg(&base, &vault_a, &dsh_a);
+        let report_a = run_inner(&cfg_a).await.expect("A 推送");
+        assert_eq!(report_a.pushed, 1);
+        {
+            let notes = mock.notes.lock().unwrap();
+            assert_eq!(
+                notes.get("旅行计划.md").unwrap().0,
+                "正文内容\n",
+                "服务端 body 应为纯正文（不含 frontmatter）"
+            );
+        }
+        {
+            let log = mock.log.lock().unwrap();
+            let entry = log
+                .iter()
+                .find(|e| e.kind == "note" && e.id == "旅行计划.md")
+                .expect("push 应记 note log");
+            assert_eq!(entry.title, "旅行计划", "push title 取自 frontmatter");
+            assert_eq!(entry.tags, tags, "push tags 应发真数组并被服务端收下");
+        }
+
+        // B 端拉取（changes 行 tags 为服务端字符串形态）。
+        let cfg_b = test_cfg(&base, &vault_b, &dsh_b);
+        let report_b = run_inner(&cfg_b).await.expect("B 拉取");
+        assert_eq!(report_b.pulled, 1);
+        let landed = std::fs::read_to_string(vault_b.join("旅行计划.md")).unwrap();
+        let (title, ltags) = parse_frontmatter(&landed).expect("落盘应含 frontmatter");
+        assert_eq!(title, "旅行计划");
+        assert_eq!(ltags, tags, "pull 应把服务端字符串 tags 解析回数组");
+        assert_eq!(strip_frontmatter(&landed), "正文内容\n");
+
+        // B 稳定轮零动作（语义去抖：compose 无 created 但本地也无，字节即相等）。
+        let report_b2 = run_inner(&cfg_b).await.expect("B 稳定轮");
+        assert_eq!(report_b2.pulled, 0);
+        assert_eq!(report_b2.pushed, 0);
+
+        let _ = std::fs::remove_dir_all(&vault_a);
+        let _ = std::fs::remove_dir_all(&dsh_a);
+        let _ = std::fs::remove_dir_all(&vault_b);
+        let _ = std::fs::remove_dir_all(&dsh_b);
+    }
+
+    /// 集成：回拉自身推送不丢 created——compose 不含 created，语义去抖判未变更，
+    /// 本地文件（含 created）原样保留，零拉取零推送。
+    #[tokio::test]
+    async fn 回拉自身推送保留created字段() {
+        let (base, mock) = spawn_mock().await;
+        let (vault, dsh) = temp_roots("created-keep");
+        let tags = vec!["生活".to_owned()];
+        let original = compose_frontmatter("日记", &tags, Some("2026-11-16"), "今天天气好\n");
+        std::fs::write(vault.join("日记.md"), &original).unwrap();
+        let cfg = test_cfg(&base, &vault, &dsh);
+
+        let report1 = run_inner(&cfg).await.expect("首推");
+        assert_eq!(report1.pushed, 1);
+        assert_eq!(
+            mock.notes.lock().unwrap().get("日记.md").unwrap().0,
+            "今天天气好\n",
+            "push body 剥去 frontmatter"
+        );
+
+        // 第二轮：pull 看到自身推送的 log（compose 无 created），语义相等→不覆盖。
+        let report2 = run_inner(&cfg).await.expect("回拉自身推送");
+        assert_eq!(report2.pulled, 0, "语义去抖应判未变更");
+        assert_eq!(report2.pushed, 0);
+        assert_eq!(
+            std::fs::read_to_string(vault.join("日记.md")).unwrap(),
+            original,
+            "本地 created 字段必须原样保留，不被 compose 覆盖"
         );
 
         let _ = std::fs::remove_dir_all(&vault);

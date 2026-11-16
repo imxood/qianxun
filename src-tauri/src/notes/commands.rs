@@ -327,7 +327,8 @@ fn excerpt_of(body: &str) -> String {
 }
 
 /// 轻量 frontmatter 解析：`---` 开头块内的 `title:` 与 `tags: [a, b]`。
-fn parse_frontmatter(text: &str) -> Option<(String, Vec<String>)> {
+/// pub(crate)：同步层（sync::remote）push 侧复用，从文件内容取 title/tags。
+pub(crate) fn parse_frontmatter(text: &str) -> Option<(String, Vec<String>)> {
     let rest = text.strip_prefix("---\n")?;
     let end = rest.find("\n---")?;
     let block = &rest[..end];
@@ -348,7 +349,8 @@ fn parse_frontmatter(text: &str) -> Option<(String, Vec<String>)> {
     title.map(|text| (text, tags))
 }
 
-fn strip_frontmatter(text: &str) -> &str {
+/// pub(crate)：同步层 push 侧复用，body 只发剥去 frontmatter 的 markdown 正文。
+pub(crate) fn strip_frontmatter(text: &str) -> &str {
     let Some(rest) = text.strip_prefix("---\n") else {
         return text;
     };
@@ -371,7 +373,13 @@ fn frontmatter_field(text: &str, key: &str) -> Option<String> {
 
 /// 拼装 frontmatter + 正文：与 parse_frontmatter 同源语义（单测互逆）。
 /// 单值字段压平换行防止破坏块结构；tags 用逗号分隔的字面列表。
-fn compose_frontmatter(title: &str, tags: &[String], created: Option<&str>, body: &str) -> String {
+/// pub(crate)：同步层 pull 侧复用，把服务端 title/tags compose 回 frontmatter。
+pub(crate) fn compose_frontmatter(
+    title: &str,
+    tags: &[String],
+    created: Option<&str>,
+    body: &str,
+) -> String {
     let flat_title = title.replace(['\n', '\r'], " ");
     let safe_tags: Vec<String> = tags
         .iter()
