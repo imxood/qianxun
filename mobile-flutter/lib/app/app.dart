@@ -70,6 +70,37 @@ final _router = GoRouter(
         ),
       ],
     ),
+    // deep link 配对入口：`qianxun://app/pair?…`。
+    //
+    // 为什么需要它：MIUI「USB调试（安全设置）」需插 SIM 才能开，无 SIM 时
+    // adb 无法注入触摸（INJECT_EVENTS 被拒），「添加电脑」弹层点不动。
+    // 深链走 Intent（锁屏/无触摸权限都能拉起），把配对链接直接交给
+    // performPairSubmit 分派链——与扫码/粘贴完全同一条逻辑。
+    //
+    // 两种参数形态（谁在谁接管）：
+    //   ?url=<完整配对链接>          通用：https://…/qx-pair?code=… 或 LAN qx-gate
+    //   ?server=<域名>&code=<码>     便捷：拼成 qianxun://pair?… 再分派
+    GoRoute(
+      path: '/pair',
+      builder: (context, state) {
+        final q = state.uri.queryParameters;
+        final url = (q['url'] ?? '').trim();
+        String raw;
+        if (url.isNotEmpty) {
+          raw = url;
+        } else {
+          final params = <String, String>{
+            'server': q['server'] ?? '',
+            'code': q['code'] ?? '',
+            if ((q['name'] ?? '').isNotEmpty) 'name': q['name']!,
+            if ((q['exp'] ?? '').isNotEmpty) 'exp': q['exp']!,
+          };
+          raw = Uri(scheme: 'qianxun', host: 'pair', queryParameters: params)
+              .toString();
+        }
+        return _PairRoute(raw: raw);
+      },
+    ),
     GoRoute(
       path: '/logs',
       builder: (context, state) => const LogsScreen(),
@@ -173,6 +204,92 @@ class _MissingConnection extends StatelessWidget {
                 onPressed: () => context.go('/'),
                 child: const Text('回到设备列表'),
               ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// deep link 配对页：进页即自动提交配对（无需任何触摸）。
+///
+/// 复用 [performPairSubmit] 分派链（先服务器码、后 LAN、最后裸码），
+/// 与「添加电脑」弹层粘贴提交完全一致。成功稍候回设备列表；失败给可读
+/// 原因 + 回列表按钮，不白屏。
+class _PairRoute extends ConsumerStatefulWidget {
+  const _PairRoute({required this.raw});
+
+  final String raw;
+
+  @override
+  ConsumerState<_PairRoute> createState() => _PairRouteState();
+}
+
+class _PairRouteState extends ConsumerState<_PairRoute> {
+  bool _busy = true;
+  bool _ok = false;
+  String? _message;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _run());
+  }
+
+  Future<void> _run() async {
+    final result = await performPairSubmit(
+      ref.read(serverFleetProvider.notifier),
+      ref.read(connectionsControllerProvider.notifier),
+      widget.raw,
+    );
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _ok = result.isOk;
+      _message = result.isOk ? (result.message ?? '已添加。') : result.error;
+    });
+    if (result.isOk) {
+      await Future<void>.delayed(const Duration(milliseconds: 900));
+      if (mounted) context.go('/');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Scaffold(
+      appBar: AppBar(title: const Text('配对电脑')),
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (_busy)
+                const SizedBox(
+                  width: 28,
+                  height: 28,
+                  child: CircularProgressIndicator(strokeWidth: 2.5),
+                )
+              else
+                Icon(
+                  _ok ? Icons.check_circle_outline : Icons.error_outline,
+                  size: 48,
+                  color: _ok ? scheme.primary : scheme.error,
+                ),
+              const SizedBox(height: 16),
+              Text(
+                _busy ? '正在配对…' : (_message ?? ''),
+                textAlign: TextAlign.center,
+              ),
+              if (!_busy && !_ok) ...[
+                const SizedBox(height: 24),
+                FilledButton(
+                  onPressed: () => context.go('/'),
+                  child: const Text('回到设备列表'),
+                ),
+              ],
             ],
           ),
         ),
