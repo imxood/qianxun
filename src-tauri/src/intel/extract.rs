@@ -63,10 +63,35 @@ fn reddit_body(text: &str) -> Option<String> {
     }
 }
 
+/// 从 `from` 起找闭标签 `</name` 的起始字节位置（ASCII 大小写不敏感，带标签名边界）。
+/// 只在原始字节上扫描——不做整串 to_lowercase()：Unicode 小写化会变长
+/// （如 İ U+0130 2 字节 → i+U+0307 3 字节），两套索引混用会漂移乃至死循环（docs/31）。
+fn find_close_tag(bytes: &[u8], from: usize, name: &str) -> Option<usize> {
+    let name = name.as_bytes();
+    let mut p = from;
+    while p + 2 + name.len() <= bytes.len() {
+        if bytes[p] == b'<'
+            && bytes[p + 1] == b'/'
+            && bytes[p + 2..p + 2 + name.len()].eq_ignore_ascii_case(name)
+        {
+            let after = p + 2 + name.len();
+            // 标签名边界：防止 </scriptx 误配 </script。
+            if after >= bytes.len()
+                || matches!(bytes[after], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                return Some(p);
+            }
+        }
+        p += 1;
+    }
+    None
+}
+
 /// HTML → 主文本块（从简：去 head/script/style/nav，剥全部标签，压空白）。
 /// 不做可读性算法——源站结构相对稳定，全文文本足够 Agent 提炼。
+/// 全程只在原始 html 上扫描（标签名用 ASCII 不敏感比较），索引单一来源，
+/// 每轮循环 i 必然前进——修复 Unicode 小写化索引漂移死循环（docs/31）。
 fn html_to_text(html: &str) -> String {
-    let lower = html.to_lowercase();
     let mut text = String::with_capacity(html.len() / 2);
     // 逐段跳过 <script>/<style>/<head>/<nav>/<header>/<footer>/<aside>。
     let skip_tags = [
@@ -77,26 +102,26 @@ fn html_to_text(html: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'<' {
             // 是否进入跳过段。
-            let rest = &lower[i..];
+            let rest = &html[i..];
             let Some(tag_end_rel) = rest.find('>') else {
                 break;
             };
             let tag_end = i + tag_end_rel;
-            let open_name = rest[1..tag_end_rel]
+            let inner = &rest[1..tag_end_rel];
+            let is_close = inner.starts_with('/');
+            let open_name = inner
                 .split_whitespace()
                 .next()
                 .unwrap_or("")
                 .trim_start_matches('/')
-                .to_owned();
-            if skip_tags.contains(&open_name.as_str()) && !rest[tag_end_rel..].starts_with("</") {
+                .to_ascii_lowercase();
+            if !is_close && skip_tags.contains(&open_name.as_str()) {
                 // 跳到对应闭标签之后。
-                let close = format!("</{open_name}");
-                match lower[tag_end..].find(&close) {
-                    Some(rel) => {
-                        let close_abs = tag_end + rel;
-                        i = lower[close_abs..]
+                match find_close_tag(bytes, tag_end + 1, &open_name) {
+                    Some(close_start) => {
+                        i = html[close_start..]
                             .find('>')
-                            .map(|p| close_abs + p + 1)
+                            .map(|p| close_start + p + 1)
                             .unwrap_or(html.len());
                         continue;
                     }
@@ -107,8 +132,8 @@ fn html_to_text(html: &str) -> String {
             i = tag_end + 1;
             continue;
         }
-        // 普通字符：整段复制到下一个 '<'。
-        let segment_end = lower[i..].find('<').map(|p| i + p).unwrap_or(html.len());
+        // 普通字符：整段复制到下一个 '<'（同一字符串上找，i 必然前进）。
+        let segment_end = html[i..].find('<').map(|p| i + p).unwrap_or(html.len());
         text.push_str(&html[i..segment_end]);
         i = segment_end;
     }
@@ -189,5 +214,53 @@ mod tests {
     #[test]
     fn 空壳页返回空() {
         assert!(extract_body("qbitai", "https://x", "<html><body>ok</body></html>").is_none());
+    }
+
+    // ---- docs/31 回归：Unicode 小写化变长（İ → i+U+0307）曾致索引漂移死循环 ----
+
+    #[test]
+    fn 旧算法死循环的最小输入() {
+        // 旧实现（lower/html 双索引）在此输入上 i=8 原地踏步（period 1）：
+        // lower 比 html 长 1 字节，文末 lower[i]=='<' 而 html[i]=='/'。
+        let text = html_to_text("İ<p>ab</p>");
+        assert!(text.contains("İ"));
+        assert!(text.contains("ab"));
+        assert!(!text.contains('<'));
+    }
+
+    #[test]
+    fn 多处变长小写化字符不漂移() {
+        // CNN 直播页形态：正文含多个 İ，尾部仍有标签。
+        let html = format!("{}<p>tail</p>", "İ".repeat(8));
+        let text = html_to_text(&html);
+        assert!(text.contains(&"İ".repeat(8)));
+        assert!(text.contains("tail"));
+        assert!(!text.contains('<'));
+    }
+
+    #[test]
+    fn 变长字符与跳过段混排() {
+        let html = "<p>İstanbul &amp; İzmir</p><script>var x = 'İ';</script><p>after</p>";
+        let text = html_to_text(html);
+        assert!(text.contains("İstanbul & İzmir"));
+        assert!(text.contains("after"));
+        assert!(!text.contains("var x"));
+    }
+
+    #[test]
+    fn 大写闭标签仍能跳过() {
+        let text = html_to_text("<p>前</p><SCRIPT>evil()</SCRIPT><p>后</p>");
+        assert!(text.contains("前"));
+        assert!(text.contains("后"));
+        assert!(!text.contains("evil"));
+    }
+
+    #[test]
+    fn 伪闭标签不终止跳过段() {
+        // </scriptx 不是 script 的闭标签（名边界检查）：应跳到真正的 </script>。
+        let text = html_to_text("<script>a</scriptx>b</script><p>后</p>");
+        assert!(!text.contains('a'));
+        assert!(!text.contains('b'));
+        assert!(text.contains("后"));
     }
 }

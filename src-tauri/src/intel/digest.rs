@@ -689,6 +689,10 @@ fn apply_synthesis(drafts: &[Article], raw: &str) -> Vec<Article> {
     out
 }
 
+/// 原文响应体上限（字节）：直播页等超长页可达数 MB，而正文原料只取前
+/// BODY_LIMIT 字符，超出部分无价值且放大抽取风险（docs/31：6.2MB CNN 页触发死循环）。
+const RAW_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
 /// 抓取任意 URL 原文（供正文抽取）。返回 (sourceKind, text)：
 /// sourceKind 决定 extract 的解析通道（reddit JSON / arxiv abstract / 通用 HTML）。
 async fn fetch_raw(client: &reqwest::Client, url: &str) -> Option<(String, String)> {
@@ -699,13 +703,23 @@ async fn fetch_raw(client: &reqwest::Client, url: &str) -> Option<(String, Strin
     } else {
         (url.to_owned(), String::new())
     };
-    let resp = client
+    let mut resp = client
         .get(&fetch_url)
         .header("User-Agent", "qianxun-intel/0.7 (desktop; personal)")
         .send()
         .await
         .ok()?;
-    let text = resp.text().await.ok()?;
+    // 限量读取（RAW_BODY_LIMIT）：截断可能落在 UTF-8 字符/标签中间，
+    // from_utf8_lossy 与 html_to_text 的未闭合标签分支都能安全兜底。
+    let mut buf: Vec<u8> = Vec::new();
+    while buf.len() < RAW_BODY_LIMIT {
+        let Some(chunk) = resp.chunk().await.ok()? else {
+            break;
+        };
+        let room = RAW_BODY_LIMIT - buf.len();
+        buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
     Some((kind, text))
 }
 
