@@ -87,6 +87,7 @@ def main():
         return 2
     log("zig =", zig)
     env["ZIG"] = zig
+    env["PATH"] = os.path.dirname(zig) + os.pathsep + env.get("PATH", "")
     os.environ["PATH"] = os.path.dirname(zig) + os.pathsep + os.environ.get("PATH", "")
 
     if not args.skip_build:
@@ -109,21 +110,29 @@ def main():
     if rc != 0:
         return 3
 
-    # 3) 服务器端：备份 → 替换 → 重启 → 回环验收
+    # 3) 服务器端：DB 快照 → 备份二进制 → 替换 → 重启 → 回环验收（失败自动回滚）
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    db_snap = f"{args.remote_dir}/backup/qx-db-{stamp}.db"
+    old_bin = f"{args.remote_dir}/backup/{BIN_NAME}-{stamp}"
     remote_cmd = (
         "set -e; "
-        f"cp -a {args.remote_dir}/{BIN_NAME} {args.remote_dir}/backup/{BIN_NAME}-{stamp}; "
+        f"mkdir -p {args.remote_dir}/backup; "
+        f"python3 -c 'import sqlite3;s=sqlite3.connect(\"{args.remote_data}/qx.db\");"
+        f"d=sqlite3.connect(\"{db_snap}\");s.backup(d);d.close();s.close()'; "
+        f"cp -a {args.remote_dir}/{BIN_NAME} {old_bin}; "
         f"install -m 0755 -o root -g root {remote_new} {args.remote_dir}/{BIN_NAME}; "
         f"rm -f {remote_new}; "
         f"sha256sum {args.remote_dir}/{BIN_NAME}; "
-        "systemctl restart qx-server; sleep 3; "
-        "systemctl is-active qx-server; "
-        f"curl -fsS --max-time 5 http://127.0.0.1:23100/healthz >/dev/null && echo 'loopback healthz OK'"
+        "if ! (systemctl restart qx-server; sleep 3; systemctl is-active qx-server "
+        "&& curl -fsS --max-time 5 http://127.0.0.1:23100/healthz >/dev/null); then "
+        f"install -m 0755 -o root -g root {old_bin} {args.remote_dir}/{BIN_NAME}; "
+        "systemctl restart qx-server; sleep 2; echo ROLLED_BACK_TO_PREV; exit 4; fi; "
+        "echo -n 'loopback healthz: '; curl -fsS --max-time 5 http://127.0.0.1:23100/healthz; echo; "
+        f"echo {stamp} > {args.remote_dir}/backup/last-deploy-stamp"
     )
     rc, _ = run(["ssh", "-o", "BatchMode=yes", target, "bash", "-lc", remote_cmd], timeout=600)
     if rc != 0:
-        log("✗ 服务器端替换/重启失败（旧二进制已备份在 backup/）")
+        log("✗ 服务器端替换/重启失败（已自动回滚到备份二进制；DB 快照在", db_snap, "）")
         return 4
 
     # 4) 公网验收
