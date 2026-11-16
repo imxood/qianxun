@@ -171,7 +171,7 @@ class ServerFleetController extends StateNotifier<ServerFleetState> {
   Future<OpResult> pairWithCode(QrPairCode code, {String? deviceName}) async {
     if (isPairCodeExpired(code)) {
       return const OpResult.fail(
-          '这个配对码已过期，请在电脑端重新生成二维码。');
+          '配对码已过期');
     }
     if (state.pairing) return const OpResult.fail('正在配对，请稍候。');
     state = state.copyWith(pairing: true);
@@ -217,7 +217,7 @@ class ServerFleetController extends StateNotifier<ServerFleetState> {
   Future<OpResult> pairBareCode(String code, {String? deviceName}) async {
     final config = state.config;
     if (config == null) {
-      return const OpResult.fail('还没有配对过服务器，请先扫码完整配对码。');
+      return const OpResult.fail('还没有配对服务器');
     }
     return pairWithCode(
       QrPairCode(server: config.server, code: code.trim()),

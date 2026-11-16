@@ -59,8 +59,6 @@ class ConnectionsScreen extends ConsumerWidget {
                   (list.isEmpty && fleet.isEmpty && !serverState.hasConfig)
                       ? EmptyHero(
                           title: '还没有连接任何电脑',
-                          hint: '用电脑端「设置 → 远程访问」的二维码扫码配对，\n'
-                              '或在同一网络下粘贴配对链接。',
                           icon: Icons.qr_code_scanner_outlined,
                           action: FilledButton.icon(
                             onPressed: () => showAddConnectionSheet(context, ref),
@@ -106,10 +104,6 @@ class ConnectionsScreen extends ConsumerWidget {
                                 else ...[
                                   _ServerGroup(
                                     devices: serverState.devices,
-                                    serverHost: Uri.tryParse(
-                                              serverState.config!.server,
-                                            )?.host ??
-                                            serverState.config!.server,
                                     onOpen: (device) {
                                       final conn = fleet.firstWhere(
                                         (c) => c.iid == device.id,
@@ -135,20 +129,6 @@ class ConnectionsScreen extends ConsumerWidget {
                                 const SizedBox(height: QxSpace.l),
                                 InlineNotice(text: notice, isError: noticeIsError),
                               ],
-                              if (list.isNotEmpty) ...[
-                                const SizedBox(height: QxSpace.xl),
-                                Center(
-                                  child: Text(
-                                    '网关是明文 HTTP，密文性由 EasyTier 隧道提供。',
-                                    style: QxType.micro.copyWith(
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .onSurfaceVariant
-                                          .withValues(alpha: 0.6),
-                                    ),
-                                  ),
-                                ),
-                              ],
                             ],
                           ),
                         ),
@@ -167,7 +147,6 @@ class _Header extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     return Padding(
       padding: const EdgeInsets.fromLTRB(
         QxSpace.l,
@@ -178,18 +157,11 @@ class _Header extends StatelessWidget {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          Expanded(
+          const Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('连接', style: QxType.display),
-                const SizedBox(height: QxSpace.xxs),
-                Text(
-                  '远程操控你自己的机器',
-                  style: QxType.caption.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
+                Text('连接', style: QxType.display),
               ],
             ),
           ),
@@ -213,7 +185,7 @@ class _Header extends StatelessWidget {
           const SizedBox(width: QxSpace.s),
           _IconAction(
             icon: Icons.add,
-            tooltip: '添加连接',
+            tooltip: '添加电脑',
             onPressed: onAdd,
           ),
         ],
@@ -532,7 +504,7 @@ class _ServerSectionHeader extends StatelessWidget {
           ),
           const SizedBox(width: QxSpace.xs),
           Text(
-            '服务器设备',
+            '服务器',
             style: QxType.caption.copyWith(
               color: theme.colorScheme.onSurfaceVariant,
             ),
@@ -575,12 +547,10 @@ class _ServerSectionHeader extends StatelessWidget {
 class _ServerGroup extends StatelessWidget {
   const _ServerGroup({
     required this.devices,
-    required this.serverHost,
     required this.onOpen,
   });
 
   final List<FleetDevice> devices;
-  final String serverHost;
   final void Function(FleetDevice device) onOpen;
 
   @override
@@ -596,7 +566,6 @@ class _ServerGroup extends StatelessWidget {
               if (i > 0) Divider(height: 1, color: context.qx.hairline),
               _ServerDeviceRow(
                 device: devices[i],
-                serverHost: serverHost,
                 onOpen: () => onOpen(devices[i]),
               ),
             ],
@@ -610,12 +579,10 @@ class _ServerGroup extends StatelessWidget {
 class _ServerDeviceRow extends StatelessWidget {
   const _ServerDeviceRow({
     required this.device,
-    required this.serverHost,
     required this.onOpen,
   });
 
   final FleetDevice device;
-  final String serverHost;
   final VoidCallback onOpen;
 
   /// 在线时的状态文案：带版本声明时显示「在线 · DSH v0.2.2-rc.2」。
@@ -638,7 +605,7 @@ class _ServerDeviceRow extends StatelessWidget {
 
     return Semantics(
       button: true,
-      label: '${device.displayName}，$statusText，经服务器 $serverHost',
+      label: '${device.displayName}，$statusText',
       child: InkWell(
         onTap: onOpen,
         child: Padding(
@@ -664,30 +631,9 @@ class _ServerDeviceRow extends StatelessWidget {
                           QxType.body.copyWith(color: theme.colorScheme.onSurface),
                     ),
                     const SizedBox(height: 3),
-                    Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            serverHost,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: QxType.ident.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                        Text(
-                          '  ·  ',
-                          style: QxType.caption.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant
-                                .withValues(alpha: 0.5),
-                          ),
-                        ),
-                        Text(
-                          statusText,
-                          style: QxType.caption.copyWith(color: connColor),
-                        ),
-                      ],
+                    Text(
+                      statusText,
+                      style: QxType.caption.copyWith(color: connColor),
                     ),
                   ],
                 ),
@@ -725,7 +671,7 @@ class _ServerEmptyHint extends StatelessWidget {
           ],
           Expanded(
             child: Text(
-              loading ? '正在从服务器同步设备…' : '服务器上还没有设备，去电脑端生成配对码扫一下。',
+              loading ? '正在从服务器同步设备…' : '服务器上还没有设备',
               style: QxType.caption.copyWith(
                 color:
                     theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
@@ -994,7 +940,7 @@ class _AddConnectionSheetState extends ConsumerState<_AddConnectionSheet> {
             const Text('添加电脑', style: QxType.title),
             const SizedBox(height: QxSpace.xs),
             Text(
-              '在电脑端「设置 → 远程访问」生成配对二维码，扫码或粘贴都行。',
+              '电脑端「设置 → 远程访问」生成二维码',
               style: QxType.caption.copyWith(color: theme.colorScheme.onSurfaceVariant),
             ),
             const SizedBox(height: QxSpace.l),
@@ -1048,7 +994,7 @@ class _AddConnectionSheetState extends ConsumerState<_AddConnectionSheet> {
               enableSuggestions: false,
               style: QxType.code,
               decoration: const InputDecoration(
-                hintText: 'qianxun://pair… 或 http://192.168.1.9:23090/qx-gate?code=…',
+                hintText: '配对链接或配对码',
                 prefixIcon: Icon(Icons.link, size: 20),
               ),
               onChanged: (_) {
@@ -1061,7 +1007,7 @@ class _AddConnectionSheetState extends ConsumerState<_AddConnectionSheet> {
               style: QxType.body,
               textInputAction: TextInputAction.done,
               decoration: const InputDecoration(
-                hintText: '名称（仅局域网直连时生效，留空用电脑名）',
+                hintText: '名称',
                 prefixIcon: Icon(Icons.badge_outlined, size: 20),
               ),
               onSubmitted: (_) => _submit(),

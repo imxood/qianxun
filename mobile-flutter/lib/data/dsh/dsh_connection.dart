@@ -227,7 +227,7 @@ class DshConnection {
     // `WebSocketException`，状态码不在异常类型里，只能从消息里认。
     if (_looksUnauthorized(cause)) {
       qxlog.error('link', '凭据被拒（401/403）→ 需要重新配对', cause);
-      _emit(const LinkNeedsPairing('凭据已失效，请重新扫码配对。'));
+      _emit(const LinkNeedsPairing('凭据已失效，请重新配对'));
       return;
     }
     if (_stopped) return;

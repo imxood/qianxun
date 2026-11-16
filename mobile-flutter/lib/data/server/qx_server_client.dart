@@ -214,7 +214,7 @@ class QxServerClient {
   Future<FleetResult> fetchFleet(QxServerConfig config) async {
     final base = Uri.tryParse(config.server);
     if (base == null || base.host.isEmpty) {
-      return const FleetBadReply('服务器地址不合法。');
+      return const FleetBadReply('服务器地址无效');
     }
     final uri = base.replace(
       path: '${base.path}${QxServerRoute.fleet}',
@@ -226,7 +226,7 @@ class QxServerClient {
       _HttpFail(:final status, :final body) =>
         (status == 401 || status == 403)
             ? const FleetAuthFailed(
-                '设备凭据无效或已被服务器移除，请重新扫码配对。')
+                '凭据无效，请重新配对')
             : FleetUnreachable(_statusText(status, body)),
       _NetFail(:final message) => FleetUnreachable(message),
     };
@@ -248,7 +248,7 @@ class QxServerClient {
   }) async {
     final base = Uri.tryParse(server);
     if (base == null || base.host.isEmpty) {
-      return const PairSubmitRejected('服务器地址不合法。');
+      return const PairSubmitRejected('服务器地址无效');
     }
     final uri = base.replace(path: '${base.path}${QxServerRoute.pairSubmit}');
     final res = await _post(uri, {
@@ -291,7 +291,7 @@ class QxServerClient {
   }) async {
     final base = Uri.tryParse(server);
     if (base == null || base.host.isEmpty) {
-      return const EnterRejected('服务器地址不合法。');
+      return const EnterRejected('服务器地址无效');
     }
     final uri = base.replace(path: '${base.path}${QxServerRoute.enter}');
     final res = await _post(uri, {'token': token, 'iid': iid});
@@ -332,7 +332,7 @@ class QxServerClient {
   }) async {
     final base = Uri.tryParse(server);
     if (base == null || base.host.isEmpty) {
-      return const FleetBadReply('服务器地址不合法。');
+      return const FleetBadReply('服务器地址无效');
     }
     final uri = base.replace(
         path: '${base.path}${QxServerRoute.instancePrefix}$iid/');

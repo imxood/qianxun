@@ -108,7 +108,7 @@ class GatewayClient {
     if (pair == null) {
       qxlog.warn('probe', '链接解析失败：${_brief(rawUrl)}');
       return const ProbeBadUrl(
-        '链接形态不对：请扫电脑端「远程访问」的配对二维码，或完整粘贴配对链接。',
+        '链接格式不对',
       );
     }
     qxlog.info('probe', '探测 ${pair.origin}  凭据=${_credHint(pair)}');
@@ -141,7 +141,7 @@ class GatewayClient {
         if (qxToken == null) {
           qxlog.warn('probe', '兑换返回 2xx 但没有 Set-Cookie: qx_token');
           return const ProbeUnauthorized(
-            '配对码无效或已过期（兑换成功但没拿到凭据），请在电脑端重新生成二维码。',
+            '配对码无效或已过期',
           );
         }
         qxlog.info('probe', '兑换成功，已拿到 qx_token（${qxToken.length} 字符）');
@@ -165,7 +165,7 @@ class GatewayClient {
   ProbeResult _infoOrBad(String body, {String? qxToken}) {
     final decoded = tryDecodeJson(body);
     if (decoded is! Map) {
-      return const ProbeUnreachable('网关返回了非 JSON 响应（可能不是千寻网关）。');
+      return const ProbeUnreachable('网关响应异常');
     }
     return ProbeOk(HostInfo.fromJson(decoded.cast<String, Object?>()), qxToken: qxToken);
   }

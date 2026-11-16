@@ -133,8 +133,7 @@ class ConnectionsController extends StateNotifier<ConnectionsState> {
     final pair = PairUrl.tryParse(url);
     if (pair == null) {
       return const OpResult.fail(
-        '链接形态不对：请扫电脑端「远程访问」的配对二维码，或完整粘贴配对链接。\n'
-        '如果链接是 http://:23090/… 这种没有主机名的，说明电脑端还没开启远程访问。',
+        '链接格式不对',
       );
     }
 
@@ -193,7 +192,7 @@ class ConnectionsController extends StateNotifier<ConnectionsState> {
   OpResult updateUrl(String id, String url) {
     final pair = PairUrl.tryParse(url);
     if (pair == null) {
-      return const OpResult.fail('链接形态不对：应来自千寻设置页的配对二维码/复制链接。');
+      return const OpResult.fail('链接格式不对');
     }
     final current = state;
     if (current is! ConnectionsReady) return const OpResult.ok('');

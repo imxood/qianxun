@@ -68,7 +68,7 @@ class RpcError implements Exception {
       403 => (RpcErrorCode.forbidden, '主机拒绝了这个连接'),
       404 => (RpcErrorCode.capabilityUnavailable, '这台电脑上的 DSH 不支持该能力'),
       413 => (RpcErrorCode.payloadTooLarge, '请求体过大'),
-      502 => (RpcErrorCode.upstream, 'DSH 上游不可达，请确认电脑端 DSH 正在运行'),
+      502 => (RpcErrorCode.upstream, '电脑端 DSH 未运行'),
       _ => (RpcErrorCode.internal, 'HTTP $status'),
     };
     // 网关的纯文本错误体信息量比状态码大，优先展示。

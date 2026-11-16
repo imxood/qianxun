@@ -99,13 +99,6 @@ class _NoServerHint extends StatelessWidget {
             const SizedBox(height: QxSpace.m),
             Text('还没有连接服务器',
                 style: QxType.title.copyWith(color: qx.textPrimary)),
-            const SizedBox(height: QxSpace.s),
-            Text(
-              '在「连接」页扫码配对后,笔记会同步到你的服务器;\n'
-              '手机、电脑多端看到同一份。',
-              textAlign: TextAlign.center,
-              style: QxType.caption.copyWith(color: qx.textSecondary),
-            ),
           ],
         ),
       ),
@@ -133,7 +126,7 @@ class _EmptyNotes extends StatelessWidget {
           Icon(Icons.sticky_note_2_outlined,
               size: 40, color: qx.textTertiary),
           const SizedBox(height: QxSpace.m),
-          Text('还没有笔记,点右下角新建一条。',
+          Text('还没有笔记',
               style: QxType.caption.copyWith(color: qx.textSecondary)),
         ],
       ),

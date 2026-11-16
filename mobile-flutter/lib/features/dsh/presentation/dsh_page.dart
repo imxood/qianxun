@@ -113,7 +113,7 @@ class _DshPageState extends ConsumerState<DshPage> {
     // 因为这是「真机才暴露、widget 测试碰不到」的那类坑。
     final token = resolveCredential(url, connection.qxToken);
     if (token == null) {
-      setState(() => _loadError = '这条连接没有凭据。重新扫码配对一次。');
+      setState(() => _loadError = '缺少凭据，请重新配对');
       return;
     }
 
@@ -604,12 +604,6 @@ class _DshPageState extends ConsumerState<DshPage> {
     if (_loadError != null) {
       return _ErrorView(
         message: _loadError!,
-        // 「明文 HTTP 要进 network_security_config」只对 LAN 网关成立；
-        // 服务器模式是 https 公网域名，提示要换成链路排查。
-        hint: widget.connection.source == ConnSource.server
-            ? '若一直打不开：回到设备列表下拉刷新，确认这台设备仍在线；'
-                '手机侧检查是否能访问服务器域名。'
-            : null,
         onRetry: () {
           setState(() => _loadError = null);
           final controller = _controller;
@@ -646,14 +640,10 @@ class _ErrorView extends StatelessWidget {
   const _ErrorView({
     required this.message,
     required this.onRetry,
-    this.hint,
   });
 
   final String message;
   final VoidCallback onRetry;
-
-  /// 平台相关的排查提示（null = 不显示）。
-  final String? hint;
 
   @override
   Widget build(BuildContext context) {
@@ -676,24 +666,6 @@ class _ErrorView extends StatelessWidget {
               style: Theme.of(context).textTheme.bodySmall,
               textAlign: TextAlign.center,
             ),
-            if (hint != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                hint!,
-                style: Theme.of(context).textTheme.bodySmall,
-                textAlign: TextAlign.center,
-              ),
-            ],
-            if (hint == null) ...[
-              const SizedBox(height: 8),
-              Text(
-                '若提示网络被拦：千寻网关是明文 HTTP，'
-                '需要在 network_security_config.xml 里枚举你的实际地址'
-                '（<domain> 不支持网段写法）。',
-                style: Theme.of(context).textTheme.bodySmall,
-                textAlign: TextAlign.center,
-              ),
-            ],
             const SizedBox(height: 16),
             FilledButton(onPressed: onRetry, child: const Text('重试')),
           ],

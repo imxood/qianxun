@@ -41,7 +41,7 @@ class TranscriptView extends StatelessWidget {
     if (state.rows.isEmpty) {
       return const EmptyHero(
         title: '这段对话还是空的',
-        hint: '在下面发一条消息，agent 会在你的电脑上开始工作。',
+        hint: '发一条消息开始',
         icon: Icons.chat_bubble_outline,
       );
     }

@@ -281,7 +281,7 @@ class EmptyHero extends StatelessWidget {
   const EmptyHero({
     super.key,
     required this.title,
-    required this.hint,
+    this.hint = '',
     this.icon = Icons.inbox_outlined,
     this.action,
   });
@@ -312,12 +312,14 @@ class EmptyHero extends StatelessWidget {
             ),
             const SizedBox(height: QxSpace.l),
             Text(title, style: QxType.body.copyWith(color: q.textPrimary)),
-            const SizedBox(height: QxSpace.s),
-            Text(
-              hint,
-              textAlign: TextAlign.center,
-              style: QxType.caption.copyWith(color: q.textSecondary, height: 1.5),
-            ),
+            if (hint.isNotEmpty) ...[
+              const SizedBox(height: QxSpace.s),
+              Text(
+                hint,
+                textAlign: TextAlign.center,
+                style: QxType.caption.copyWith(color: q.textSecondary, height: 1.5),
+              ),
+            ],
             if (action != null) ...[
               const SizedBox(height: QxSpace.xl),
               action!,

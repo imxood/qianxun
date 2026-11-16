@@ -140,7 +140,7 @@ class SessionsScreen extends ConsumerWidget {
       SessionListReady(:final error) => rows.isEmpty
           ? const EmptyHero(
               title: '还没有会话',
-              hint: '在这台电脑上开始一段对话，它会实时出现在这里。',
+              hint: '开始一段对话',
               icon: Icons.forum_outlined,
             )
           : RefreshIndicator(

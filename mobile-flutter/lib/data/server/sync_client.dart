@@ -336,15 +336,15 @@ class SyncClient {
         }
       }
       if (res.statusCode == 401 || res.statusCode == 403) {
-        return const SyncAuthFailed('设备凭据无效,请重新扫码配对。');
+        return const SyncAuthFailed('凭据无效,请重新配对');
       }
       return SyncUnreachable(_statusText(res.statusCode, res.body));
     } on TimeoutException {
-      return const SyncUnreachable('连接服务器超时(公网链路可能拥塞)。');
-    } on SocketException catch (e) {
-      return SyncUnreachable('无法连接服务器(${e.osError?.message ?? e.message})。');
-    } on http.ClientException catch (e) {
-      return SyncUnreachable('网络错误:${e.message}');
+      return const SyncUnreachable('连接服务器超时');
+    } on SocketException {
+      return const SyncUnreachable('无法连接服务器');
+    } on http.ClientException {
+      return const SyncUnreachable('网络错误');
     }
   }
 
@@ -399,11 +399,11 @@ class SyncClient {
       return NotePutRejected(
           _errorText(body) ?? _statusText(res.statusCode, res.body));
     } on TimeoutException {
-      return const NotePutUnreachable('连接服务器超时(公网链路可能拥塞)。');
-    } on SocketException catch (e) {
-      return NotePutUnreachable('无法连接服务器(${e.osError?.message ?? e.message})。');
-    } on http.ClientException catch (e) {
-      return NotePutUnreachable('网络错误:${e.message}');
+      return const NotePutUnreachable('连接服务器超时');
+    } on SocketException {
+      return const NotePutUnreachable('无法连接服务器');
+    } on http.ClientException {
+      return const NotePutUnreachable('网络错误');
     }
   }
 
@@ -418,7 +418,7 @@ class SyncClient {
             (c >= 0x61 && c <= 0x66) ||
             (c >= 0x41 && c <= 0x46));
     if (!ok) {
-      return const BlobUnreachable('blob 指纹不是合法 sha256。');
+      return const BlobUnreachable('blob 指纹非法');
     }
     final uri = _uri(server, '${SyncRoutes.blobPrefix}$hash', token);
     qxlog.debug('sync', 'GET blob $hash');
@@ -428,11 +428,11 @@ class SyncClient {
       if (res.statusCode == 404) return const BlobMissing();
       return BlobUnreachable(_statusText(res.statusCode, res.body));
     } on TimeoutException {
-      return const BlobUnreachable('连接服务器超时(公网链路可能拥塞)。');
-    } on SocketException catch (e) {
-      return BlobUnreachable('无法连接服务器(${e.osError?.message ?? e.message})。');
-    } on http.ClientException catch (e) {
-      return BlobUnreachable('网络错误:${e.message}');
+      return const BlobUnreachable('连接服务器超时');
+    } on SocketException {
+      return const BlobUnreachable('无法连接服务器');
+    } on http.ClientException {
+      return const BlobUnreachable('网络错误');
     }
   }
 
@@ -451,7 +451,7 @@ class SyncClient {
             (c >= 0x61 && c <= 0x66) ||
             (c >= 0x41 && c <= 0x46));
     if (!ok) {
-      return const BlobPutRejected('blob 指纹不是合法 sha256。');
+      return const BlobPutRejected('blob 指纹非法');
     }
     final uri = _uri(server, '${SyncRoutes.blobPrefix}$hash', token);
     qxlog.debug('sync', 'PUT blob $hash (${bytes.length}B)');
@@ -467,16 +467,15 @@ class SyncClient {
         return const BlobPutOk();
       }
       if (res.statusCode == 401 || res.statusCode == 403) {
-        return const BlobPutRejected('设备凭据无效,请重新扫码配对。');
+        return const BlobPutRejected('凭据无效,请重新配对');
       }
       return BlobPutRejected(_statusText(res.statusCode, res.body));
     } on TimeoutException {
-      return const BlobPutUnreachable('连接服务器超时(公网链路可能拥塞)。');
-    } on SocketException catch (e) {
-      return BlobPutUnreachable(
-          '无法连接服务器(${e.osError?.message ?? e.message})。');
-    } on http.ClientException catch (e) {
-      return BlobPutUnreachable('网络错误:${e.message}');
+      return const BlobPutUnreachable('连接服务器超时');
+    } on SocketException {
+      return const BlobPutUnreachable('无法连接服务器');
+    } on http.ClientException {
+      return const BlobPutUnreachable('网络错误');
     }
   }
 

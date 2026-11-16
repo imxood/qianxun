@@ -198,7 +198,7 @@ class _MissingConnection extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Text('这条连接已经不在了。'),
+              const Text('这条连接已不存在'),
               const SizedBox(height: 16),
               FilledButton(
                 onPressed: () => context.go('/'),

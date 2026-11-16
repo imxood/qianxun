@@ -409,7 +409,7 @@ class _EmptyLog extends StatelessWidget {
             ),
             const SizedBox(height: QxSpace.xs),
             Text(
-              '级别筛选为 INFO 及以上。\n连接出问题时回到这里点分享，把文件发出去。',
+              '级别筛选为 INFO 及以上。',
               textAlign: TextAlign.center,
               style: QxType.caption.copyWith(
                 color: Theme.of(context).colorScheme.onSurfaceVariant.withValues(alpha: 0.7),

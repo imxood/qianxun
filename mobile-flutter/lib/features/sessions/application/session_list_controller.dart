@@ -122,15 +122,15 @@ class SessionListController extends StateNotifier<SessionListState> {
       final n = saved is ConnectionsReady ? saved.list.length : 0;
       state = switch (n) {
         0 => const SessionListError(
-            '还没有电脑。先在这台手机上配对一次，之后就能看到它的会话了。',
+            '还没有电脑',
             reason: ListBlockReason.noMachines,
           ),
         1 => const SessionListError(
-            '还没有选择电脑。',
+            '还没选电脑',
             reason: ListBlockReason.unreachable,
           ),
         _ => const SessionListError(
-            '选一台电脑，就能看到它的会话了。',
+            '选一台电脑',
             reason: ListBlockReason.needsMachineChoice,
           ),
       };

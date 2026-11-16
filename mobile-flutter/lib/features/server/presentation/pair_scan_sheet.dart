@@ -52,8 +52,7 @@ class _QrPairScanSheetState extends State<QrPairScanSheet> {
       // MobileScannerException：权限被拒 / 没有相机 / 相机被占用。
       if (mounted) {
         setState(() {
-          _error = '相机没有启动。请在系统设置里允许千寻使用相机，'
-              '或回到上一页直接粘贴配对码。';
+          _error = '相机不可用，可改用粘贴';
         });
       }
     }
@@ -79,8 +78,6 @@ class _QrPairScanSheetState extends State<QrPairScanSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-
     return ClipRRect(
       borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
       child: SizedBox(
@@ -99,7 +96,7 @@ class _QrPairScanSheetState extends State<QrPairScanSheet> {
               child: Row(
                 children: [
                   const Expanded(
-                    child: Text('扫描电脑上的配对二维码', style: QxType.title),
+                    child: Text('扫描配对二维码', style: QxType.title),
                   ),
                   IconButton(
                     onPressed: () => Navigator.pop(context),
@@ -116,21 +113,6 @@ class _QrPairScanSheetState extends State<QrPairScanSheet> {
                       controller: _controller,
                       onDetect: _onDetect,
                     ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(
-                QxSpace.l,
-                QxSpace.m,
-                QxSpace.l,
-                QxSpace.l,
-              ),
-              child: Text(
-                '把二维码对准取景框即可，识别到会自动添加。'
-                '没有相机时可在「添加电脑」里粘贴配对码。',
-                style: QxType.caption.copyWith(
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
             ),
           ],
         ),
