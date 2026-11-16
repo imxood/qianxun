@@ -11,14 +11,19 @@ import '../../../data/notes/notes_store.dart';
 import '../../../shared/widgets/confirm_dialog.dart';
 import '../../server/application/server_fleet_controller.dart'
     show fleetConnectionsProvider;
+import '../application/markdown_format.dart';
 import '../application/notes_controller.dart';
+import 'note_conflict_page.dart';
+import 'widgets/note_markdown_preview.dart';
 
-/// 笔记编辑页(全屏)。
+/// 笔记编辑页(全屏):markdown 源码编辑,手机默认键盘(不接管/不自绘)。
 ///
 /// 自动保存节奏(讨论轮定案):
 /// - 停止输入 1.5s → flushIdle(防抖推送);
 /// - 输入持续不断时,最长 3s 兜底推一次;
 /// - 切出(返回键/跳走)→ 兜底 sync,断网时留在 outbox。
+///
+/// 保存状态用独立状态条(已保存/待同步/同步中/冲突),不寄生 AppBar 标题。
 class NoteEditorPage extends ConsumerStatefulWidget {
   const NoteEditorPage({super.key, required this.noteId});
 
@@ -35,10 +40,16 @@ class NoteEditorPage extends ConsumerStatefulWidget {
 class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
   late TextEditingController _title;
   late TextEditingController _body;
+  final FocusNode _bodyFocus = FocusNode();
   Timer? _idle;
   Timer? _max;
   bool _loaded = false;
   bool _deleted = false;
+  bool _preview = false;
+  // autofocus 目标在装载时定一次(新笔记聚焦标题,已有笔记聚焦正文),
+  // 之后不随 entry.title 变化重算——否则首次 flush 后焦点会跳走。
+  bool _autofocus = true;
+  bool _focusTitle = false;
   // initState 捕获控制器引用:dispose 里不能用 ref——整树卸载时
   // ProviderScope 先于本页销毁,ref 已失效(riverpod 限制)。
   late final NotesController _controller;
@@ -51,6 +62,7 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
     _title = TextEditingController(text: entry?.title ?? '');
     _body = TextEditingController(text: entry?.body ?? '');
     _loaded = entry != null;
+    _focusTitle = entry != null && entry.title.isEmpty;
   }
 
   @override
@@ -63,6 +75,7 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
     }
     _title.dispose();
     _body.dispose();
+    _bodyFocus.dispose();
     super.dispose();
   }
 
@@ -89,6 +102,7 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
   @override
   Widget build(BuildContext context) {
     final qx = context.qx;
+    final syncState = ref.watch(notesControllerProvider);
     final notes = ref.watch(visibleNotesProvider);
     NoteEntry? entry;
     for (final n in notes) {
@@ -128,10 +142,34 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
         if (!typed) {
           _title.text = current.title;
           _body.text = current.body;
+          _focusTitle = current.title.isEmpty;
+        } else {
+          // 已在输入:不抢焦点。
+          _autofocus = false;
         }
         _loaded = true;
         if (typed) _onChanged();
+        if (mounted) setState(() {}); // 应用 autofocus
       });
+    }
+
+    // 本笔记是否身处冲突对(副本或原条目)。
+    NoteConflictPair? conflict;
+    for (final p in _controller.conflictPairs()) {
+      if (p.copy.id == widget.noteId || p.original?.id == widget.noteId) {
+        conflict = p;
+        break;
+      }
+    }
+    final (String label, Color color, IconData icon) status;
+    if (conflict != null) {
+      status = ('冲突', qx.waiting, Icons.merge_type);
+    } else if (entry.dirty) {
+      status = ('待同步', qx.waiting, Icons.cloud_upload_outlined);
+    } else if (syncState.syncing) {
+      status = ('同步中', qx.running, Icons.sync);
+    } else {
+      status = ('已保存', qx.done, Icons.check_circle_outline);
     }
 
     return PopScope(
@@ -142,8 +180,20 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
       child: Scaffold(
         backgroundColor: qx.canvas,
         appBar: AppBar(
-          title: Text(entry.dirty ? '编辑(待同步)' : '编辑'),
+          title: const Text('编辑'),
           actions: [
+            IconButton(
+              tooltip: _preview ? '编辑' : '预览',
+              icon: Icon(_preview
+                  ? Icons.edit_outlined
+                  : Icons.visibility_outlined),
+              onPressed: () => setState(() => _preview = !_preview),
+            ),
+            IconButton(
+              tooltip: '标签',
+              icon: const Icon(Icons.label_outline),
+              onPressed: () => _editTags(context, entry!),
+            ),
             _DeviceTagButton(note: entry),
             IconButton(
               tooltip: '删除',
@@ -152,50 +202,104 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
             ),
           ],
         ),
-        body: Padding(
-          padding: const EdgeInsets.fromLTRB(QxSpace.l, QxSpace.m, QxSpace.l, QxSpace.l),
-          child: Column(
-            children: [
-              TextField(
-                controller: _title,
-                onChanged: (_) => _onChanged(),
-                style: QxType.title.copyWith(color: qx.textPrimary),
-                decoration: InputDecoration(
-                  hintText: '标题',
-                  hintStyle: QxType.title.copyWith(color: qx.textTertiary),
-                  border: InputBorder.none,
+        body: Column(
+          children: [
+            _SaveStatusBar(
+              label: status.$1,
+              color: status.$2,
+              icon: status.$3,
+              onAction: conflict == null
+                  ? null
+                  : () => NoteConflictMergePage.open(context, conflict!),
+            ),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(
+                    QxSpace.l, QxSpace.m, QxSpace.l, QxSpace.l),
+                child: Column(
+                  children: [
+                    TextField(
+                      controller: _title,
+                      onChanged: (_) => _onChanged(),
+                      autofocus:
+                          _loaded && !_preview && _autofocus && _focusTitle,
+                      style: QxType.title.copyWith(color: qx.textPrimary),
+                      decoration: InputDecoration(
+                        hintText: '标题',
+                        hintStyle:
+                            QxType.title.copyWith(color: qx.textTertiary),
+                        border: InputBorder.none,
+                      ),
+                    ),
+                    Divider(height: 1, color: qx.hairline),
+                    const SizedBox(height: QxSpace.s),
+                    if (!_preview) ...[
+                      _FormatToolbar(
+                        controller: _body,
+                        focusNode: _bodyFocus,
+                        onChanged: _onChanged,
+                      ),
+                      const SizedBox(height: QxSpace.xs),
+                    ],
+                    Expanded(
+                      child: _preview
+                          ? SingleChildScrollView(
+                              child: NoteMarkdownPreview(text: _body.text),
+                            )
+                          : TextField(
+                              controller: _body,
+                              focusNode: _bodyFocus,
+                              onChanged: (_) => _onChanged(),
+                              autofocus: _loaded &&
+                                  !_preview &&
+                                  _autofocus &&
+                                  !_focusTitle,
+                              expands: true,
+                              maxLines: null,
+                              minLines: null,
+                              textAlignVertical: TextAlignVertical.top,
+                              style:
+                                  QxType.prose.copyWith(color: qx.textPrimary),
+                              decoration: InputDecoration(
+                                hintText: '写点什么…',
+                                hintStyle: QxType.prose
+                                    .copyWith(color: qx.textTertiary),
+                                border: InputBorder.none,
+                              ),
+                            ),
+                    ),
+                  ],
                 ),
               ),
-              Divider(height: 1, color: qx.hairline),
-              const SizedBox(height: QxSpace.s),
-              Expanded(
-                child: TextField(
-                  controller: _body,
-                  onChanged: (_) => _onChanged(),
-                  expands: true,
-                  maxLines: null,
-                  minLines: null,
-                  textAlignVertical: TextAlignVertical.top,
-                  style: QxType.prose.copyWith(color: qx.textPrimary),
-                  decoration: InputDecoration(
-                    hintText: '写点什么…',
-                    hintStyle: QxType.prose.copyWith(color: qx.textTertiary),
-                    border: InputBorder.none,
-                  ),
-                ),
-              ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
+  }
+
+  /// 标签编辑(按需弹层,不占编辑区):chips 删除 + 输入添加。
+  /// dev: 设备 tag 由「绑定设备」管理,这里原样保留。
+  Future<void> _editTags(BuildContext context, NoteEntry entry) async {
+    final controller = ref.read(notesControllerProvider.notifier);
+    final userTags =
+        entry.tags.where((t) => !t.startsWith('dev:')).toList();
+    final devTags = entry.tags.where((t) => t.startsWith('dev:')).toList();
+    final result = await showModalBottomSheet<List<String>>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _TagEditorSheet(initialTags: userTags),
+    );
+    if (result == null) return; // 取消
+    await controller.editNote(widget.noteId, tags: [...result, ...devTags]);
+    await controller.flushIdle();
   }
 
   Future<void> _delete(BuildContext context) async {
     final ok = await showConfirmDialog(
       context,
       title: '删除笔记',
-      message: '将从服务器删除这条笔记。',
+      message: '这条笔记将移入回收站。',
       confirmLabel: '删除',
       destructive: true,
     );
@@ -205,6 +309,197 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
     if (context.mounted && Navigator.of(context).canPop()) {
       Navigator.of(context).pop();
     }
+  }
+}
+
+/// 标签弹层内容。输入 controller 归弹层 State 所有,随路由移除销毁——
+/// 不能在 showModalBottomSheet 返回后立即 dispose(退场动画未结束,
+/// TextField 仍挂着,会炸焦点/渲染断言)。
+class _TagEditorSheet extends StatefulWidget {
+  const _TagEditorSheet({required this.initialTags});
+  final List<String> initialTags;
+
+  @override
+  State<_TagEditorSheet> createState() => _TagEditorSheetState();
+}
+
+class _TagEditorSheetState extends State<_TagEditorSheet> {
+  final TextEditingController _input = TextEditingController();
+  late final List<String> _tags = [...widget.initialTags];
+
+  @override
+  void dispose() {
+    _input.dispose();
+    super.dispose();
+  }
+
+  void _add() {
+    final t = _input.text.trim();
+    _input.clear();
+    if (t.isEmpty || _tags.contains(t)) return;
+    setState(() => _tags.add(t));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final qx = context.qx;
+    return Padding(
+      padding:
+          EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(QxSpace.l),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('标签',
+                  style: QxType.title.copyWith(color: qx.textPrimary)),
+              const SizedBox(height: QxSpace.m),
+              if (_tags.isNotEmpty)
+                Wrap(
+                  spacing: QxSpace.s,
+                  runSpacing: QxSpace.s,
+                  children: [
+                    for (final t in _tags)
+                      InputChip(
+                        label: Text(t),
+                        onDeleted: () => setState(() => _tags.remove(t)),
+                      ),
+                  ],
+                ),
+              const SizedBox(height: QxSpace.m),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _input,
+                      onSubmitted: (_) => _add(),
+                      decoration: const InputDecoration(
+                        hintText: '新标签',
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '添加',
+                    onPressed: _add,
+                    icon: const Icon(Icons.add),
+                  ),
+                ],
+              ),
+              const SizedBox(height: QxSpace.m),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  onPressed: () => Navigator.pop(context, _tags),
+                  child: const Text('完成'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 独立保存状态条:已保存/待同步/同步中/冲突(冲突可点进合并页)。
+class _SaveStatusBar extends StatelessWidget {
+  const _SaveStatusBar({
+    required this.label,
+    required this.color,
+    required this.icon,
+    this.onAction,
+  });
+
+  final String label;
+  final Color color;
+  final IconData icon;
+  final VoidCallback? onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final qx = context.qx;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(
+          horizontal: QxSpace.l, vertical: QxSpace.xs),
+      decoration: BoxDecoration(
+        color: qx.surface,
+        border: Border(bottom: BorderSide(color: qx.hairline)),
+      ),
+      child: Row(
+        children: [
+          Icon(icon, size: 14, color: color),
+          const SizedBox(width: QxSpace.xs),
+          Text(label, style: QxType.micro.copyWith(color: color)),
+          const Spacer(),
+          if (onAction != null)
+            TextButton(
+              onPressed: onAction,
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                minimumSize: Size.zero,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: QxSpace.s),
+              ),
+              child: const Text('处理'),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 轻量格式行:插入 markdown 语法,不接管键盘(点完把焦点还给正文,
+/// 系统键盘保持弹出)。
+class _FormatToolbar extends StatelessWidget {
+  const _FormatToolbar({
+    required this.controller,
+    required this.focusNode,
+    required this.onChanged,
+  });
+
+  final TextEditingController controller;
+  final FocusNode focusNode;
+  final VoidCallback onChanged;
+
+  void _apply(TextEditingValue next) {
+    controller.value = next;
+    onChanged();
+    focusNode.requestFocus();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    Widget btn(IconData icon, String tooltip, VoidCallback onTap) {
+      return IconButton(
+        tooltip: tooltip,
+        icon: Icon(icon, size: 20),
+        visualDensity: VisualDensity.compact,
+        onPressed: onTap,
+      );
+    }
+
+    return Row(
+      children: [
+        btn(Icons.format_bold, '加粗',
+            () => _apply(MarkdownFormat.wrap(controller.value, '**', '**'))),
+        btn(Icons.format_italic, '斜体',
+            () => _apply(MarkdownFormat.wrap(controller.value, '*', '*'))),
+        btn(
+            Icons.title,
+            '标题',
+            () => _apply(MarkdownFormat.linePrefix(controller.value, '## ',
+                stripHashes: true))),
+        btn(Icons.format_list_bulleted, '列表',
+            () => _apply(MarkdownFormat.linePrefix(controller.value, '- '))),
+        btn(Icons.link, '链接',
+            () => _apply(MarkdownFormat.link(controller.value))),
+      ],
+    );
   }
 }
 

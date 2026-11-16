@@ -83,12 +83,12 @@ void main() {
     expect(find.text('连接页'), findsOneWidget);
   });
 
-  testWidgets('空笔记列表有「新建」按钮，点击进编辑页', (tester) async {
+  testWidgets('空笔记列表有「新建笔记」按钮，点击进编辑页', (tester) async {
     await tester.pumpWidget(app(initial: const NotesState(boundServer: true)));
     await tester.pumpAndSettle();
     expect(find.text('还没有笔记'), findsOneWidget);
 
-    await tester.tap(find.text('新建'));
+    await tester.tap(find.text('新建笔记'));
     await tester.pumpAndSettle();
     expect(find.byType(NoteEditorPage), findsOneWidget);
     expect(find.byType(TextField), findsNWidgets(2));

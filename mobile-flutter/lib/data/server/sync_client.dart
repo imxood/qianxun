@@ -70,7 +70,6 @@ class SyncChange {
       !deleted && content == null && contentHash.isNotEmpty;
 
   factory SyncChange.fromJson(Map<String, Object?> json) {
-    final tagsRaw = json['tags'];
     return SyncChange(
       cursor: (json['cursor'] as num?)?.toInt() ?? 0,
       kind: (json['kind'] as String?) ?? '',
@@ -79,11 +78,7 @@ class SyncChange {
       deleted: json['deleted'] == true,
       updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
       title: (json['title'] as String?) ?? '',
-      tags: [
-        if (tagsRaw is List)
-          for (final t in tagsRaw)
-            if (t is String) t,
-      ],
+      tags: parseTags(json['tags']),
       mtimeMs: (json['mtimeMs'] as num?)?.toInt() ?? 0,
       size: (json['size'] as num?)?.toInt() ?? 0,
       contentHash: (json['contentHash'] as String?) ?? '',
@@ -91,6 +86,30 @@ class SyncChange {
       namespace: (json['namespace'] as String?) ?? '',
       key: (json['key'] as String?) ?? '',
     );
+  }
+
+  /// tags 归一,兼容数组与 JSON 字符串两种形态(与 PC 端 remote_tags 同语义,
+  /// src-tauri/src/sync/remote.rs:1118)。旧服务端把 tags 以 `to_string` 存库
+  /// 后原样下发字符串;新服务端下发数组。数组形态跳过非串元素;字符串形态
+  /// 须整体是字符串数组(混合元素/非法 JSON/非串非数组/缺省 → 空,不阻断同步)。
+  static List<String> parseTags(Object? raw) {
+    if (raw is List) {
+      return [
+        for (final t in raw)
+          if (t is String) t,
+      ];
+    }
+    if (raw is String) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is List && decoded.every((t) => t is String)) {
+          return decoded.cast<String>();
+        }
+      } on FormatException {
+        // 非法 JSON:容错为空。
+      }
+    }
+    return const [];
   }
 }
 

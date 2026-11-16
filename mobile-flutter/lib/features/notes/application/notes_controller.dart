@@ -17,6 +17,41 @@ final syncClientProvider = Provider<SyncClient>((ref) {
   return client;
 });
 
+/// 冲突副本标题后缀(与 [_resolveConflict] 的约定一致,UI 配对用)。
+const String kConflictEditSuffix = '(本机修改)';
+const String kConflictDeleteSuffix = '(本机删除未生效)';
+
+/// 冲突合并的三选一(docs/34 §8.4)。
+enum ConflictResolution {
+  /// 原条目改为本机版本,副本删除(本机曾删除时=重新删除原条目)。
+  keepLocal,
+
+  /// 保留服务器版本(原条目已是),副本删除。
+  keepServer,
+
+  /// 副本剥掉后缀转正,两条都保留。
+  keepBoth,
+}
+
+/// 冲突副本配对(标题约定见 [NotesController._resolveConflict])。
+/// [original]=接受服务器版的原条目(可能已不存在→null);
+/// [copy]=另存的本机版副本;[baseTitle]=剥掉后缀的原标题。
+class NoteConflictPair {
+  const NoteConflictPair({
+    required this.copy,
+    required this.baseTitle,
+    required this.localDeleted,
+    this.original,
+  });
+
+  final NoteEntry? original;
+  final NoteEntry copy;
+  final String baseTitle;
+
+  /// 本机当时的意图是删除(副本后缀为「本机删除未生效」)。
+  final bool localDeleted;
+}
+
 /// 笔记同步状态。
 class NotesState {
   const NotesState({
@@ -318,6 +353,150 @@ class NotesController extends StateNotifier<NotesState> {
     await editNote(id, tags: tags);
   }
 
+  // ── 回收站与冲突合并(UI 入口)──────────────────────────────────
+
+  /// 回收站投影:本地墓碑(含本机删除与远端拉回的删除),updatedAt 倒序。
+  List<NoteEntry> trashNotes() {
+    final list = store.notes.values.where((n) => n.deleted).toList()
+      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    return list;
+  }
+
+  /// 冲突副本配对:按标题后缀剥尾,匹配同标题的存活原条目。
+  /// 纯本地计算不联网;原条目不存在时 original=null(副本仍可单独保留)。
+  List<NoteConflictPair> conflictPairs() {
+    final live = visibleNotes();
+    final pairs = <NoteConflictPair>[];
+    for (final n in live) {
+      final String base;
+      final bool localDeleted;
+      if (n.title.endsWith(kConflictEditSuffix)) {
+        base = n.title.substring(
+            0, n.title.length - kConflictEditSuffix.length);
+        localDeleted = false;
+      } else if (n.title.endsWith(kConflictDeleteSuffix)) {
+        base = n.title.substring(
+            0, n.title.length - kConflictDeleteSuffix.length);
+        localDeleted = true;
+      } else {
+        continue;
+      }
+      NoteEntry? original;
+      for (final cand in live) {
+        if (cand.id == n.id || cand.title != base) continue;
+        if (original == null || cand.updatedAt > original.updatedAt) {
+          original = cand;
+        }
+      }
+      pairs.add(NoteConflictPair(
+        copy: n,
+        original: original,
+        baseTitle: base,
+        localDeleted: localDeleted,
+      ));
+    }
+    return pairs;
+  }
+
+  /// 冲突合并三选一。全走既有 dirty/outbox CAS 通道,不新造存储语义;
+  /// 推送失败时改动保留在本地,等下次 sync 重试,不丢数据。
+  Future<void> resolveConflict(
+    NoteConflictPair pair,
+    ConflictResolution resolution,
+  ) async {
+    var copy = store.entry(pair.copy.id);
+    if (copy == null || copy.deleted) return;
+    // 外置副本正文先拉回——否则 keepLocal 会用空正文覆盖原条目。
+    final config = await _config();
+    if (config != null && copy.bodyExternal) {
+      await _fetchExternalBody(config, copy.id);
+      copy = store.entry(pair.copy.id);
+      if (copy == null || copy.deleted) return;
+    }
+    switch (resolution) {
+      case ConflictResolution.keepBoth:
+        // 副本转正:剥掉后缀,两条笔记都保留。
+        await editNote(copy.id, title: pair.baseTitle);
+        await flushIdle();
+      case ConflictResolution.keepServer:
+        // 原条目已是服务器版:丢弃副本即可。
+        await deleteNote(copy.id);
+        await flushIdle();
+      case ConflictResolution.keepLocal:
+        final original = pair.original == null
+            ? null
+            : store.entry(pair.original!.id);
+        if (original == null || original.deleted) {
+          // 原条目不在了:副本直接转正(不覆盖任何人)。
+          await editNote(copy.id, title: pair.baseTitle);
+        } else if (copy.bodyExternal && copy.body.isEmpty) {
+          state = state.copyWith(error: '副本正文尚未拉回,请稍后重试。');
+          return;
+        } else if (pair.localDeleted) {
+          // 本机当时的意图是删除:重新删原条目,副本完成使命。
+          await deleteNote(original.id);
+          await deleteNote(copy.id);
+        } else {
+          await editNote(original.id,
+              title: pair.baseTitle, body: copy.body, tags: copy.tags);
+          await deleteNote(copy.id);
+        }
+        await flushIdle();
+    }
+  }
+
+  /// 恢复墓碑:deleted=false 重新入队推送(CAS baseRev=墓碑 rev)。
+  /// 本机发起的删除本地仍保有正文,恢复即完整恢复。服务器墓碑也保留正文
+  /// (db.rs note_put deleted 分支),但 sync 对 deleted 行恒不下发正文——
+  /// 远端拉回的墓碑本机没有正文,推空正文会抹掉服务器保留的正文,拒绝恢复。
+  Future<void> restoreNote(String id) async {
+    var entry = store.entry(id);
+    if (entry == null || !entry.deleted) return;
+    // 外置正文的墓碑:本机留存有 contentHash,先拉回再恢复。
+    if (entry.bodyExternal &&
+        entry.body.isEmpty &&
+        entry.contentHash.isNotEmpty) {
+      final config = await _config();
+      if (config != null) {
+        await _fetchExternalBody(config, id);
+        entry = store.entry(id);
+        if (entry == null || !entry.deleted) return;
+      }
+    }
+    if (entry.body.isEmpty) {
+      state = state.copyWith(error: '正文不在本机,请在电脑端恢复。');
+      return;
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await store.upsert(entry.copyWith(
+      deleted: false,
+      updatedAt: now,
+      mtimeMs: now,
+      dirty: true,
+    ));
+    await _kick(id, now);
+  }
+
+  /// 彻底删除(本地移除)。前提:墓碑已被服务器接受(dirty=false),
+  /// 否则先同步;推不出去(离线)时拒绝——直接移除会让笔记在下次
+  /// 全量拉取时复活。返回是否真的移除。
+  Future<bool> purgeNote(String id) async {
+    var entry = store.entry(id);
+    if (entry == null || !entry.deleted) return false;
+    if (entry.dirty) {
+      await sync();
+      entry = store.entry(id);
+      if (entry == null) return true;
+      if (entry.dirty || !entry.deleted) {
+        state = state.copyWith(error: '删除尚未同步,联网后再彻底删除。');
+        return false;
+      }
+    }
+    await store.remove(id);
+    state = state.copyWith(); // 通知 UI
+    return true;
+  }
+
   /// UI 防抖回调(停止输入 1.5s)。
   Future<void> flushIdle() => sync();
 
@@ -485,7 +664,7 @@ class NotesController extends StateNotifier<NotesState> {
     // 3) 服务端正文已动 → 本地版本另存为新笔记(baseRev=0,全新 id)。
     //    本地正文为空(外置没拉回)时副本无意义,直接接受服务器版。
     final localBodyEmpty = local.bodyExternal && local.body.isEmpty;
-    final suffix = local.deleted ? '(本机删除未生效)' : '(本机修改)';
+    final suffix = local.deleted ? kConflictDeleteSuffix : kConflictEditSuffix;
     if (localBodyEmpty) {
       // 本地没有可保的正文(外置没拉回),直接采用服务器版。
       await store.applyServerRow(serverRow, force: true);

@@ -902,4 +902,292 @@ void main() {
       expect(entry.contentHash, expectedHash);
     });
   });
+
+  // ── B1:tags 契约兼容(数组+字符串)─────────────────────────────
+
+  group('SyncChange.tags 兼容数组与字符串(镜像 PC remote_tags)', () {
+    test('数组形态:跳过非串元素', () {
+      expect(SyncChange.fromJson({'tags': ['a', 1, 'b']}).tags, ['a', 'b']);
+    });
+    test('字符串形态:JSON 数组字符串→解析', () {
+      expect(SyncChange.fromJson({'tags': '["a","b"]'}).tags, ['a', 'b']);
+      expect(SyncChange.fromJson({'tags': '[]'}).tags, isEmpty);
+    });
+    test('字符串形态混合元素→空(Rust Vec<String> 整串失败语义)', () {
+      expect(SyncChange.fromJson({'tags': '["a",1]'}).tags, isEmpty);
+    });
+    test('非法 JSON/数字/缺省→空,不阻断同步', () {
+      expect(SyncChange.fromJson({'tags': 'not json'}).tags, isEmpty);
+      expect(SyncChange.fromJson({'tags': 42}).tags, isEmpty);
+      expect(SyncChange.fromJson({}).tags, isEmpty);
+    });
+    test('parseChangesBody:字符串 tags 行正常解析', () {
+      final row = noteRow('n1');
+      row['tags'] = '["work"]';
+      final (_, rows) = parseChangesBody(changesBody([row]));
+      expect(rows.single.tags, ['work']);
+    });
+    test('拉取链路:旧服务端字符串 tags→本地归一为数组', () async {
+      await seedServerConfig();
+      final row = noteRow('n1');
+      row['tags'] = '["work","dev:d-1"]';
+      final controller = NotesController(
+        store: NotesStore(),
+        serverStore: QxServerStore(),
+        client: SyncClient(
+          client: MockClient((req) async => jsonRes(changesBody([row]), 200)),
+        ),
+      );
+      addTearDown(controller.dispose);
+      await controller.ready;
+      expect(controller.store.entry('n1')!.tags, ['work', 'dev:d-1']);
+    });
+  });
+
+  // ── B1:回收站与冲突合并 ────────────────────────────────────────
+
+  group('回收站与冲突合并', () {
+    /// 全接受 PUT 的 mock:rev=10/updatedAt=999;changes 恒空。
+    NotesController acceptingController(List<http.Request> puts) {
+      final controller = NotesController(
+        store: NotesStore(),
+        serverStore: QxServerStore(),
+        client: SyncClient(
+          client: MockClient((req) async {
+            if (req.url.path.startsWith('/api/notes/')) {
+              puts.add(req);
+              return http.Response(
+                jsonEncode({'rev': 10, 'updatedAt': 999}),
+                200,
+              );
+            }
+            return http.Response(changesBody([]), 200);
+          }),
+        ),
+      );
+      addTearDown(controller.dispose);
+      return controller;
+    }
+
+    NoteEntry seedEntry(
+      String id, {
+      required String title,
+      String body = '',
+      int rev = 1,
+      bool deleted = false,
+      bool dirty = false,
+      int updatedAt = 100,
+    }) =>
+        NoteEntry(
+          id: id,
+          title: title,
+          tags: const [],
+          body: body,
+          rev: rev,
+          deleted: deleted,
+          updatedAt: updatedAt,
+          mtimeMs: updatedAt,
+          dirty: dirty,
+        );
+
+    test('conflictPairs:后缀剥尾配对,孤儿副本 original=null', () async {
+      await seedServerConfig();
+      final controller = acceptingController([]);
+      await controller.ready;
+      await controller.store.upsert(seedEntry('n1', title: 'foo', rev: 3));
+      await controller.store.upsert(
+          seedEntry('n2', title: 'foo(本机修改)', rev: 1, updatedAt: 200));
+      await controller.store
+          .upsert(seedEntry('n3', title: 'bar(本机删除未生效)', updatedAt: 300));
+      await controller.store.upsert(seedEntry('n4', title: '普通笔记'));
+
+      final pairs = controller.conflictPairs();
+      expect(pairs.length, 2);
+      final edit = pairs.firstWhere((p) => p.copy.id == 'n2');
+      expect(edit.baseTitle, 'foo');
+      expect(edit.original!.id, 'n1');
+      expect(edit.localDeleted, isFalse);
+      final del = pairs.firstWhere((p) => p.copy.id == 'n3');
+      expect(del.baseTitle, 'bar');
+      expect(del.original, isNull);
+      expect(del.localDeleted, isTrue);
+    });
+
+    test('resolveConflict keepLocal:原条目改为本机版,副本进回收站', () async {
+      await seedServerConfig();
+      final puts = <http.Request>[];
+      final controller = acceptingController(puts);
+      await controller.ready;
+      await controller.store
+          .upsert(seedEntry('n1', title: 'foo', body: 'server text', rev: 3));
+      await controller.store.upsert(seedEntry('n2',
+          title: 'foo(本机修改)', body: 'local text', updatedAt: 200));
+
+      final pair = controller.conflictPairs().single;
+      await controller.resolveConflict(pair, ConflictResolution.keepLocal);
+
+      final original = controller.store.entry('n1')!;
+      expect(original.title, 'foo');
+      expect(original.body, 'local text');
+      expect(original.deleted, isFalse);
+      expect(original.dirty, isFalse); // 推送成功
+      final copy = controller.store.entry('n2')!;
+      expect(copy.deleted, isTrue);
+      expect(copy.dirty, isFalse);
+      // 两条 PUT:原条目(存活+本机正文)与副本(墓碑)。
+      expect(puts.length, 2);
+      final putOriginal = jsonDecode(
+              puts.firstWhere((r) => r.url.pathSegments.last == 'n1').body)
+          as Map<String, Object?>;
+      expect(putOriginal['body'], 'local text');
+      expect(putOriginal['deleted'], false);
+      final putCopy = jsonDecode(
+              puts.firstWhere((r) => r.url.pathSegments.last == 'n2').body)
+          as Map<String, Object?>;
+      expect(putCopy['deleted'], true);
+    });
+
+    test('resolveConflict keepServer:副本进回收站,原条目不动', () async {
+      await seedServerConfig();
+      final controller = acceptingController([]);
+      await controller.ready;
+      await controller.store
+          .upsert(seedEntry('n1', title: 'foo', body: 'server text', rev: 3));
+      await controller.store.upsert(seedEntry('n2',
+          title: 'foo(本机修改)', body: 'local text', updatedAt: 200));
+
+      final pair = controller.conflictPairs().single;
+      await controller.resolveConflict(pair, ConflictResolution.keepServer);
+
+      expect(controller.store.entry('n1')!.body, 'server text');
+      expect(controller.store.entry('n1')!.dirty, isFalse);
+      expect(controller.store.entry('n2')!.deleted, isTrue);
+    });
+
+    test('resolveConflict keepBoth:副本剥后缀转正,两条都存活', () async {
+      await seedServerConfig();
+      final controller = acceptingController([]);
+      await controller.ready;
+      await controller.store
+          .upsert(seedEntry('n1', title: 'foo', body: 'server text', rev: 3));
+      await controller.store.upsert(seedEntry('n2',
+          title: 'foo(本机修改)', body: 'local text', updatedAt: 200));
+
+      final pair = controller.conflictPairs().single;
+      await controller.resolveConflict(pair, ConflictResolution.keepBoth);
+
+      expect(controller.store.entry('n1')!.deleted, isFalse);
+      final copy = controller.store.entry('n2')!;
+      expect(copy.title, 'foo');
+      expect(copy.body, 'local text');
+      expect(copy.deleted, isFalse);
+      expect(controller.conflictPairs(), isEmpty);
+    });
+
+    test('resolveConflict keepLocal(删除未生效):重新删原条目+副本', () async {
+      await seedServerConfig();
+      final controller = acceptingController([]);
+      await controller.ready;
+      await controller.store
+          .upsert(seedEntry('n1', title: 'foo', body: 'server text', rev: 3));
+      await controller.store.upsert(seedEntry('n2',
+          title: 'foo(本机删除未生效)', body: 'local text', updatedAt: 200));
+
+      final pair = controller.conflictPairs().single;
+      expect(pair.localDeleted, isTrue);
+      await controller.resolveConflict(pair, ConflictResolution.keepLocal);
+
+      expect(controller.store.entry('n1')!.deleted, isTrue);
+      expect(controller.store.entry('n2')!.deleted, isTrue);
+      expect(controller.visibleNotes(), isEmpty);
+    });
+
+    test('restoreNote:墓碑复活推送 deleted=false,本机删除的正文完整恢复',
+        () async {
+      await seedServerConfig();
+      final puts = <http.Request>[];
+      final controller = acceptingController(puts);
+      await controller.ready;
+      // 本机发起的删除:markSynced 不清正文,本地仍保有。
+      await controller.store.upsert(seedEntry('n1',
+          title: 'foo', body: 'kept body', rev: 2, deleted: true));
+
+      await controller.restoreNote('n1');
+      await controller.sync();
+
+      final entry = controller.store.entry('n1')!;
+      expect(entry.deleted, isFalse);
+      expect(entry.body, 'kept body');
+      expect(entry.dirty, isFalse); // 推送成功
+      final put = jsonDecode(puts.single.body) as Map<String, Object?>;
+      expect(put['deleted'], false);
+      expect(put['baseRev'], 2);
+      expect(put['body'], 'kept body');
+      expect(controller.trashNotes(), isEmpty);
+    });
+
+    test('restoreNote:远端墓碑无正文,拒绝推空正文抹掉服务器保留正文',
+        () async {
+      await seedServerConfig();
+      final puts = <http.Request>[];
+      final controller = acceptingController(puts);
+      await controller.ready;
+      // 远端拉回的墓碑:sync 对 deleted 行恒不下发正文,本机 body 为空。
+      await controller.store.upsert(seedEntry('n1',
+          title: 'foo', body: '', rev: 2, deleted: true));
+
+      await controller.restoreNote('n1');
+
+      expect(controller.store.entry('n1')!.deleted, isTrue);
+      expect(controller.state.error, '正文不在本机,请在电脑端恢复。');
+      expect(puts, isEmpty);
+    });
+
+    test('purgeNote:已同步墓碑本地移除', () async {
+      await seedServerConfig();
+      final controller = acceptingController([]);
+      await controller.ready;
+      await controller.store
+          .upsert(seedEntry('n1', title: 'foo', rev: 2, deleted: true));
+
+      expect(await controller.purgeNote('n1'), isTrue);
+      expect(controller.store.entry('n1'), isNull);
+      expect(controller.trashNotes(), isEmpty);
+    });
+
+    test('purgeNote:离线拒绝移除未同步墓碑(防全量拉回复活)', () async {
+      await seedServerConfig();
+      final controller = NotesController(
+        store: NotesStore(),
+        serverStore: QxServerStore(),
+        client: SyncClient(
+          client: MockClient(
+              (req) async => throw http.ClientException('offline')),
+        ),
+      );
+      addTearDown(controller.dispose);
+      await controller.ready;
+      await controller.store.upsert(seedEntry('n1',
+          title: 'foo', rev: 2, deleted: true, dirty: true));
+      await controller.store.enqueue('n1', queuedAt: 1);
+
+      expect(await controller.purgeNote('n1'), isFalse);
+      expect(controller.store.entry('n1'), isNotNull);
+      expect(controller.state.error, isNotNull);
+    });
+
+    test('trashNotes:只含墓碑,updatedAt 倒序', () async {
+      await seedServerConfig();
+      final controller = acceptingController([]);
+      await controller.ready;
+      await controller.store.upsert(seedEntry('live', title: '存活'));
+      await controller.store.upsert(
+          seedEntry('t1', title: '旧墓碑', deleted: true, updatedAt: 100));
+      await controller.store.upsert(
+          seedEntry('t2', title: '新墓碑', deleted: true, updatedAt: 200));
+
+      final trash = controller.trashNotes();
+      expect(trash.map((n) => n.id).toList(), ['t2', 't1']);
+    });
+  });
 }
