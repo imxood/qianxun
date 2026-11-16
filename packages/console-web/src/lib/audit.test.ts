@@ -54,6 +54,17 @@ describe('审计事件词表', () => {
     ).toBe('i1 已被控制台断开');
   });
 
+  it('笔记事件（B1）：动作 + 来源，不堆 id/rev 噪音', () => {
+    const via = { detail: { via: 'console', id: 'note-ab12', rev: 2, user: 'user-1' } };
+    expect(describeEvent(withEvent('note.create', via))).toBe('控制台新建笔记');
+    expect(describeEvent(withEvent('note.update', via))).toBe('控制台更新笔记');
+    expect(describeEvent(withEvent('note.delete', via))).toBe('控制台删除笔记');
+    expect(describeEvent(withEvent('note.restore', via))).toBe('控制台恢复笔记');
+    expect(describeEvent(withEvent('note.blob', via))).toBe('控制台上传笔记图片');
+    // 没有 via 就不说来源（同其他事件的纪律）。
+    expect(describeEvent(withEvent('note.create'))).toBe('新建笔记');
+  });
+
   it('detail 缺字段时退到 id，再缺才写「设备」，不编造', () => {
     expect(describeEvent(withEvent('device.revoke'))).toBe('设备 已被吊销');
     expect(describeEvent(withEvent('device.revoke', { deviceId: 'dv_ab12' }))).toBe(

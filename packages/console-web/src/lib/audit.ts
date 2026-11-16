@@ -40,6 +40,11 @@ export const SERVER_EVENTS = [
   'device.revoke_all',
   'device.rotate',
   'device.import',
+  'note.create',
+  'note.update',
+  'note.delete',
+  'note.restore',
+  'note.blob',
 ] as const;
 
 /** 2026-10 改名前写进审计表的事件名。它们不会被改写——审计只追加。 */
@@ -104,6 +109,17 @@ export function describeEvent(event: AuditEventLike): string {
       return `${device} 凭据已轮换`;
     case 'device.import':
       return `${device} 由命令行导入`;
+    // 笔记（B1）：detail 带 id/rev/user，句子只说动作与来源。
+    case 'note.create':
+      return `${where}新建笔记`;
+    case 'note.update':
+      return `${where}更新笔记`;
+    case 'note.delete':
+      return `${where}删除笔记`;
+    case 'note.restore':
+      return `${where}恢复笔记`;
+    case 'note.blob':
+      return `${where}上传笔记图片`;
     // 遗留名 → 新名。这两条是「一个动作写两条事件」修掉的那对重复记录的一半，
     // 另一半（pair.create / device.revoke）还在，所以读起来仍然像同一个动作。
     case 'pair.console_create':

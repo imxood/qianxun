@@ -111,6 +111,26 @@ pub struct SyncChange {
     pub content: Option<Vec<u8>>,
 }
 
+/// 一篇笔记的当前态（console 读路径；同步增量走 SyncChange）。
+/// 列表行不带正文（content=None）；单篇与冲突对照带全量正文。
+/// 墓碑行同样保留正文（供回收站恢复），但 size/content_hash 对外报 0/空。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteRow {
+    pub id: String,
+    pub rev: i64,
+    pub deleted: bool,
+    pub title: String,
+    /// 存储形态：JSON 文本（历史即 serde_json::to_string(Vec<String>)）。
+    /// 对外下发前一律经 tags_array 归一为数组。
+    pub tags: String,
+    pub mtime_ms: i64,
+    pub size: usize,
+    pub content_hash: String,
+    pub content: Option<Vec<u8>>,
+    pub updated_by: String,
+    pub updated_at: i64,
+}
+
 /// 信箱投递的失败原因（R5）。hub 层按 `error_code` 回 Error 帧。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MailError {
@@ -161,6 +181,30 @@ pub fn credential_hint(plain: &str) -> String {
 /// 所以它必须是模块级的自由函数，而不是挂在 `Db` 上的静态方法。
 pub fn unix_now() -> i64 {
     now()
+}
+
+/// tags 存储（JSON 文本）归一为字符串数组——同步下发与 console 读取的单一权威形态。
+/// 历史存储即 `serde_json::to_string(Vec<String>)`；解析失败回空数组，
+/// 与 PC 端 remote_tags 的容错一致（src-tauri/src/sync/remote.rs）。
+pub fn tags_array(raw: &str) -> Vec<String> {
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect(),
+        // 双重编码的旧形态：JSON 字符串里再包一层 JSON 数组。
+        Ok(serde_json::Value::String(inner)) => {
+            serde_json::from_str::<Vec<String>>(&inner).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// LIKE 通配符转义：q/tag 是用户输入，`% _ \` 入模式前先转义（配 ESCAPE '\'）。
+fn like_escape(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 pub struct Db {
@@ -856,7 +900,8 @@ impl Db {
 
     /// 笔记 CAS 写：base_rev 必须等于服务端当前 rev（新建传 0）。命中则 rev+1 并追加一条
     /// change_log；正文超过 SYNC_INLINE_MAX 时镜像进 blobs（增量里只给 content_hash）。
-    /// 删除为墓碑：保留 title/tags/mtime 供列表展示，正文清空。
+    /// 删除为墓碑：保留 title/tags/mtime 供列表展示；正文留在行内供回收站恢复，
+    /// 但对外报 size=0/content_hash=''，同步增量对 deleted 行恒不下发正文（协议不变）。
     #[allow(clippy::too_many_arguments)]
     pub fn note_put(
         &self,
@@ -905,9 +950,11 @@ impl Db {
                 )
                 .map_err(|e| e.to_string())?;
             } else {
+                // 正文不清空（B1 回收站）：restore 要能带回 body。同步协议零变化——
+                // sync_changes 对 deleted 行恒 inline=None，size/hash 仍报 0/空。
                 conn.execute(
                     "UPDATE notes SET rev = ?2, deleted = 1, size = 0, content_hash = '',
-                     content = NULL, updated_by = ?3, updated_at = ?4 WHERE id = ?1",
+                     updated_by = ?3, updated_at = ?4 WHERE id = ?1",
                     params![id, rev, updated_by, at],
                 )
                 .map_err(|e| e.to_string())?;
@@ -953,6 +1000,102 @@ impl Db {
             rev,
             updated_at: at,
         })
+    }
+
+    /// 读单篇笔记当前态（console GET / 409 冲突对照全文）；不存在返回 None。
+    pub fn note_get(&self, id: &str) -> Result<Option<NoteRow>, String> {
+        let row = self
+            .lock()
+            .query_row(
+                "SELECT id, rev, deleted, title, tags, mtime_ms, size, content_hash, content,
+                 updated_by, updated_at FROM notes WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(NoteRow {
+                        id: row.get(0)?,
+                        rev: row.get(1)?,
+                        deleted: row.get::<_, i64>(2)? != 0,
+                        title: row.get(3)?,
+                        tags: row.get(4)?,
+                        mtime_ms: row.get(5)?,
+                        size: row.get::<_, i64>(6)?.max(0) as usize,
+                        content_hash: row.get(7)?,
+                        content: row.get(8)?,
+                        updated_by: row.get(9)?,
+                        updated_at: row.get(10)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(row)
+    }
+
+    /// 笔记列表（console）：q 对 title+正文走 SQLite LIKE 全文搜，tag 精确匹配，
+    /// include_deleted 含墓碑。列表行不带正文；按 mtime 降序（idx_notes_list）。
+    pub fn note_list(
+        &self,
+        q: &str,
+        tag: &str,
+        include_deleted: bool,
+        limit: u32,
+    ) -> Result<Vec<NoteRow>, String> {
+        let conn = self.lock();
+        let q = q.trim();
+        let q_pat = format!("%{}%", like_escape(q));
+        // tag 预过滤用 JSON 转义后的片段（tags 列是 JSON 文本，引号/反斜杠已转义），
+        // 命中后再在 Rust 侧精确匹配，避免子串误命中（tag "a" 不该命中 "ab"）。
+        let tag_frag = serde_json::to_string(tag)
+            .map(|json| json[1..json.len() - 1].to_owned())
+            .unwrap_or_default();
+        let tag_pat = format!("%{}%", like_escape(&tag_frag));
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, rev, deleted, title, tags, mtime_ms, size, content_hash,
+                 updated_by, updated_at FROM notes
+                 WHERE (?1 = 1 OR deleted = 0)
+                   AND (?2 = 0 OR title LIKE ?3 ESCAPE '\\'
+                        OR CAST(content AS TEXT) LIKE ?3 ESCAPE '\\')
+                   AND (?4 = 0 OR tags LIKE ?5 ESCAPE '\\')
+                 ORDER BY mtime_ms DESC, id LIMIT ?6",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![
+                    i64::from(include_deleted),
+                    i64::from(!q.is_empty()),
+                    q_pat,
+                    i64::from(!tag.is_empty()),
+                    tag_pat,
+                    limit
+                ],
+                |row| {
+                    Ok(NoteRow {
+                        id: row.get(0)?,
+                        rev: row.get(1)?,
+                        deleted: row.get::<_, i64>(2)? != 0,
+                        title: row.get(3)?,
+                        tags: row.get(4)?,
+                        mtime_ms: row.get(5)?,
+                        size: row.get::<_, i64>(6)?.max(0) as usize,
+                        content_hash: row.get(7)?,
+                        content: None,
+                        updated_by: row.get(8)?,
+                        updated_at: row.get(9)?,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let row = row.map_err(|e| e.to_string())?;
+            if !tag.is_empty() && !tags_array(&row.tags).iter().any(|t| t == tag) {
+                continue;
+            }
+            out.push(row);
+        }
+        Ok(out)
     }
 
     /// 键值 CAS 写：语义同 note_put；value=None + deleted=false 视为置 NULL（存空值），
@@ -1934,7 +2077,7 @@ mod tests {
             put(1, b"v3", false).unwrap(),
             SyncWrite::Conflict { rev: 2, .. }
         ));
-        // 墓碑：rev 递增、正文清空、标题保留（列表还要展示）。
+        // 墓碑：rev 递增、标题保留（列表还要展示）；增量行不下发正文。
         match put(2, b"", true).expect("删除") {
             SyncWrite::Applied { rev, .. } => assert_eq!(rev, 3),
             SyncWrite::Conflict { .. } => panic!("baseRev=2 应命中"),
@@ -1942,6 +2085,118 @@ mod tests {
         let changes = db.sync_changes(0, 100).expect("增量");
         let tomb = changes.last().expect("至少一条");
         assert!(tomb.deleted && tomb.content.is_none() && tomb.title == "标题");
+        assert_eq!(tomb.size, 0, "墓碑对外报 size=0（协议不变）");
+        // 行内正文保留（B1 回收站）：restore 能带回 body。
+        let row = db.note_get("n-1").expect("读库").expect("行存在");
+        assert!(row.deleted);
+        assert_eq!(row.content.as_deref(), Some(&b"v2"[..]), "墓碑保留正文");
+        match db
+            .note_put(
+                "n-1",
+                3,
+                "标题",
+                "[]",
+                &row.content.unwrap(),
+                false,
+                None,
+                "dev-1",
+            )
+            .expect("恢复")
+        {
+            SyncWrite::Applied { rev, .. } => assert_eq!(rev, 4),
+            SyncWrite::Conflict { .. } => panic!("baseRev=3 应命中"),
+        }
+        let restored = db.note_get("n-1").expect("读库").expect("行存在");
+        assert!(!restored.deleted);
+        assert_eq!(restored.content.as_deref(), Some(&b"v2"[..]));
+    }
+
+    #[test]
+    fn tags归一为数组兼容旧存储() {
+        // 权威形态：JSON 数组文本 → 字符串数组。
+        assert_eq!(tags_array(r#"["甲","乙"]"#), vec!["甲", "乙"]);
+        assert_eq!(tags_array("[]"), Vec::<String>::new());
+        // 非字符串元素过滤（与 PC remote_tags 一致）。
+        assert_eq!(tags_array(r#"["a",1,null,"b"]"#), vec!["a", "b"]);
+        // 双重编码旧形态：JSON 字符串里再包一层数组。
+        assert_eq!(tags_array(r#""[\"a\",\"b\"]""#), vec!["a", "b"]);
+        // 解析失败回空，不 panic。
+        assert_eq!(tags_array("not-json"), Vec::<String>::new());
+        assert_eq!(tags_array(""), Vec::<String>::new());
+        assert_eq!(tags_array(r#"{"a":1}"#), Vec::<String>::new());
+    }
+
+    #[test]
+    fn 笔记列表搜索标签与回收站过滤() {
+        let db = db();
+        db.note_put(
+            "n-a",
+            0,
+            "采购清单",
+            r#"["生活","清单"]"#,
+            "牛奶 面包".as_bytes(),
+            false,
+            Some(3000),
+            "dev",
+        )
+        .unwrap();
+        db.note_put(
+            "n-b",
+            0,
+            "工作备忘",
+            r#"["工作"]"#,
+            "写周报".as_bytes(),
+            false,
+            Some(2000),
+            "dev",
+        )
+        .unwrap();
+        db.note_put(
+            "n-c",
+            0,
+            "生活随笔",
+            r#"["生活"]"#,
+            "牛奶产地考察".as_bytes(),
+            false,
+            Some(1000),
+            "dev",
+        )
+        .unwrap();
+        // q 搜正文（LIKE），也搜标题。
+        let hits = db.note_list("牛奶", "", false, 100).expect("搜索");
+        assert_eq!(hits.len(), 2, "正文命中两篇");
+        let hits = db.note_list("周报", "", false, 100).expect("搜索");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "n-b");
+        let hits = db.note_list("采购", "", false, 100).expect("搜标题");
+        assert_eq!(hits[0].id, "n-a");
+        // LIKE 通配符是字面量不是模式。
+        assert!(db.note_list("%", "", false, 100).expect("转义").is_empty());
+        // tag 精确匹配：「生活」不命中只有「生活随笔」标题的干扰项，子串不互相命中。
+        let hits = db.note_list("", "生活", false, 100).expect("标签");
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|row| row.content.is_none()), "列表不带正文");
+        assert!(db.note_list("", "活", false, 100).expect("子串").is_empty());
+        // mtime 降序。
+        let all = db.note_list("", "", false, 100).expect("全量");
+        assert_eq!(all[0].id, "n-a");
+        // 删除 → 默认列表不见；includeDeleted 可见且带 deleted 标记。
+        db.note_put("n-b", 1, "工作备忘", r#"["工作"]"#, b"", true, None, "dev")
+            .unwrap();
+        assert_eq!(db.note_list("", "", false, 100).expect("默认").len(), 2);
+        let all = db.note_list("", "", true, 100).expect("含墓碑");
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().find(|row| row.id == "n-b").unwrap().deleted);
+        // q 也能搜到墓碑保留的正文（includeDeleted 时）。
+        let hits = db.note_list("周报", "", true, 100).expect("搜墓碑");
+        assert_eq!(hits.len(), 1);
+        // limit 生效。
+        assert_eq!(db.note_list("", "", false, 1).expect("限页").len(), 1);
+        // note_get：单篇带正文；未知 id 为 None。
+        let row = db.note_get("n-a").expect("读库").expect("存在");
+        assert_eq!(row.content.as_deref(), Some(&"牛奶 面包".as_bytes()[..]));
+        assert_eq!(row.title, "采购清单");
+        assert!(db.note_get("no-such").expect("读库").is_none());
     }
 
     #[test]

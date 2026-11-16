@@ -215,4 +215,76 @@
       color-mix(in oklab, var(--color-info) 20%, transparent)
     );
   }
+
+  /* 笔记 markdown 预览排版（marked 输出的元素没有 utility 类，只能在这里定样式）。 */
+  .md-preview {
+    @apply text-[13.5px] leading-[1.8];
+    word-break: break-word;
+  }
+  .md-preview > :first-child {
+    margin-top: 0;
+  }
+  .md-preview h1,
+  .md-preview h2,
+  .md-preview h3,
+  .md-preview h4 {
+    @apply mb-2 mt-5 font-semibold;
+  }
+  .md-preview h1 {
+    @apply text-[19px];
+  }
+  .md-preview h2 {
+    @apply text-[16px];
+  }
+  .md-preview h3,
+  .md-preview h4 {
+    @apply text-[14px];
+  }
+  .md-preview p,
+  .md-preview ul,
+  .md-preview ol,
+  .md-preview blockquote,
+  .md-preview pre,
+  .md-preview table {
+    @apply my-2;
+  }
+  .md-preview ul {
+    @apply list-disc pl-5;
+  }
+  .md-preview ol {
+    @apply list-decimal pl-5;
+  }
+  .md-preview a {
+    color: var(--color-info);
+    text-decoration: underline;
+  }
+  .md-preview code {
+    @apply rounded px-1 py-px font-mono text-[12px];
+    background-color: var(--color-surface2);
+  }
+  .md-preview pre {
+    @apply overflow-x-auto rounded-lg p-3;
+    background-color: var(--color-surface2);
+  }
+  .md-preview pre code {
+    @apply p-0;
+    background-color: transparent;
+  }
+  .md-preview blockquote {
+    @apply border-l-2 pl-3 text-muted;
+    border-color: var(--color-line-strong);
+  }
+  .md-preview img {
+    @apply my-2 max-w-full rounded-lg;
+  }
+  .md-preview hr {
+    @apply my-4 border-line;
+  }
+  .md-preview table {
+    @apply w-auto;
+  }
+  .md-preview th,
+  .md-preview td {
+    @apply border border-line px-2.5 py-1.5;
+  }
 }

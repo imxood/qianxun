@@ -9,14 +9,15 @@
   const POLL_MS = 3000;
   const PAGE = 60;
 
-  // 筛选按前缀走，与服务端 audit_query 的 LIKE 前缀一致；新增事件只要落在这四个
-  // 前缀下就自动进筛选，不用改这里。
+  // 筛选按前缀走，与服务端 audit_query 的 LIKE 前缀一致；新增事件落在已有前缀下
+  // 自动进筛选，新前缀（如 B1 的 note）要在这里加一项。
   const FILTERS = [
     { value: '', label: '全部' },
     { value: 'login', label: '登录' },
     { value: 'pair', label: '配对' },
     { value: 'instance', label: '实例' },
     { value: 'device', label: '设备' },
+    { value: 'note', label: '笔记' },
   ];
 
   let events = $state<AuditEvent[]>([]);

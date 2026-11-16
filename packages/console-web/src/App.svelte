@@ -4,10 +4,11 @@
   import Login from './components/Login.svelte';
   import Overview from './components/Overview.svelte';
   import Devices from './components/Devices.svelte';
+  import Notes from './components/Notes.svelte';
   import Audit from './components/Audit.svelte';
   import Toasts from './components/Toasts.svelte';
 
-  type Page = 'overview' | 'devices' | 'audit';
+  type Page = 'overview' | 'devices' | 'notes' | 'audit';
 
   /** null = 还没问过 /me（首屏别闪登录页），true/false = 已定。 */
   let authed = $state<boolean | null>(null);
@@ -24,6 +25,11 @@
       id: 'devices',
       label: '设备治理',
       icon: '<path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="M9.5 12l1.8 1.8L15 10"/>',
+    },
+    {
+      id: 'notes',
+      label: '笔记',
+      icon: '<path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5"/><path d="M9 12h7M9 16h7"/>',
     },
     {
       id: 'audit',
@@ -159,6 +165,8 @@
         <Overview />
       {:else if page === 'devices'}
         <Devices />
+      {:else if page === 'notes'}
+        <Notes />
       {:else}
         <Audit />
       {/if}

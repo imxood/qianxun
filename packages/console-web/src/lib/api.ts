@@ -9,6 +9,8 @@ export class ApiError extends Error {
     message: string,
     readonly status: number,
     readonly retryAfter?: number,
+    /** 完整错误响应体：409 冲突带服务端当前版本全文（合并 UI 用）。 */
+    readonly body?: unknown,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -23,14 +25,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     credentials: 'same-origin',
     ...init,
-    headers: init?.body ? { 'content-type': 'application/json' } : undefined,
+    // 只有 JSON 字符串体才盖 content-type；Blob（图片上传）让 fetch 自带类型。
+    headers: typeof init?.body === 'string' ? { 'content-type': 'application/json' } : undefined,
   });
   if (!response.ok) {
     const retryAfter = Number(response.headers.get('retry-after'));
     let message = `请求失败（${response.status}）`;
+    let body: unknown;
     try {
-      const body = (await response.json()) as { error?: string };
-      if (body.error) message = body.error;
+      body = await response.json();
+      const error = (body as { error?: string }).error;
+      if (error) message = error;
     } catch {
       // 非 JSON 错误体（如反代的 502 页面）：保留状态码口径的兜底文案。
     }
@@ -47,6 +52,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       message,
       response.status,
       Number.isFinite(retryAfter) ? retryAfter : undefined,
+      body,
     );
   }
   return (await response.json()) as T;
@@ -78,7 +84,42 @@ export const api = {
   overview: () => request<Overview>('/console/api/overview'),
   audit: (query: AuditQuery) => request<AuditPage>(`/console/api/audit${toQuery(query)}`),
   auditCsvUrl: (query: AuditQuery) => `/console/api/audit.csv${toQuery(query)}`,
+
+  // ---- 笔记（docs/34 §3.1：写走与 PC/手机同一套 CAS）----
+  notes: (query: NotesQuery = {}) =>
+    request<{ notes: NoteSummary[] }>(`/console/api/notes${toNotesQuery(query)}`),
+  note: (id: string) => request<Note>(`/console/api/notes/${encodeURIComponent(id)}`),
+  createNote: (input: NoteDraft) =>
+    post<{ id: string; rev: number; updatedAt: number }>('/console/api/notes', input),
+  /** CAS 更新；409 时 ApiError.body 是 {error:'conflict', current:Note}（合并 UI 用）。 */
+  updateNote: (id: string, input: NoteDraft & { expectedRevision: number }) =>
+    request<{ rev: number; updatedAt: number }>(`/console/api/notes/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+  deleteNote: (id: string) =>
+    request<{ ok: true; rev: number; updatedAt: number }>(
+      `/console/api/notes/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  restoreNote: (id: string) =>
+    post<{ ok: true; rev: number; updatedAt: number }>(
+      `/console/api/notes/${encodeURIComponent(id)}/restore`,
+      {},
+    ),
+  /** 图片上传：raw bytes（服务端魔数校验 + sha256 去重）。 */
+  uploadBlob: (file: Blob) =>
+    request<BlobUpload>('/console/api/blobs', { method: 'POST', body: file }),
 };
+
+function toNotesQuery(query: NotesQuery): string {
+  const params = new URLSearchParams();
+  if (query.q) params.set('q', query.q);
+  if (query.tag) params.set('tag', query.tag);
+  if (query.includeDeleted) params.set('includeDeleted', '1');
+  const text = params.toString();
+  return text ? `?${text}` : '';
+}
 
 function toQuery(query: AuditQuery): string {
   const params = new URLSearchParams();
@@ -194,4 +235,50 @@ export interface AuditQuery {
   type?: string;
   from?: number;
   cursor?: string;
+}
+
+// ---- 笔记（camelCase，与 web.rs note_json / console 列表契约一致） ----
+
+export interface NotesQuery {
+  q?: string;
+  tag?: string;
+  includeDeleted?: boolean;
+}
+
+/** 列表行：不带正文。tags 服务端已归一为数组（B1 契约）。 */
+export interface NoteSummary {
+  id: string;
+  rev: number;
+  deleted: boolean;
+  title: string;
+  tags: string[];
+  mtimeMs: number;
+  size: number;
+  updatedAt: number;
+}
+
+/** 单篇：含正文（非 UTF-8 历史数据为 null）。 */
+export interface Note extends NoteSummary {
+  content: string | null;
+  contentHash: string;
+  updatedBy: string;
+}
+
+export interface NoteDraft {
+  title: string;
+  tags: string[];
+  body: string;
+}
+
+/** 409 冲突体：current 是服务端当前版本全文，供左右对照合并。 */
+export interface NoteConflictBody {
+  error: 'conflict';
+  current: Note | null;
+}
+
+export interface BlobUpload {
+  sha256: string;
+  size: number;
+  mime: string;
+  url: string;
 }

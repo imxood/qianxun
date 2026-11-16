@@ -173,6 +173,29 @@ pub fn router(state: Arc<EdgeState>) -> Router {
             post(console_instance_disconnect),
         )
         .route("/console/api/fleet", get(console_fleet))
+        // ---- 控制台笔记（docs/34 §3.1：console 是第四个同步客户端，写走同一套 CAS）----
+        .route(
+            "/console/api/notes",
+            get(console_notes_list)
+                .post(console_note_create)
+                .layer(DefaultBodyLimit::max(MAX_BODY)),
+        )
+        .route(
+            "/console/api/notes/{id}",
+            get(console_note_get)
+                .put(console_note_put)
+                .delete(console_note_delete)
+                .layer(DefaultBodyLimit::max(MAX_BODY)),
+        )
+        .route(
+            "/console/api/notes/{id}/restore",
+            post(console_note_restore),
+        )
+        .route(
+            "/console/api/blobs",
+            post(console_blob_put).layer(DefaultBodyLimit::max(MAX_BODY)),
+        )
+        .route("/console/api/blobs/{sha}", get(console_blob_get))
         .route("/i/{iid}", get(instance_entry))
         .route("/i/{iid}/", get(instance_entry))
         .route("/i/{iid}/{*rest}", get(instance_deep_entry))
@@ -517,6 +540,8 @@ async fn sync_changes_api(
 
 /// 增量行 → JSON：正文按 UTF-8 内联（超限/墓碑为 null，走 blob 指纹）。
 /// note 带列表元数据（title/tags/mtimeMs），kv 带 namespace。
+/// tags 统一下发 JSON 数组（B1 契约）：库里是 JSON 文本，经 db::tags_array 归一，
+/// 旧字符串存储兼容；PC 端 remote_tags 数组/字符串双兼容，不破坏既有客户端。
 fn change_json(change: &crate::db::SyncChange) -> serde_json::Value {
     let content = change
         .content
@@ -531,7 +556,7 @@ fn change_json(change: &crate::db::SyncChange) -> serde_json::Value {
             "deleted": change.deleted,
             "updatedAt": change.updated_at,
             "title": change.title,
-            "tags": change.tags,
+            "tags": crate::db::tags_array(&change.tags),
             "mtimeMs": change.mtime_ms,
             "size": change.size,
             "contentHash": change.content_hash,
@@ -1167,6 +1192,436 @@ async fn console_instance_disconnect(
         "{\"via\":\"console\"}",
     );
     Json(json!({ "ok": true })).into_response()
+}
+
+// ---- 控制台笔记（docs/34 §3.1）：console 是第四个同步客户端，写走与 PC/手机同一套 CAS ----
+
+/// 笔记行 → JSON（console 契约）：tags 一律数组（db::tags_array 归一）；
+/// content 按 UTF-8 内联（非 UTF-8/列表行为 null）。
+fn note_json(row: &crate::db::NoteRow) -> serde_json::Value {
+    json!({
+        "id": row.id,
+        "rev": row.rev,
+        "deleted": row.deleted,
+        "title": row.title,
+        "tags": crate::db::tags_array(&row.tags),
+        "mtimeMs": row.mtime_ms,
+        "size": row.size,
+        "contentHash": row.content_hash,
+        "content": row
+            .content
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok()),
+        "updatedBy": row.updated_by,
+        "updatedAt": row.updated_at,
+    })
+}
+
+/// console 笔记写体：与 sync NotePutBody 同语义，字段名 expectedRevision（docs/34 契约）。
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct ConsoleNoteBody {
+    title: String,
+    tags: Vec<String>,
+    body: String,
+    expected_revision: i64,
+    mtime_ms: Option<i64>,
+}
+
+/// console 笔记审计：复用 db.audit，detail 带 via=console 与操作者。
+fn console_note_audit(state: &EdgeState, event: &str, detail: serde_json::Value) {
+    state.hub.db().audit(event, None, None, &detail.to_string());
+}
+
+/// 409 冲突响应：附服务端当前版本全文（重读一次），供合并 UI 左右对照。
+fn note_conflict(state: &EdgeState, id: &str) -> Response {
+    let current = state
+        .hub
+        .db()
+        .note_get(id)
+        .ok()
+        .flatten()
+        .map(|row| note_json(&row))
+        .unwrap_or(serde_json::Value::Null);
+    (
+        StatusCode::CONFLICT,
+        Json(json!({ "error": "conflict", "current": current })),
+    )
+        .into_response()
+}
+
+/// GET /console/api/notes —— 列表：q 搜标题+正文（LIKE），tag 精确，includeDeleted 含墓碑。
+async fn console_notes_list(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if session_auth(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    }
+    let q = params.get("q").map(String::as_str).unwrap_or("");
+    let tag = params.get("tag").map(String::as_str).unwrap_or("");
+    let include_deleted = params
+        .get("includeDeleted")
+        .is_some_and(|v| v == "1" || v == "true");
+    match state.hub.db().note_list(q, tag, include_deleted, 500) {
+        Ok(rows) => {
+            let notes: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|row| {
+                    json!({
+                        "id": row.id,
+                        "rev": row.rev,
+                        "deleted": row.deleted,
+                        "title": row.title,
+                        "tags": crate::db::tags_array(&row.tags),
+                        "mtimeMs": row.mtime_ms,
+                        "size": row.size,
+                        "updatedAt": row.updated_at,
+                    })
+                })
+                .collect();
+            Json(json!({ "notes": notes })).into_response()
+        }
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /console/api/notes/{id} —— 单篇含正文（content）。
+async fn console_note_get(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if session_auth(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    }
+    match state.hub.db().note_get(&id) {
+        Ok(Some(row)) => Json(note_json(&row)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "笔记不存在" })),
+        )
+            .into_response(),
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /console/api/notes —— 新建：服务端分配 id，baseRev=0 → rev=1。
+async fn console_note_create(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    Json(payload): Json<ConsoleNoteBody>,
+) -> Response {
+    let Some(user) = session_auth(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    };
+    let id = format!("note-{}", crate::crypto::random_hex(8));
+    let tags = serde_json::to_string(&payload.tags).unwrap_or_else(|_| "[]".into());
+    match state.hub.db().note_put(
+        &id,
+        0,
+        &payload.title,
+        &tags,
+        payload.body.as_bytes(),
+        false,
+        payload.mtime_ms,
+        &user,
+    ) {
+        Ok(crate::db::SyncWrite::Applied { rev, updated_at }) => {
+            console_note_audit(
+                &state,
+                "note.create",
+                json!({ "via": "console", "id": id, "rev": rev, "user": user }),
+            );
+            Json(json!({ "id": id, "rev": rev, "updatedAt": updated_at })).into_response()
+        }
+        // 随机 id 撞库（概率可忽略）：按冲突处理，客户端重试即可。
+        Ok(crate::db::SyncWrite::Conflict { .. }) => note_conflict(&state, &id),
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// PUT /console/api/notes/{id} —— CAS 更新（expectedRevision）。
+/// 409 附服务端当前版本全文，供合并 UI。
+async fn console_note_put(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(payload): Json<ConsoleNoteBody>,
+) -> Response {
+    let Some(user) = session_auth(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    };
+    match state.hub.db().note_get(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "笔记不存在" })),
+            )
+                .into_response();
+        }
+        Err(cause) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": cause })),
+            )
+                .into_response();
+        }
+    }
+    let tags = serde_json::to_string(&payload.tags).unwrap_or_else(|_| "[]".into());
+    match state.hub.db().note_put(
+        &id,
+        payload.expected_revision,
+        &payload.title,
+        &tags,
+        payload.body.as_bytes(),
+        false,
+        payload.mtime_ms,
+        &user,
+    ) {
+        Ok(crate::db::SyncWrite::Applied { rev, updated_at }) => {
+            console_note_audit(
+                &state,
+                "note.update",
+                json!({ "via": "console", "id": id, "rev": rev, "user": user }),
+            );
+            Json(json!({ "rev": rev, "updatedAt": updated_at })).into_response()
+        }
+        Ok(crate::db::SyncWrite::Conflict { .. }) => note_conflict(&state, &id),
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// DELETE /console/api/notes/{id} —— 软删（墓碑），复用 note_put deleted=true；已删幂等。
+async fn console_note_delete(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let Some(user) = session_auth(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    };
+    let row = match state.hub.db().note_get(&id) {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "笔记不存在" })),
+            )
+                .into_response();
+        }
+        Err(cause) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": cause })),
+            )
+                .into_response();
+        }
+    };
+    if row.deleted {
+        return Json(json!({ "ok": true, "rev": row.rev, "updatedAt": row.updated_at }))
+            .into_response();
+    }
+    match state.hub.db().note_put(
+        &id,
+        row.rev,
+        &row.title,
+        &row.tags,
+        b"",
+        true,
+        Some(row.mtime_ms),
+        &user,
+    ) {
+        Ok(crate::db::SyncWrite::Applied { rev, updated_at }) => {
+            console_note_audit(
+                &state,
+                "note.delete",
+                json!({ "via": "console", "id": id, "rev": rev, "user": user }),
+            );
+            Json(json!({ "ok": true, "rev": rev, "updatedAt": updated_at })).into_response()
+        }
+        Ok(crate::db::SyncWrite::Conflict { .. }) => note_conflict(&state, &id),
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /console/api/notes/{id}/restore —— 回收站恢复：墓碑行内正文带回，rev+1；未删幂等。
+async fn console_note_restore(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let Some(user) = session_auth(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    };
+    let row = match state.hub.db().note_get(&id) {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "笔记不存在" })),
+            )
+                .into_response();
+        }
+        Err(cause) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": cause })),
+            )
+                .into_response();
+        }
+    };
+    if !row.deleted {
+        return Json(json!({ "ok": true, "rev": row.rev, "updatedAt": row.updated_at }))
+            .into_response();
+    }
+    let body = row.content.clone().unwrap_or_default();
+    match state.hub.db().note_put(
+        &id,
+        row.rev,
+        &row.title,
+        &row.tags,
+        &body,
+        false,
+        Some(row.mtime_ms),
+        &user,
+    ) {
+        Ok(crate::db::SyncWrite::Applied { rev, updated_at }) => {
+            console_note_audit(
+                &state,
+                "note.restore",
+                json!({ "via": "console", "id": id, "rev": rev, "user": user }),
+            );
+            Json(json!({ "ok": true, "rev": rev, "updatedAt": updated_at })).into_response()
+        }
+        Ok(crate::db::SyncWrite::Conflict { .. }) => note_conflict(&state, &id),
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// 图片魔数嗅探：只认 png/jpeg/gif/webp（拒 SVG——内嵌脚本可 XSS）。
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+/// POST /console/api/blobs —— 图片上传（raw bytes）：魔数校验 → sha256 去重入库。
+async fn console_blob_put(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(user) = session_auth(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    };
+    if body.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "空文件" }))).into_response();
+    }
+    let Some(mime) = image_mime(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "仅支持 png/jpeg/gif/webp 图片" })),
+        )
+            .into_response();
+    };
+    let sha = crate::crypto::sha256_hex(&body);
+    match state.hub.db().blob_put(&sha, &body) {
+        Ok(()) => {
+            console_note_audit(
+                &state,
+                "note.blob",
+                json!({ "via": "console", "sha256": sha, "size": body.len(), "user": user }),
+            );
+            Json(json!({
+                "sha256": sha,
+                "size": body.len(),
+                "mime": mime,
+                "url": format!("/console/api/blobs/{sha}"),
+            }))
+            .into_response()
+        }
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /console/api/blobs/{sha256} —— 会话鉴权的图片读取（<img> 渲染用；
+/// /api/sync/blobs 要设备凭据，console 用不了）。内容寻址 → 长缓存。
+async fn console_blob_get(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    axum::extract::Path(sha): axum::extract::Path<String>,
+) -> Response {
+    if session_auth(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    }
+    if !sha256_path(&sha) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "sha256 必须是 64 位十六进制" })),
+        )
+            .into_response();
+    }
+    match state.hub.db().blob_get(&sha) {
+        Ok(Some(content)) => {
+            let mime = image_mime(&content).unwrap_or("application/octet-stream");
+            (
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                content,
+            )
+                .into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "无此 blob" }))).into_response(),
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
 }
 
 /// 概览一页（docs/20 §4.3）：KPI、水位、实例表、24h 流量形状。
@@ -1916,3 +2371,90 @@ async function load(){
 load();setInterval(function(){if(!document.hidden)load();},10000);
 document.addEventListener('visibilitychange',function(){if(!document.hidden)load();});
 </script></body></html>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note_change(tags: &str) -> crate::db::SyncChange {
+        crate::db::SyncChange {
+            cursor: 1,
+            kind: "note".into(),
+            namespace: String::new(),
+            key: "n-1".into(),
+            rev: 2,
+            deleted: false,
+            updated_at: 100,
+            title: "标题".into(),
+            tags: tags.into(),
+            mtime_ms: 100_000,
+            size: 2,
+            content_hash: "hash".into(),
+            content: Some(b"v2".to_vec()),
+        }
+    }
+
+    #[test]
+    fn 增量下发tags归一为数组() {
+        // 权威形态：JSON 文本 → JSON 数组（不再是双重编码字符串）。
+        let value = change_json(&note_change(r#"["甲","乙"]"#));
+        assert_eq!(value["tags"], json!(["甲", "乙"]));
+        // 旧字符串存储兼容：双重编码也归一为数组。
+        let value = change_json(&note_change(r#""[\"a\"]""#));
+        assert_eq!(value["tags"], json!(["a"]));
+        // 垃圾存储 → 空数组，不 panic。
+        let value = change_json(&note_change("not-json"));
+        assert_eq!(value["tags"], json!([]));
+        // 其余字段不受影响。
+        assert_eq!(value["id"], "n-1");
+        assert_eq!(value["content"], "v2");
+    }
+
+    #[test]
+    fn 笔记行json契约() {
+        let row = crate::db::NoteRow {
+            id: "n-1".into(),
+            rev: 3,
+            deleted: false,
+            title: "标题".into(),
+            tags: r#"["工作"]"#.into(),
+            mtime_ms: 100_000,
+            size: 2,
+            content_hash: "hash".into(),
+            content: Some(b"v2".to_vec()),
+            updated_by: "user-1".into(),
+            updated_at: 100,
+        };
+        let value = note_json(&row);
+        assert_eq!(value["tags"], json!(["工作"]));
+        assert_eq!(value["content"], "v2");
+        assert_eq!(value["mtimeMs"], 100_000);
+        assert_eq!(value["updatedBy"], "user-1");
+        // 列表行（无正文）与非 UTF-8 正文 → content=null。
+        let mut list_row = row.clone();
+        list_row.content = None;
+        assert_eq!(note_json(&list_row)["content"], serde_json::Value::Null);
+        let mut binary_row = row.clone();
+        binary_row.content = Some(vec![0xff, 0xfe]);
+        assert_eq!(note_json(&binary_row)["content"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn 图片魔数嗅探只认安全格式() {
+        assert_eq!(
+            image_mime(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0]),
+            Some("image/png")
+        );
+        assert_eq!(image_mime(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
+        assert_eq!(image_mime(b"GIF89a...."), Some("image/gif"));
+        let mut webp = b"RIFF\x00\x00\x00\x00WEBP".to_vec();
+        webp.extend_from_slice(b"VP8 ");
+        assert_eq!(image_mime(&webp), Some("image/webp"));
+        // SVG/HTML/文本一律拒（防 XSS）；空与截断不 panic。
+        assert_eq!(image_mime(b"<svg onload=alert(1)>"), None);
+        assert_eq!(image_mime(b"<!DOCTYPE html>"), None);
+        assert_eq!(image_mime(b"plain text"), None);
+        assert_eq!(image_mime(&[]), None);
+        assert_eq!(image_mime(b"RIFF"), None);
+    }
+}
