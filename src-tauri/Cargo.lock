@@ -5704,6 +5704,7 @@ dependencies = [
  "fff-query-parser",
  "fff-search",
  "futures-util",
+ "glib 0.22.10",
  "hmac",
  "hostname",
  "if-addrs",

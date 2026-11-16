@@ -99,6 +99,104 @@ pub fn linux_cef_runtime() -> Cef {
     cef
 }
 
+/// 销毁 Chromium `base::MessagePumpGlib` 挂在默认 GLib 上下文上的 work source，
+/// 返回销毁数量。**tauri-apps/tauri#16189 的应用侧 workaround**。
+///
+/// 根因（上游 issue 已实锤，本机 gdb 栈一致）：CEF 的 `MessagePumpExternal`
+/// 继承 `MessagePumpGlib`，但 external_message_pump 模式下 `Run` 从不执行，
+/// `state_` 恒为 null；基类构造器仍把 work source 挂到
+/// `g_main_context_default()`（优先级 `G_PRIORITY_DEFAULT_IDLE`），其
+/// `HandlePrepare` 在 `state_` 为 null 时每次都要求 0 超时、`HandleCheck`
+/// 恒假——于是 winit-gtk4 泵循环里每个阻塞式 `g_main_context_iteration(TRUE)`
+/// 都立即返回，主线程空转吃满 1 核。CEF 的调度实际全部走 runtime 自己的
+/// pump GSource（`OnScheduleMessagePumpWork`），这个 work source 无事可做，
+/// 销毁安全；`MessagePumpGlib` 析构时会再 destroy 一次，GLib 视为 no-op。
+///
+/// 识别条件（与上游补丁一致，三条同时满足才动手，避免误杀）：
+/// 1. `prepare` 函数指针落在 libcef.so 的映射区间内（X11 源也在 libcef，
+///    但优先级不是 IDLE；runtime 自己的 pump 不在 libcef）；
+/// 2. 优先级 == `G_PRIORITY_DEFAULT_IDLE`；
+/// 3. 只 poll 单个 fd，且该 fd 是 pipe（wakeup 管道；X11 源 poll 的是 socket）。
+///
+/// 必须在拥有默认 GLib 上下文的线程（主线程）、`cef::initialize` 之后调用
+/// ——Tauri `setup` 钩子满足两者（上游 issue 评论确认 setup 时机有效）。
+///
+/// 不依赖 libc/cef crate：libcef 地址区间读 `/proc/self/maps`，pipe 判定读
+/// `/proc/self/fd/<fd>` 符号链接（Linux 专用，本模块整体 cfg(linux)）。
+///
+/// **移除条件**：上游 tauri-runtime-cef 发布含 #16189 修复的版本后，升级并
+/// 删除本函数与 setup 里的调用（届时本函数会找不到目标并告警，属预期）。
+pub fn destroy_chromium_work_source() -> usize {
+    use glib::ffi;
+
+    let Some((cef_lo, cef_hi)) = cef_module_range() else {
+        return 0;
+    };
+
+    unsafe {
+        let context = ffi::g_main_context_default();
+        // source id 顺序分配：挂一个探针拿到当前最大 id，作为枚举上界。
+        let probe = ffi::g_idle_source_new();
+        let upper = ffi::g_source_attach(probe, context);
+        ffi::g_source_destroy(probe);
+        ffi::g_source_unref(probe);
+
+        let mut destroyed = 0;
+        for id in 1..upper {
+            let source = ffi::g_main_context_find_source_by_id(context, id);
+            if source.is_null() || (*source).source_funcs.is_null() {
+                continue;
+            }
+            let Some(prepare) = (*(*source).source_funcs).prepare else {
+                continue;
+            };
+            let prepare_addr = prepare as usize;
+            if !(cef_lo..cef_hi).contains(&prepare_addr)
+                || ffi::g_source_get_priority(source) != ffi::G_PRIORITY_DEFAULT_IDLE
+            {
+                continue;
+            }
+            let poll_fds = (*source).poll_fds;
+            if poll_fds.is_null() || !(*poll_fds).next.is_null() {
+                continue;
+            }
+            let fd = (*((*poll_fds).data as *const ffi::GPollFD)).fd;
+            if !fd_is_pipe(fd) {
+                continue;
+            }
+            ffi::g_source_destroy(source);
+            destroyed += 1;
+        }
+        destroyed
+    }
+}
+
+/// libcef.so 在 `/proc/self/maps` 中的映射区间 [最低起址, 最高止址)。
+fn cef_module_range() -> Option<(usize, usize)> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let mut lo = usize::MAX;
+    let mut hi = 0usize;
+    for line in maps.lines() {
+        if !line.contains("libcef.so") {
+            continue;
+        }
+        let range = line.split_whitespace().next()?;
+        let (a, b) = range.split_once('-')?;
+        let start = usize::from_str_radix(a, 16).ok()?;
+        let end = usize::from_str_radix(b, 16).ok()?;
+        lo = lo.min(start);
+        hi = hi.max(end);
+    }
+    (lo < hi).then_some((lo, hi))
+}
+
+/// fd 是否为管道：读 `/proc/self/fd/<fd>` 链接目标（形如 `pipe:[12345]`）。
+fn fd_is_pipe(fd: i32) -> bool {
+    std::fs::read_link(format!("/proc/self/fd/{fd}"))
+        .map(|target| target.to_string_lossy().starts_with("pipe:"))
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_extra_args;

@@ -178,6 +178,26 @@ pub fn run() {
                 std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()),
             )
             .try_init();
+            // tauri#16189 workaround：销毁 CEF 遗留的 GLib work source，
+            // 否则 Linux 主线程空闲也吃满 1 核（详见 cef.rs 函数文档）。
+            // 时机：主线程、cef::initialize 之后（setup 满足）。
+            #[cfg(target_os = "linux")]
+            {
+                let destroyed = crate::cef::destroy_chromium_work_source();
+                if destroyed == 0 {
+                    logging::log(
+                        "warn",
+                        "未找到 Chromium GLib work source，主线程可能空转（tauri#16189）",
+                    );
+                } else {
+                    logging::log(
+                        "info",
+                        &format!(
+                            "已销毁 Chromium GLib work source x{destroyed}（tauri#16189 workaround）"
+                        ),
+                    );
+                }
+            }
             let loaded = settings::load(handle)?;
             let autostart = loaded.dsh.autostart;
             if let Some(geometry) = loaded.window.geometry.clone() {
