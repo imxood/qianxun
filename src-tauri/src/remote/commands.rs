@@ -379,6 +379,11 @@ pub async fn sync(app: AppHandle) {
         // abort 只是「请求取消」，不等它就会 10048 竞态（实测）。
         let _ = task.await;
     }
+    // 服务端隧道独立于网关指纹：只改 server 设置（url/实例凭据）时网关指纹
+    // 不变，若把 online::sync 留在重建路径末尾，会被下面的 keep 早退跳过——
+    // 隧道永远不启动/不重连（实测：保存新凭据后徽章一直「配置无效」）。
+    // 提到早退之前；online::sync 内部有自己的指纹，重复调用是 no-op。
+    remote::online::sync(&app);
     if keep {
         return;
     }
@@ -445,9 +450,6 @@ pub async fn sync(app: AppHandle) {
             crate::logging::log("warn", &format!("网关启动失败：{cause}"));
         }
     }
-    // 服务端隧道客户端：独立指纹（docs/19 v5.2 §12.3）——配置变化只重连
-    // 隧道，不牵连网关；未配置时内部自停。
-    remote::online::sync(&app);
 }
 
 // ---- 服务端域 IPC（docs/19 v5.2 §12.3）----
