@@ -103,6 +103,15 @@ dependencies:
   # 链接此前只写日志不打开。canLaunchUrl 兜底 + 失败 SnackBar。
   url_launcher: ^6.3.0
 
+  # 笔记图片附件（B4）：编辑器图片按钮 → 相册/相机选图 → blob 上传。
+  image_picker: ^1.1.2
+
+  # 系统分享接入（B4）：文本/图片 ACTION_SEND → 新建笔记草稿。
+  # 1.9.0 要求 Dart >=3.10 / Flutter >=3.38（本机 3.38.10 满足）。
+  # 1.9.0 起仅 Swift Package Manager(iOS),本机未启 SPM 会致 pub get/test
+  # 校验失败;钉 1.8.1(CocoaPods 兼容,Dart API 相同)。
+  receive_sharing_intent: 1.8.1
+
 dev_dependencies:
   flutter_test:
     sdk: flutter

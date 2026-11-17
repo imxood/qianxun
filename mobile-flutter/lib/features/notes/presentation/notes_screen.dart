@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -8,8 +10,12 @@ import '../../../app/theme/qx_type.dart';
 import '../../../data/notes/notes_store.dart';
 import '../../../shared/widgets/confirm_dialog.dart';
 import '../../../shared/widgets/primitives.dart';
+import '../application/folder_tree.dart';
 import '../application/notes_controller.dart';
+import '../application/share_intake.dart';
 import 'note_editor_page.dart';
+import 'widgets/folder_tree_sheet.dart';
+import 'widgets/sync_status_badge.dart';
 
 /// `/notes` — 笔记列表(全屏导航页,非弹层)。
 ///
@@ -28,8 +34,22 @@ class _NotesScreenState extends ConsumerState<NotesScreen> {
   final TextEditingController _search = TextEditingController();
   String _query = '';
   String? _activeTag;
+  String? _folderFilter;
   bool _selecting = false;
   final Set<String> _selected = {};
+
+  @override
+  void initState() {
+    super.initState();
+    // B4 契约 6:分享接入。IndexedStack 启动即构建本页,冷启动分享
+    // 在这里接;热启动由插件 stream 接管(单例幂等)。
+    unawaited(ShareIntake.instance.attach(
+      ref.read(notesControllerProvider.notifier),
+      onDraft: (id) {
+        if (mounted) NoteEditorPage.open(context, id);
+      },
+    ));
+  }
 
   @override
   void dispose() {
@@ -45,12 +65,70 @@ class _NotesScreenState extends ConsumerState<NotesScreen> {
   }
 
   bool _matches(NoteEntry n) {
+    if (_folderFilter != null &&
+        !folderMatchesPrefix(n.folder, _folderFilter!)) {
+      return false;
+    }
     if (_activeTag != null && !n.tags.contains(_activeTag)) return false;
     final q = _query.trim().toLowerCase();
     if (q.isEmpty) return true;
     return n.title.toLowerCase().contains(q) ||
         n.body.toLowerCase().contains(q) ||
         n.tags.any((t) => t.toLowerCase().contains(q));
+  }
+
+  /// 长按菜单(B4):置顶/移动到文件夹/版本历史/删除。
+  Future<void> _noteMenu(BuildContext context, NoteEntry note) async {
+    final qx = context.qx;
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: Icon(
+                  note.pinned ? Icons.push_pin : Icons.push_pin_outlined),
+              title: Text(note.pinned ? '取消置顶' : '置顶'),
+              onTap: () => Navigator.pop(ctx, 'pin'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.folder_outlined),
+              title: const Text('移动到文件夹'),
+              onTap: () => Navigator.pop(ctx, 'move'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.history),
+              title: const Text('版本历史'),
+              onTap: () => Navigator.pop(ctx, 'versions'),
+            ),
+            ListTile(
+              leading: Icon(Icons.delete_outline, color: qx.failed),
+              title: Text('删除', style: TextStyle(color: qx.failed)),
+              onTap: () => Navigator.pop(ctx, 'delete'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!context.mounted || action == null) return;
+    final controller = ref.read(notesControllerProvider.notifier);
+    switch (action) {
+      case 'pin':
+        await controller.setPinned(note.id, !note.pinned);
+      case 'move':
+        await showFolderTreeSheet(
+          context,
+          selected: note.folder.isEmpty ? null : note.folder,
+          title: '移动到文件夹',
+          allLabel: '根目录',
+          onPick: (path) => controller.moveNoteToFolder(note.id, path ?? ''),
+        );
+      case 'versions':
+        context.push('/notes/versions/${Uri.encodeComponent(note.id)}');
+      case 'delete':
+        await _confirmDelete(context, note);
+    }
   }
 
   Future<void> _confirmDelete(BuildContext context, NoteEntry note) async {
@@ -127,17 +205,31 @@ class _NotesScreenState extends ConsumerState<NotesScreen> {
                   : () => _deleteSelected(selected),
             )
           else ...[
-            if (state.syncing)
-              const Padding(
-                padding: EdgeInsets.only(right: QxSpace.l),
-                child: Center(
-                  child: SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
+            Padding(
+              padding: const EdgeInsets.only(right: QxSpace.s),
+              child: Center(
+                child: SyncStatusBadge.dense(
+                  conflict: pairs.isEmpty ? null : pairs.first,
                 ),
               ),
+            ),
+            IconButton(
+              tooltip: '文件夹',
+              icon: Icon(Icons.folder_outlined,
+                  color: _folderFilter != null ? qx.accent : null),
+              onPressed: () => showFolderTreeSheet(
+                context,
+                selected: _folderFilter,
+                onPick: (path) => setState(() => _folderFilter = path),
+                onRenamed: (from, to) => setState(() {
+                  if (_folderFilter != null) {
+                    final moved =
+                        remapFolderPrefix(_folderFilter!, from, to);
+                    _folderFilter = moved.isEmpty ? null : moved;
+                  }
+                }),
+              ),
+            ),
             IconButton(
               tooltip: '立即同步',
               icon: const Icon(Icons.sync),
@@ -209,6 +301,23 @@ class _NotesScreenState extends ConsumerState<NotesScreen> {
                         ),
                       ),
                     ),
+                    if (_folderFilter != null)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(
+                            QxSpace.l, QxSpace.s, QxSpace.l, 0),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: InputChip(
+                            avatar: Icon(Icons.folder_outlined,
+                                size: 16, color: qx.accent),
+                            label: Text(_folderFilter!,
+                                style: QxType.caption
+                                    .copyWith(color: qx.textPrimary)),
+                            onDeleted: () =>
+                                setState(() => _folderFilter = null),
+                          ),
+                        ),
+                      ),
                     if (allTags.isNotEmpty)
                       SizedBox(
                         height: 44,
@@ -288,6 +397,7 @@ class _NotesScreenState extends ConsumerState<NotesScreen> {
                                       setState(() {
                                         _query = '';
                                         _activeTag = null;
+                                        _folderFilter = null;
                                       });
                                     },
                                     child: const Text('清除筛选'),
@@ -325,8 +435,7 @@ class _NotesScreenState extends ConsumerState<NotesScreen> {
                                             : null,
                                         onLongPress: _selecting
                                             ? null
-                                            : () =>
-                                                _confirmDelete(context, note),
+                                            : () => _noteMenu(context, note),
                                       );
                                       if (_selecting) return row;
                                       return Dismissible(
@@ -473,11 +582,25 @@ class _NoteRow extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      note.title.isEmpty ? '未命名' : note.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: QxType.body.copyWith(color: qx.textPrimary),
+                    Row(
+                      children: [
+                        if (note.pinned)
+                          Padding(
+                            padding:
+                                const EdgeInsets.only(right: QxSpace.xxs),
+                            child: Icon(Icons.push_pin,
+                                size: 14, color: qx.accent),
+                          ),
+                        Expanded(
+                          child: Text(
+                            note.title.isEmpty ? '未命名' : note.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style:
+                                QxType.body.copyWith(color: qx.textPrimary),
+                          ),
+                        ),
+                      ],
                     ),
                     const SizedBox(height: QxSpace.xxs),
                     Text(

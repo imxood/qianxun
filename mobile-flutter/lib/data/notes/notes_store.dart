@@ -40,11 +40,24 @@ class NotesStore {
   final Map<String, NoteEntry> _notes = {};
   final List<OutboxItem> _outbox = [];
 
+  /// 显式登记的文件夹(含新建的空文件夹)。树本身仍由笔记 folder 纯聚合,
+  /// 这里只补「还没有笔记的空文件夹」这一类,避免新建后立刻消失。
+  final Set<String> _folders = {};
+
   bool get loaded => _loaded;
   int get cursor => _cursor;
   Map<String, NoteEntry> get notes => Map.unmodifiable(_notes);
   List<OutboxItem> get outbox => List.unmodifiable(_outbox);
+  List<String> get folders => List<String>.unmodifiable(_folders.toList()..sort());
   NoteEntry? entry(String id) => _notes[id];
+
+  /// 覆盖登记文件夹列表(新建/重命名后由控制器调用,去重去空)。
+  Future<void> setFolders(Iterable<String> paths) async {
+    _folders
+      ..clear()
+      ..addAll(paths.where((p) => p.isNotEmpty));
+    await _persist();
+  }
 
   /// 从磁盘装载。损坏/异构数据直接重置——笔记可以随时全量重拉,
   /// 缓存不值得抢救;唯一要保的是 outbox(丢=丢用户没推出去的编辑),
@@ -85,6 +98,12 @@ class NotesStore {
           }
         }
       }
+      final folders = doc['folders'];
+      if (folders is List) {
+        for (final f in folders) {
+          if (f is String && f.isNotEmpty) _folders.add(f);
+        }
+      }
     } on FormatException {
       await _resetKeepingOutbox();
     }
@@ -104,6 +123,7 @@ class NotesStore {
       'outbox': [
         for (final o in _outbox) {'id': o.id, 'queuedAt': o.queuedAt},
       ],
+      'folders': _folders.toList()..sort(),
     };
     await _shared().setString(_key, jsonEncode(doc));
   }
@@ -114,6 +134,7 @@ class NotesStore {
     _cursor = 0;
     _notes.clear();
     _outbox.clear();
+    _folders.clear();
     if (_prefsReady) await _shared().remove(_key);
   }
 
@@ -121,6 +142,7 @@ class NotesStore {
     final keep = List<OutboxItem>.of(_outbox);
     _cursor = 0;
     _notes.clear();
+    _folders.clear();
     _outbox
       ..clear()
       ..addAll(keep);
@@ -162,6 +184,8 @@ class NotesStore {
       mtimeMs: row.mtimeMs,
       contentHash: row.contentHash,
       bodyExternal: external,
+      folder: row.folder,
+      pinned: row.pinned,
       // 干净条目的基线必须**显式**存(不能依赖 getter 的 `?? body` 回落):
       // 用户随后一编辑,body 变了,而冲突比较要的正是「上次同步时的正文」。
       syncedBody: serverBody,
@@ -274,6 +298,8 @@ class NoteEntry {
     this.contentHash = '',
     this.bodyExternal = false,
     this.dirty = false,
+    this.folder = '',
+    this.pinned = false,
     String? syncedBody,
   }) : _syncedBody = syncedBody;
 
@@ -296,6 +322,12 @@ class NoteEntry {
 
   /// 有未推送的本地修改。true 时服务器行不落库。
   final bool dirty;
+
+  /// B4 契约:文件夹路径(默认 ''=根目录;子文件夹用 '/' 分隔)。
+  final String folder;
+
+  /// B4 契约:置顶(列表 pinned 优先)。
+  final bool pinned;
 
   /// 上次与服务器一致的正文。仅 `dirty` 时可能与 [body] 不同——
   /// 冲突三方比较用「syncedBody vs 服务端现值」判断服务器到底动没动正文。
@@ -321,6 +353,8 @@ class NoteEntry {
     String? contentHash,
     bool? bodyExternal,
     bool? dirty,
+    String? folder,
+    bool? pinned,
     String? syncedBody,
   }) =>
       NoteEntry(
@@ -335,6 +369,8 @@ class NoteEntry {
         contentHash: contentHash ?? this.contentHash,
         bodyExternal: bodyExternal ?? this.bodyExternal,
         dirty: dirty ?? this.dirty,
+        folder: folder ?? this.folder,
+        pinned: pinned ?? this.pinned,
         syncedBody: syncedBody ?? _syncedBody,
       );
 
@@ -352,6 +388,9 @@ class NoteEntry {
       'dirty': dirty,
     };
     if (contentHash.isNotEmpty) json['contentHash'] = contentHash;
+    // folder/pinned 只在非默认值时写出(旧存档兼容,fromJson 缺省回落)。
+    if (folder.isNotEmpty) json['folder'] = folder;
+    if (pinned) json['pinned'] = true;
     // syncedBody 只在与 body 不同时写出(省空间;恢复时默认= body)。
     if (dirty && _syncedBody != null && _syncedBody != body) {
       json['syncedBody'] = _syncedBody;
@@ -377,6 +416,8 @@ class NoteEntry {
       contentHash: (json['contentHash'] as String?) ?? '',
       bodyExternal: json['bodyExternal'] == true,
       dirty: json['dirty'] == true,
+      folder: (json['folder'] as String?) ?? '',
+      pinned: json['pinned'] == true,
       syncedBody: json['syncedBody'] as String?,
     );
   }

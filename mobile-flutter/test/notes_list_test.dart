@@ -5,8 +5,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:qianxun_mobile/app/theme/qx_theme.dart';
 import 'package:qianxun_mobile/data/notes/notes_store.dart';
+import 'package:qianxun_mobile/data/server/qx_server_config.dart';
+import 'package:qianxun_mobile/data/server/sync_client.dart';
 import 'package:qianxun_mobile/features/notes/application/notes_controller.dart';
 import 'package:qianxun_mobile/features/notes/presentation/note_conflict_page.dart';
 import 'package:qianxun_mobile/features/notes/presentation/note_editor_page.dart';
@@ -74,7 +78,7 @@ void main() {
         mtimeMs: updatedAt,
       );
 
-  Widget app(NotesStore store) {
+  Widget app(NotesStore store, {SyncClient? client}) {
     final router = GoRouter(
       initialLocation: '/notes',
       routes: [
@@ -112,6 +116,7 @@ void main() {
     return ProviderScope(
       overrides: [
         notesStoreProvider.overrideWithValue(store),
+        if (client != null) syncClientProvider.overrideWithValue(client),
         notesControllerProvider.overrideWith(
           (ref) => _StubNotesController(
             store: ref.watch(notesStoreProvider),
@@ -243,7 +248,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('有 1 处冲突'), findsOneWidget);
-    expect(find.text('冲突'), findsNWidgets(2)); // 原条目+副本都有徽标
+    // 原条目+副本行徽标 + AppBar 共用 SyncStatusBadge(B4)。
+    expect(find.text('冲突'), findsNWidgets(3));
 
     await tester.tap(find.text('处理'));
     await tester.pumpAndSettle();
@@ -277,11 +283,33 @@ void main() {
     expect(find.text('已删笔记'), findsOneWidget); // 回到列表,已复活
   });
 
-  testWidgets('回收站:彻底删除需确认,已同步墓碑本地移除', (tester) async {
-    final store = await seedStore({
-      't1': entry('t1', title: '已删笔记', deleted: true),
+  testWidgets('回收站:彻底删除需确认,服务端硬删成功后本地移除', (tester) async {
+    // B4:purge 走 DELETE /api/notes/{id}?hard=1,需配对配置+mock 通道。
+    SharedPreferences.setMockInitialValues({
+      'qx.server.v1': jsonEncode(const QxServerConfig(
+        server: 'https://srv.test',
+        deviceId: 'd-1',
+        deviceToken: '0123456789abcdef0123456789abcdef',
+      ).toJson()),
+      'qx.notes.v1': jsonEncode({
+        'v': 1,
+        'cursor': 0,
+        'notes': {'t1': entry('t1', title: '已删笔记', deleted: true).toJson()},
+        'outbox': [],
+      }),
     });
-    await tester.pumpWidget(app(store));
+    final store = NotesStore.withPrefs(await SharedPreferences.getInstance());
+    await store.load();
+    final deletes = <http.Request>[];
+    final client = SyncClient(client: MockClient((req) async {
+      const headers = {'content-type': 'application/json; charset=utf-8'};
+      if (req.method == 'DELETE') {
+        deletes.add(req);
+        return http.Response('{}', 200, headers: headers);
+      }
+      return http.Response('{"cursor":0,"changes":[]}', 200, headers: headers);
+    }));
+    await tester.pumpWidget(app(store, client: client));
     await tester.pumpAndSettle();
 
     await tester.tap(find.byTooltip('回收站'));
@@ -294,5 +322,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(store.entry('t1'), isNull);
     expect(find.text('回收站是空的'), findsOneWidget);
+    expect(deletes, hasLength(1));
+    expect(deletes.single.url.path, '/api/notes/t1');
+    expect(deletes.single.url.queryParameters['hard'], '1');
   });
 }

@@ -1,5 +1,7 @@
 import 'package:flutter/services.dart';
 
+import 'blob_refs.dart';
+
 /// markdown 轻量格式插入(纯函数,可单测)。
 ///
 /// 不接管键盘:只改 [TextEditingValue],输入法仍是手机默认键盘。
@@ -77,6 +79,26 @@ abstract final class MarkdownFormat {
       text: newText,
       selection:
           TextSelection.collapsed(offset: start + 1 + selected.length + 1),
+      composing: TextRange.empty,
+    );
+  }
+
+  /// 图片引用(B4):光标处插入独立一行的 `![](qx-blob:<sha>)`,
+  /// 前后按需补换行,光标落到插入块之后。
+  static TextEditingValue image(TextEditingValue value, String sha256) {
+    final text = value.text;
+    final start =
+        value.selection.isValid ? value.selection.start : text.length;
+    final end = value.selection.isValid ? value.selection.end : text.length;
+    final before = text.substring(0, start);
+    final after = text.substring(end);
+    final lead = before.isEmpty || before.endsWith('\n') ? '' : '\n';
+    final tail = after.startsWith('\n') || after.isEmpty ? '' : '\n';
+    final block = '$lead${blobImageMarkdown(sha256)}\n$tail';
+    final newText = before + block + after;
+    return TextEditingValue(
+      text: newText,
+      selection: TextSelection.collapsed(offset: before.length + block.length),
       composing: TextRange.empty,
     );
   }

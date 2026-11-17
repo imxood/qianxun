@@ -125,7 +125,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('测试笔记'), findsOneWidget);
 
+    // B4:长按改为动作菜单(置顶/移动/版本历史/删除),删除仍需二次确认。
     await tester.longPress(find.text('测试笔记'));
+    await tester.pumpAndSettle();
+    expect(find.text('置顶'), findsOneWidget);
+    await tester.tap(find.text('删除'));
     await tester.pumpAndSettle();
     expect(find.text('删除笔记'), findsOneWidget);
     await tester.tap(find.text('取消'));
@@ -135,7 +139,9 @@ void main() {
 
     await tester.longPress(find.text('测试笔记'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('删除'));
+    await tester.tap(find.text('删除')); // 菜单项
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '删除')); // 确认弹窗
     await tester.pumpAndSettle();
     expect(find.text('测试笔记'), findsNothing);
     expect(store.entry('n1')!.deleted, isTrue);

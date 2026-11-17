@@ -11,6 +11,7 @@ import '../features/notes/application/notes_controller.dart';
 import '../features/notes/presentation/note_conflict_page.dart';
 import '../features/notes/presentation/note_editor_page.dart';
 import '../features/notes/presentation/note_trash_page.dart';
+import '../features/notes/presentation/note_versions_page.dart';
 import '../features/notes/presentation/notes_screen.dart';
 import '../features/server/application/server_fleet_controller.dart';
 import '../features/settings/presentation/settings_screen.dart';
@@ -34,6 +35,7 @@ final _rootNavigatorKey = GlobalKey<NavigatorState>();
 ///       trash          回收站（全屏）
 ///       conflicts      冲突列表（全屏）
 ///       conflict/:noteId 冲突合并（全屏）
+///       versions/:id   版本历史（全屏，B4）
 ///     /logs      日志
 ///     /settings  设置
 ///   /pair        深链配对（全屏，自动提交）
@@ -131,6 +133,14 @@ GoRouter buildAppRouter({String initialLocation = '/'}) {
                     parentNavigatorKey: _rootNavigatorKey,
                     builder: (context, state) => NoteConflictMergePage(
                         noteId: state.pathParameters['noteId'] ?? ''),
+                  ),
+                  // B4 契约 3:版本历史。与 trash/conflicts 同写法——
+                  // 嵌套在 /notes 下保深链返回栈,根导航器全屏。
+                  GoRoute(
+                    path: 'versions/:id',
+                    parentNavigatorKey: _rootNavigatorKey,
+                    builder: (context, state) => NoteVersionsPage(
+                        noteId: state.pathParameters['id'] ?? ''),
                   ),
                 ],
               ),

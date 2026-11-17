@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -10,6 +11,7 @@ import '../../../data/notes/sha256.dart';
 import '../../../data/server/qx_server_config.dart';
 import '../../../data/server/sync_client.dart';
 import '../../server/application/server_fleet_controller.dart';
+import 'folder_tree.dart';
 
 /// 同步客户端 provider(与 fleet 的 QxServerClient 分开:凭据走 query,超时更宽)。
 final syncClientProvider = Provider<SyncClient>((ref) {
@@ -140,18 +142,13 @@ class NotesController extends StateNotifier<NotesState> {
     unawaited(_ready);
   }
 
-  /// UI 监听:本地投影(含 dirty 条目;排序:本地在编辑的最前,
-  /// 其余按 updatedAt 倒序)。
+  /// UI 监听:本地投影(含 dirty 条目;排序 B4:pinned 优先 →
+  /// 本地在编辑的 → 其余按 updatedAt 倒序)。
   List<NoteEntry> visibleNotes() {
     final list = store.notes.values
         .where((n) => !n.deleted)
         .toList()
-      ..sort((a, b) {
-        if (a.dirty != b.dirty) return a.dirty ? -1 : 1;
-        final at = a.updatedAt > 0 ? a.updatedAt : a.mtimeMs;
-        final bt = b.updatedAt > 0 ? b.updatedAt : b.mtimeMs;
-        return bt.compareTo(at);
-      });
+      ..sort(compareNotesForList);
     return list;
   }
 
@@ -263,6 +260,17 @@ class NotesController extends StateNotifier<NotesState> {
           final external = <String>[];
           for (final row in result.changes) {
             if (!row.isNote) continue; // kv 行自滤(notes-analysis §10.5)
+            if (row.deleted && row.purged) {
+              // B4 硬删墓碑:本地真删(⛔ 不当普通软删墓碑保留正文),
+              // 队列里的残留一并清掉,避免向已不存在的键推送。
+              final queued = store.outbox.where((o) => o.id == row.id).toList();
+              for (final o in queued) {
+                await store.dequeue(o.id, queuedAt: o.queuedAt);
+              }
+              await store.remove(row.id);
+              dirty = true;
+              continue;
+            }
             final applied = await store.applyServerRow(row);
             if (applied) {
               dirty = true;
@@ -350,6 +358,8 @@ class NotesController extends StateNotifier<NotesState> {
     String? title,
     String? body,
     List<String>? tags,
+    String? folder,
+    bool? pinned,
   }) async {
     var entry = store.entry(id);
     if (entry == null) return;
@@ -364,6 +374,8 @@ class NotesController extends StateNotifier<NotesState> {
       title: title,
       body: body,
       tags: tags,
+      folder: folder,
+      pinned: pinned,
       // 本地正文成为唯一真相:不再是「正文在 blob」。
       bodyExternal: body == null ? entry.bodyExternal : false,
       updatedAt: now,
@@ -392,6 +404,114 @@ class NotesController extends StateNotifier<NotesState> {
     final tags = entry.tags.where((t) => !t.startsWith('dev:')).toList();
     if (deviceId != null && deviceId.isNotEmpty) tags.add('dev:$deviceId');
     await editNote(id, tags: tags);
+  }
+
+  // ── B4:置顶 / 文件夹 / 图片 / 版本历史 ─────────────────────────
+
+  /// 置顶/取消置顶(长按菜单)。走既有 editNote → outbox CAS 推送。
+  Future<void> setPinned(String id, bool pinned) =>
+      editNote(id, pinned: pinned);
+
+  /// 移动到文件夹(''=根目录)。folder 归一化后走 editNote 推送。
+  Future<void> moveNoteToFolder(String id, String folder) =>
+      editNote(id, folder: normalizeFolderPath(folder));
+
+  /// 新建文件夹:登记到 store(空文件夹也要在树里可见)。
+  /// 有笔记落入后由 folder 聚合自然接管。返回归一化路径(''=非法)。
+  Future<String> createFolder(String rawPath) async {
+    final path = normalizeFolderPath(rawPath);
+    if (path.isEmpty) return '';
+    if (!store.folders.contains(path)) {
+      await store.setFolders([...store.folders, path]);
+      state = state.copyWith(); // 通知 UI
+    }
+    return path;
+  }
+
+  /// 重命名文件夹:本批笔记 folder 前缀 remap 后逐条推送,
+  /// 显式登记的空文件夹同步改名。返回是否执行(非法/同名→false)。
+  Future<bool> renameFolder(String from, String to) async {
+    final src = normalizeFolderPath(from);
+    final dst = normalizeFolderPath(to);
+    if (src.isEmpty || dst.isEmpty || src == dst) return false;
+    for (final n in store.notes.values) {
+      if (n.deleted) continue;
+      final moved = remapFolderPrefix(n.folder, src, dst);
+      if (moved != n.folder) {
+        await editNote(n.id, folder: moved);
+      }
+    }
+    final folders = store.folders
+        .map((f) => remapFolderPrefix(f, src, dst))
+        .toSet()
+        .toList();
+    await store.setFolders(folders);
+    await flushIdle();
+    return true;
+  }
+
+  /// 图片上传(B4 契约 2):raw bytes → `PUT /api/sync/blobs/{sha}?image=1`
+  /// (server 以 image 旗标 opt-in 魔数校验)。成功返回 sha256(小写),
+  /// 失败返回 null 并把一句原因写进 state.error。离线/未配对拒绝。
+  Future<String?> uploadImage(Uint8List bytes) async {
+    final config = await _config();
+    if (config == null) {
+      state = state.copyWith(error: '未连接服务器,无法上传图片。');
+      return null;
+    }
+    final hash = sha256Hex(bytes);
+    final result = await client.putBlob(
+        config.server, config.deviceToken, hash, bytes,
+        image: true);
+    switch (result) {
+      case BlobPutOk():
+        return hash;
+      case BlobPutRejected(:final message):
+        state = state.copyWith(error: '图片上传失败:$message');
+        return null;
+      case BlobPutUnreachable(:final message):
+        state = state.copyWith(error: '图片上传失败,$message。');
+        return null;
+    }
+  }
+
+  /// 版本历史列表(B4 契约 3)。离线/未配对 → VersionsRejected(一句原因)。
+  Future<VersionsResult> fetchVersions(String noteId) async {
+    final config = await _config();
+    if (config == null) {
+      return const VersionsRejected('未连接服务器,无法查看版本历史。');
+    }
+    return client.fetchVersions(config.server, config.deviceToken, noteId);
+  }
+
+  /// 恢复历史版本:服务端以快照生成**新 rev**,走既有 CAS/冲突流程。
+  /// 先排空本地待推(避免本地旧编辑覆盖恢复结果),恢复成功后再拉一次
+  /// 增量让三端 rev 收敛。返回是否成功。
+  Future<bool> restoreVersion(String noteId, int rev) async {
+    final config = await _config();
+    if (config == null) {
+      state = state.copyWith(error: '未连接服务器,无法恢复版本。');
+      return false;
+    }
+    await sync();
+    final result = await client.restoreVersion(
+        config.server, config.deviceToken, noteId, rev);
+    switch (result) {
+      case NotePutOk():
+        await sync();
+        state = state.copyWith(); // 通知 UI
+        return true;
+      case NotePutConflict():
+        await sync();
+        state = state.copyWith(error: '恢复遇冲突,已同步最新状态,请重试。');
+        return false;
+      case NotePutRejected(:final message):
+        state = state.copyWith(error: '恢复失败:$message');
+        return false;
+      case NotePutUnreachable(:final message):
+        state = state.copyWith(error: '恢复失败,$message。');
+        return false;
+    }
   }
 
   // ── 回收站与冲突合并(UI 入口)──────────────────────────────────
@@ -518,9 +638,10 @@ class NotesController extends StateNotifier<NotesState> {
     await _kick(id, now);
   }
 
-  /// 彻底删除(本地移除)。前提:墓碑已被服务器接受(dirty=false),
-  /// 否则先同步;推不出去(离线)时拒绝——直接移除会让笔记在下次
-  /// 全量拉取时复活。返回是否真的移除。
+  /// 彻底删除(B4):调设备面 `DELETE /api/notes/{id}?hard=1` 真删,
+  /// 成功后才本地移除——消除 B1「purge 仅本地、重拉带回墓碑」缺陷。
+  /// 前提:墓碑已被服务器接受(dirty=false),否则先同步;离线/未配对
+  /// 一律拒绝并给一句原因。返回是否真的移除。
   Future<bool> purgeNote(String id) async {
     var entry = store.entry(id);
     if (entry == null || !entry.deleted) return false;
@@ -533,9 +654,25 @@ class NotesController extends StateNotifier<NotesState> {
         return false;
       }
     }
-    await store.remove(id);
-    state = state.copyWith(); // 通知 UI
-    return true;
+    final config = await _config();
+    if (config == null) {
+      state = state.copyWith(error: '未连接服务器,无法彻底删除。');
+      return false;
+    }
+    final result =
+        await client.deleteNoteHard(config.server, config.deviceToken, id);
+    switch (result) {
+      case NoteDeleteOk():
+        await store.remove(id);
+        state = state.copyWith(); // 通知 UI
+        return true;
+      case NoteDeleteRejected(:final message):
+        state = state.copyWith(error: '彻底删除失败:$message');
+        return false;
+      case NoteDeleteUnreachable(:final message):
+        state = state.copyWith(error: '彻底删除失败,$message。');
+        return false;
+    }
   }
 
   /// UI 防抖回调(停止输入 1.5s)。
@@ -598,6 +735,8 @@ class NotesController extends StateNotifier<NotesState> {
         contentHash: contentHash,
         deleted: putDeleted,
         mtimeMs: entry.mtimeMs,
+        folder: entry.folder,
+        pinned: entry.pinned,
       ),
     );
   }
@@ -740,6 +879,8 @@ class NotesController extends StateNotifier<NotesState> {
       deleted: false,
       updatedAt: dupResult.updatedAt,
       mtimeMs: local.mtimeMs,
+      folder: local.folder,
+      pinned: local.pinned,
       dirty: false,
     ));
     state = state.copyWith(

@@ -63,6 +63,24 @@
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="qianxun" android:host="app"/>
             </intent-filter>
+            <!-- B4 契约 6:系统分享接入(receive_sharing_intent)。
+                 文本/图片 → 新建笔记草稿;冷启动 getInitialMedia、
+                 热启动 getMediaStream 两条路径都由插件读取这些 Intent。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="text/plain"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="image/*"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="image/*"/>
+            </intent-filter>
         </activity>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->

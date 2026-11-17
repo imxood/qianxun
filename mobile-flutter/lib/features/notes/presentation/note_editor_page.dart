@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../../../app/theme/qx_semantic.dart';
 import '../../../app/theme/qx_tokens.dart';
@@ -14,6 +15,7 @@ import '../../server/application/server_fleet_controller.dart'
 import '../application/markdown_format.dart';
 import '../application/notes_controller.dart';
 import 'widgets/note_markdown_preview.dart';
+import 'widgets/sync_status_badge.dart';
 
 /// 笔记编辑页(全屏):markdown 源码编辑,手机默认键盘(不接管/不自绘)。
 ///
@@ -98,10 +100,61 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
     await controller.flushIdle();
   }
 
+  /// B4 契约 2:图片按钮 → 相册/相机 → blob 上传 → 正文插 qx-blob 引用。
+  Future<void> _insertImage() async {
+    final source = await showModalBottomSheet<ImageSource>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('相册'),
+              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_camera_outlined),
+              title: const Text('相机'),
+              onTap: () => Navigator.pop(ctx, ImageSource.camera),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (source == null || !mounted) return;
+    try {
+      final picked = await ImagePicker()
+          .pickImage(source: source, maxWidth: 2560, imageQuality: 90);
+      if (picked == null || !mounted) return;
+      final bytes = await picked.readAsBytes();
+      if (!mounted) return;
+      final sha = await _controller.uploadImage(bytes);
+      if (!mounted) return;
+      if (sha == null) {
+        final message =
+            ref.read(notesControllerProvider).error ?? '图片上传失败';
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(message)));
+        return;
+      }
+      setState(() {
+        _body.value = MarkdownFormat.image(_body.value, sha);
+      });
+      _onChanged();
+      _bodyFocus.requestFocus();
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('图片读取失败')),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final qx = context.qx;
-    final syncState = ref.watch(notesControllerProvider);
+    ref.watch(notesControllerProvider);
     final notes = ref.watch(visibleNotesProvider);
     NoteEntry? entry;
     for (final n in notes) {
@@ -160,16 +213,6 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
         break;
       }
     }
-    final (String label, Color color, IconData icon) status;
-    if (conflict != null) {
-      status = ('冲突', qx.waiting, Icons.merge_type);
-    } else if (entry.dirty) {
-      status = ('待同步', qx.waiting, Icons.cloud_upload_outlined);
-    } else if (syncState.syncing) {
-      status = ('同步中', qx.running, Icons.sync);
-    } else {
-      status = ('已保存', qx.done, Icons.check_circle_outline);
-    }
 
     return PopScope(
       // 返回键也走兜底 flush(dispose 里同样有,双保险但幂等)。
@@ -195,6 +238,12 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
             ),
             _DeviceTagButton(note: entry),
             IconButton(
+              tooltip: '版本历史',
+              icon: const Icon(Icons.history),
+              onPressed: () => context.push(
+                  '/notes/versions/${Uri.encodeComponent(widget.noteId)}'),
+            ),
+            IconButton(
               tooltip: '删除',
               icon: const Icon(Icons.delete_outline),
               onPressed: () => _delete(context),
@@ -203,11 +252,10 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
         ),
         body: Column(
           children: [
-            _SaveStatusBar(
-              label: status.$1,
-              color: status.$2,
-              icon: status.$3,
-              onAction: conflict == null
+            SyncStatusBadge.bar(
+              entry: entry,
+              conflict: conflict,
+              onConflictAction: conflict == null
                   ? null
                   : () => context.push(
                       '/notes/conflict/${Uri.encodeComponent(conflict!.copy.id)}'),
@@ -238,6 +286,7 @@ class _NoteEditorPageState extends ConsumerState<NoteEditorPage> {
                         controller: _body,
                         focusNode: _bodyFocus,
                         onChanged: _onChanged,
+                        onImage: _insertImage,
                       ),
                       const SizedBox(height: QxSpace.xs),
                     ],
@@ -404,67 +453,20 @@ class _TagEditorSheetState extends State<_TagEditorSheet> {
   }
 }
 
-/// 独立保存状态条:已保存/待同步/同步中/冲突(冲突可点进合并页)。
-class _SaveStatusBar extends StatelessWidget {
-  const _SaveStatusBar({
-    required this.label,
-    required this.color,
-    required this.icon,
-    this.onAction,
-  });
-
-  final String label;
-  final Color color;
-  final IconData icon;
-  final VoidCallback? onAction;
-
-  @override
-  Widget build(BuildContext context) {
-    final qx = context.qx;
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(
-          horizontal: QxSpace.l, vertical: QxSpace.xs),
-      decoration: BoxDecoration(
-        color: qx.surface,
-        border: Border(bottom: BorderSide(color: qx.hairline)),
-      ),
-      child: Row(
-        children: [
-          Icon(icon, size: 14, color: color),
-          const SizedBox(width: QxSpace.xs),
-          Text(label, style: QxType.micro.copyWith(color: color)),
-          const Spacer(),
-          if (onAction != null)
-            TextButton(
-              onPressed: onAction,
-              style: TextButton.styleFrom(
-                visualDensity: VisualDensity.compact,
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                minimumSize: Size.zero,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: QxSpace.s),
-              ),
-              child: const Text('处理'),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
 /// 轻量格式行:插入 markdown 语法,不接管键盘(点完把焦点还给正文,
-/// 系统键盘保持弹出)。
+/// 系统键盘保持弹出)。图片按钮走 [onImage](选择→上传→插引用)。
 class _FormatToolbar extends StatelessWidget {
   const _FormatToolbar({
     required this.controller,
     required this.focusNode,
     required this.onChanged,
+    required this.onImage,
   });
 
   final TextEditingController controller;
   final FocusNode focusNode;
   final VoidCallback onChanged;
+  final VoidCallback onImage;
 
   void _apply(TextEditingValue next) {
     controller.value = next;
@@ -498,6 +500,7 @@ class _FormatToolbar extends StatelessWidget {
             () => _apply(MarkdownFormat.linePrefix(controller.value, '- '))),
         btn(Icons.link, '链接',
             () => _apply(MarkdownFormat.link(controller.value))),
+        btn(Icons.image_outlined, '图片', onImage),
       ],
     );
   }
