@@ -26,6 +26,7 @@
   import ConfirmDialog from '../../components/ConfirmDialog.svelte';
   import PromptDialog from '../../components/PromptDialog.svelte';
   import Switch from '../../components/Switch.svelte';
+  import SyncStatusBadge from '../../components/SyncStatusBadge.svelte';
 
   // ---- 三分区（B3 任务 1）----
   type RemoteSection = 'pair' | 'connect' | 'sync';
@@ -314,13 +315,6 @@
       syncBusy = false;
     }
   }
-
-  const syncStateText: Record<string, string> = {
-    off: '未启用',
-    idle: '已同步',
-    syncing: '同步中',
-    error: '出错',
-  };
 
   function formatDateTime(ms: number | null): string {
     if (!ms) return '—';
@@ -896,15 +890,7 @@
         </p>
       {:else}
         <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-qx-xs text-muted">
-          <span
-            class="qx-badge {syncStatus.state === 'idle'
-              ? 'bg-accent-soft text-accent'
-              : syncStatus.state === 'error'
-                ? 'text-danger'
-                : 'bg-surface text-muted'}"
-          >
-            {syncStateText[syncStatus.state] ?? syncStatus.state}
-          </span>
+          <SyncStatusBadge status={syncStatus} />
           <span class="tabular-nums">拉取 {formatDateTime(syncStatus.lastPullAt)}</span>
           <span class="tabular-nums">推送 {formatDateTime(syncStatus.lastPushAt)}</span>
           <span class="tabular-nums">游标 {syncStatus.cursor}</span>

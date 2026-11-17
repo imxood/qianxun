@@ -32,7 +32,7 @@
     dark?: boolean;
     onDocChange: (next: string) => void;
     onCursor?: (line: number, col: number) => void;
-    /** 上传图片，返回 vault 内相对路径（如 assets/xxx.png）；失败由调用方提示。 */
+    /** 上传图片，返回正文引用（B4 起为 qx-blob:<sha256>）；失败由调用方提示。 */
     uploadImage?: (file: File) => Promise<string>;
   } = $props();
 
@@ -82,8 +82,8 @@
     if (!uploadImage) return;
     for (const file of files) {
       try {
-        const rel = await uploadImage(file);
-        insertImage(rel, file.name.replace(/\.[^.]+$/, ''));
+        const ref = await uploadImage(file);
+        insertImage(ref, file.name.replace(/\.[^.]+$/, ''));
       } catch {
         // 上传失败的提示由 uploadImage 调用方负责，这里仅避免未处理拒绝。
       }
@@ -179,7 +179,7 @@
     view.focus();
   }
 
-  /** 在光标处插入图片 Markdown（相对路径）。 */
+  /** 在光标处插入图片 Markdown（B4 起为 qx-blob:<sha256> 引用）。 */
   export function insertImage(path: string, alt = ''): void {
     if (!view) return;
     const { from, to } = view.state.selection.main;

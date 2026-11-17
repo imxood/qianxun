@@ -15,6 +15,7 @@
     NoteMeta,
     NoteSaveResult,
     NoteSearchHit,
+    RemoteSyncStatus,
   } from '../../lib/ipc/contract';
   import { settings } from '../../stores/settings.svelte';
   import { harness } from '../../stores/harness.svelte';
@@ -27,7 +28,20 @@
   import EditorToolbar from '../../lib/notes/EditorToolbar.svelte';
   import ConflictMerge from '../../lib/notes/ConflictMerge.svelte';
   import TrashView from '../../lib/notes/TrashView.svelte';
+  import FolderTree from '../../lib/notes/FolderTree.svelte';
+  import VersionDrawer from '../../lib/notes/VersionDrawer.svelte';
+  import OrganizePanel from '../../lib/notes/OrganizePanel.svelte';
+  import SyncStatusBadge from '../../components/SyncStatusBadge.svelte';
   import { isConflict, parseConflict, conflictBadge } from '../../lib/notes/conflict';
+  import {
+    buildFolderTree,
+    deleteFolderMap,
+    filterByFolder,
+    normalizeFolder,
+    renameFolderMap,
+    sortNotesPinned,
+  } from '../../lib/notes/tree';
+  import { blobRef, blobSha, imageMimeFromBytes, isBlobRef } from '../../lib/notes/blob';
   import {
     countWords,
     cursorLabel,
@@ -49,6 +63,8 @@
   // 结构化元数据编辑（frontmatter 的 UI 形态，用户不手写 YAML）。
   let editTitle = $state('');
   let editTags = $state('');
+  let editFolder = $state('');
+  let editPinned = $state(false);
 
   // ---- 全文检索（Rust notes_search：title+tags+body，本地 IPC） ----
   let searchHits = $state<NoteSearchHit[] | null>(null);
@@ -79,6 +95,25 @@
   let removeOpen = $state(false);
   let discardOpen = $state(false);
   let saveAsTitleOpen = $state(false);
+
+  // ---- B4：文件夹树 / 置顶 / 同步状态 / 版本历史 / 列表右键菜单 ----
+  let folderFilter = $state('');
+  // 空文件夹无笔记承载：仅会话级显示；持久化靠笔记 folder 字段（契约⑤）。
+  let extraFolders = $state<string[]>([]);
+  let syncStatus = $state<RemoteSyncStatus | null>(null);
+  let versionsOpen = $state(false);
+  let noteMenu = $state<{ x: number; y: number; note: NoteMeta } | null>(null);
+  let removeTarget = $state<NoteMeta | null>(null);
+  let folderDialog = $state<{
+    mode: 'create' | 'rename' | 'move';
+    parent: string;
+    path: string;
+    initial: string;
+  } | null>(null);
+  let deleteFolderPath = $state<string | null>(null);
+
+  const folderTree = $derived(buildFolderTree(notes, extraFolders));
+  const visibleNotes = $derived(sortNotesPinned(filterByFolder(notes, folderFilter)));
 
   // 命令面板「新建笔记」动作（B3 任务 3）：切到本页时消费意图，打开新建对话框。
   $effect(() => {
@@ -128,13 +163,13 @@
     }
   }
 
-  // ---- AI 整理（M6：经 qx-bridge 的 /qx/notes/organize） ----
+  // ---- AI 整理（B4 契约⑥：内嵌侧面板；进度/取消在面板，撤销快照由页面持有） ----
   let organizing = $state(false);
   let organizeOpen = $state(false);
-  let organizeInstruction = $state('');
-  let organizeResult = $state('');
-  let organizeError = $state('');
-  const dshProxyBase = $derived(harness.status.phase === 'ready' ? harness.proxyUrl : '');
+  let organizeUndo = $state<{ path: string; body: string } | null>(null);
+  let pendingOrganizeResult = $state('');
+  const dshProxyBase = $derived(harness.status.phase === 'ready' ? (harness.proxyUrl ?? '') : '');
+  const canUndoOrganize = $derived(organizeUndo !== null && organizeUndo.path === activePath);
 
   const vault = $derived(settings.current?.notes.vaultDir ?? '');
   const dark = $derived(theme.resolved === 'dark');
@@ -153,6 +188,14 @@
       void refresh();
       void refreshBridge();
     }
+  });
+
+  // 同步状态徽标：库就绪读一次 + 轻量轮询（引擎 30s 一轮）。
+  $effect(() => {
+    if (!vault) return;
+    void refreshSyncStatus();
+    const timer = setInterval(() => void refreshSyncStatus(), 15_000);
+    return () => clearInterval(timer);
   });
 
   // 外部变更感知（轻量）：窗口重获焦点时静默刷新清单，不做 watcher。
@@ -202,8 +245,9 @@
     searching = false;
   }
 
-  // 预览图解析：相对路径 assets/ 走 notes_read_asset → data: URL（CSP 允许）。
-  // assetProtocol scope 不含 vault，故不用 convertFileSrc。版本号防切篇竞态。
+  // 预览图解析：qx-blob 引用走 notes_fetch_blob、相对路径 assets/ 走 notes_read_asset
+  // → data: URL（CSP 允许）。assetProtocol scope 不含 vault，故不用 convertFileSrc。
+  // 版本号防切篇竞态。正文引用形式保持不变（契约②）。
   $effect(() => {
     const html = previewHtml;
     const v = vault;
@@ -213,9 +257,10 @@
       return;
     }
     const doc = new DOMParser().parseFromString(html, 'text/html');
-    const imgs = Array.from(doc.querySelectorAll('img[src]')).filter((img) =>
-      isRelativeAsset(img.getAttribute('src') ?? ''),
-    );
+    const imgs = Array.from(doc.querySelectorAll('img[src]')).filter((img) => {
+      const src = img.getAttribute('src') ?? '';
+      return isBlobRef(src) || isRelativeAsset(src);
+    });
     if (imgs.length === 0) {
       resolvedHtml = html;
       return;
@@ -224,12 +269,15 @@
       for (const img of imgs) {
         const src = img.getAttribute('src') ?? '';
         try {
-          const bytes = await call<number[]>('notes_read_asset', { vault: v, path: src });
+          const sha = blobSha(src);
+          const bytes =
+            sha !== null
+              ? await call<number[]>('notes_fetch_blob', { vault: v, sha })
+              : await call<number[]>('notes_read_asset', { vault: v, path: src });
           if (version !== previewVersion) return;
-          img.setAttribute(
-            'src',
-            `data:${imageMime(src)};base64,${bytesToBase64(Uint8Array.from(bytes))}`,
-          );
+          const data = Uint8Array.from(bytes);
+          const mime = sha !== null ? imageMimeFromBytes(data) : imageMime(src);
+          img.setAttribute('src', `data:${mime};base64,${bytesToBase64(data)}`);
         } catch {
           // 缺图保留原 src，不阻断预览。
         }
@@ -330,6 +378,8 @@
       activePath = note.path;
       editTitle = content.meta.title;
       editTags = content.meta.tags.join(', ');
+      editFolder = content.meta.folder;
+      editPinned = content.meta.pinned;
       dirty = false;
       await tick();
       editor?.focus();
@@ -357,6 +407,8 @@
         path: activeNote.meta.path,
         title: editTitle.trim() || activeNote.meta.title,
         tags: parseTags(editTags),
+        folder: editFolder,
+        pinned: editPinned,
         body: activeNote.body,
         expectedUpdated: activeNote.meta.updated,
       });
@@ -366,6 +418,8 @@
         activePath = result.current.meta.path;
         editTitle = result.current.meta.title;
         editTags = result.current.meta.tags.join(', ');
+        editFolder = result.current.meta.folder;
+        editPinned = result.current.meta.pinned;
         dirty = false;
         await refresh();
         const copy = notes.find((note) => note.path === result.backupPath);
@@ -382,6 +436,8 @@
       activeNote = { ...activeNote, meta };
       editTitle = meta.title;
       editTags = meta.tags.join(', ');
+      editFolder = meta.folder;
+      editPinned = meta.pinned;
       dirty = false;
       await refresh();
     } catch (error) {
@@ -394,7 +450,11 @@
   async function create(title: string): Promise<void> {
     errorText = '';
     try {
-      const meta = await call<NoteMeta>('notes_create', { vault, title });
+      const meta = await call<NoteMeta>('notes_create', {
+        vault,
+        title,
+        folder: folderFilter || null,
+      });
       await refresh();
       await open(meta, true);
     } catch (error) {
@@ -402,14 +462,15 @@
     }
   }
 
-  async function remove(): Promise<void> {
-    if (!activeNote) return;
+  async function removeNote(path: string): Promise<void> {
     errorText = '';
     try {
-      await call('notes_delete', { vault, path: activeNote.meta.path });
-      activeNote = null;
-      activePath = null;
-      dirty = false;
+      await call('notes_delete', { vault, path });
+      if (activePath === path) {
+        activeNote = null;
+        activePath = null;
+        dirty = false;
+      }
       await refresh();
       toast.show('已移入回收站', undefined, 4000, 'info');
     } catch (error) {
@@ -417,12 +478,13 @@
     }
   }
 
-  // ---- 图片上传（工具栏按钮 / 粘贴 / 拖拽共用） ----
+  // ---- 图片上传（工具栏按钮 / 粘贴 / 拖拽共用；B4 契约②：blob 通道，正文插 qx-blob 引用） ----
   async function uploadImage(file: File): Promise<string> {
     try {
       const buf = await file.arrayBuffer();
       const bytes = Array.from(new Uint8Array(buf));
-      return await call<string>('notes_save_asset', { vault, name: file.name, bytes });
+      const sha = await call<string>('notes_upload_blob', { vault, name: file.name, bytes });
+      return blobRef(sha);
     } catch (error) {
       toast.show(error instanceof Error ? error.message : '图片上传失败', undefined, 5000, 'error');
       throw error;
@@ -435,8 +497,8 @@
     input.value = '';
     for (const file of files) {
       try {
-        const rel = await uploadImage(file);
-        editor?.insertImage(rel, file.name.replace(/\.[^.]+$/, ''));
+        const ref = await uploadImage(file);
+        editor?.insertImage(ref, file.name.replace(/\.[^.]+$/, ''));
       } catch {
         // 提示已在 uploadImage 内给出。
       }
@@ -465,6 +527,8 @@
       excerpt: hit.snippet,
       updated: hit.updated,
       size: 0,
+      folder: '',
+      pinned: false,
     };
   }
 
@@ -508,57 +572,194 @@
     return formatDate(stamp);
   }
 
-  async function runOrganize(): Promise<void> {
-    if (!organizeInstruction.trim()) {
-      organizeError = '先写整理指令';
-      return;
-    }
-    organizing = true;
-    organizeError = '';
-    organizeResult = '';
+  // ---- B4：同步状态 / 文件夹树 / 置顶 / AI 侧面板 / 版本恢复 ----
+  async function refreshSyncStatus(): Promise<void> {
     try {
-      const response = await fetch(`${dshProxyBase}/qx/notes/organize`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ instruction: organizeInstruction.trim(), paths: null }),
-      });
-      const payload = (await response.json()) as { ok: boolean; result?: string; error?: string };
-      if (!payload.ok) throw new Error(payload.error ?? `HTTP ${response.status}`);
-      organizeResult = payload.result ?? '';
-    } catch (error) {
-      organizeError = error instanceof Error ? error.message : String(error);
-    } finally {
-      organizing = false;
+      syncStatus = await call<RemoteSyncStatus>('sync_remote_status');
+    } catch {
+      syncStatus = null;
     }
   }
 
-  async function saveOrganizeAsNote(title: string): Promise<void> {
-    if (!organizeResult.trim()) return;
+  async function syncNow(): Promise<void> {
     try {
-      const meta = await call<NoteMeta>('notes_create', { vault, title });
+      await call('sync_remote_now');
+      await refresh();
+    } catch (error) {
+      toast.show(error instanceof Error ? error.message : '同步失败', undefined, 5000, 'error');
+    }
+    await refreshSyncStatus();
+  }
+
+  function parentOf(folder: string): string {
+    const i = folder.lastIndexOf('/');
+    return i < 0 ? '' : folder.slice(0, i);
+  }
+
+  function createFolder(parent: string, name: string): void {
+    const norm = normalizeFolder(name);
+    if (!norm) {
+      toast.show('文件夹名不能为空', undefined, 3000, 'warning');
+      return;
+    }
+    const full = parent ? `${parent}/${norm}` : norm;
+    if (!extraFolders.includes(full)) extraFolders = [...extraFolders, full];
+    folderFilter = full;
+  }
+
+  /** 逐条落盘 folder 变更（契约⑤：改 folder 后正常 save+sync）。 */
+  async function applyFolderMap(map: { path: string; folder: string }[]): Promise<number> {
+    let failed = 0;
+    for (const item of map) {
+      try {
+        if (activePath === item.path && dirty) await save();
+        const content = await call<NoteContent>('notes_read', { vault, path: item.path });
+        const result = await call<NoteSaveResult>('notes_save', {
+          vault,
+          path: item.path,
+          title: content.meta.title,
+          tags: content.meta.tags,
+          body: content.body,
+          folder: item.folder,
+          pinned: content.meta.pinned,
+          expectedUpdated: content.meta.updated,
+        });
+        if (result.outcome === 'conflict') {
+          failed += 1;
+          continue;
+        }
+        if (activePath === item.path) editFolder = item.folder;
+      } catch {
+        failed += 1;
+      }
+    }
+    await refresh();
+    if (failed > 0) {
+      toast.show(`${failed} 篇移动失败（冲突或读取错误）`, undefined, 5000, 'warning');
+    }
+    return failed;
+  }
+
+  async function renameFolder(path: string, newName: string): Promise<void> {
+    const norm = normalizeFolder(newName);
+    if (!norm) return;
+    const parent = parentOf(path);
+    const next = parent ? `${parent}/${norm}` : norm;
+    if (next === path) return;
+    const map = renameFolderMap(notes, path, next);
+    const failed = await applyFolderMap(map);
+    const remap = (f: string): string =>
+      f === path ? next : f.startsWith(`${path}/`) ? next + f.slice(path.length) : f;
+    extraFolders = extraFolders.map(remap);
+    folderFilter = remap(folderFilter);
+    if (failed === 0 && map.length > 0) {
+      toast.show(`${map.length} 篇已移动`, undefined, 3000, 'info');
+    }
+  }
+
+  async function deleteFolder(path: string): Promise<void> {
+    const map = deleteFolderMap(notes, path);
+    const failed = await applyFolderMap(map);
+    extraFolders = extraFolders.filter((f) => f !== path && !f.startsWith(`${path}/`));
+    if (folderFilter === path || folderFilter.startsWith(`${path}/`)) {
+      folderFilter = parentOf(path);
+    }
+    if (failed === 0 && map.length > 0) {
+      toast.show(`${map.length} 篇已移到父层`, undefined, 3000, 'info');
+    }
+  }
+
+  async function moveNote(notePath: string, folder: string): Promise<void> {
+    const failed = await applyFolderMap([{ path: notePath, folder }]);
+    if (failed === 0) toast.show('已移动', undefined, 3000, 'info');
+  }
+
+  async function togglePin(note: NoteMeta): Promise<void> {
+    const target = activePath === note.path ? !editPinned : !note.pinned;
+    try {
+      if (activePath === note.path && dirty) await save();
+      const content = await call<NoteContent>('notes_read', { vault, path: note.path });
+      const result = await call<NoteSaveResult>('notes_save', {
+        vault,
+        path: note.path,
+        title: content.meta.title,
+        tags: content.meta.tags,
+        body: content.body,
+        folder: content.meta.folder,
+        pinned: target,
+        expectedUpdated: content.meta.updated,
+      });
+      if (result.outcome === 'conflict') {
+        toast.show('笔记已被其它端修改，请先处理冲突', undefined, 5000, 'warning');
+        return;
+      }
+      if (activePath === note.path) editPinned = target;
+      await refresh();
+    } catch (error) {
+      toast.show(error instanceof Error ? error.message : '置顶失败', undefined, 5000, 'error');
+    }
+  }
+
+  function applyOrganize(result: string): void {
+    if (!activeNote || !activePath) return;
+    organizeUndo = { path: activePath, body: activeNote.body };
+    activeNote = { ...activeNote, body: result };
+    markDirty();
+    toast.show('已应用，可撤销', undefined, 3000, 'info');
+  }
+
+  function undoOrganize(): void {
+    if (!organizeUndo || !activeNote || activePath !== organizeUndo.path) return;
+    activeNote = { ...activeNote, body: organizeUndo.body };
+    organizeUndo = null;
+    markDirty();
+  }
+
+  async function onVersionRestored(): Promise<void> {
+    versionsOpen = false;
+    try {
+      await call('sync_remote_now');
+    } catch {
+      // 恢复已生成新 rev，同步失败不阻断；下轮服务循环会收敛。
+    }
+    await refreshSyncStatus();
+    await refresh();
+    const meta = notes.find((n) => n.path === activePath);
+    if (meta) await open(meta);
+  }
+
+  async function saveOrganizeAsNote(title: string): Promise<void> {
+    if (!pendingOrganizeResult.trim()) return;
+    try {
+      const meta = await call<NoteMeta>('notes_create', { vault, title, folder: null });
       const result = await call<NoteSaveResult>('notes_save', {
         vault,
         path: meta.path,
         title,
         tags: ['ai-整理'],
-        body: organizeResult,
+        body: pendingOrganizeResult,
         expectedUpdated: meta.updated,
       });
       if (result.outcome === 'conflict') {
-        organizeError = `整理结果与磁盘内容冲突，已保存到副本「${result.backupPath}」`;
+        toast.show(`与磁盘内容冲突，已存副本「${result.backupPath}」`, undefined, 6000, 'warning');
         return;
       }
       await refresh();
       organizeOpen = false;
-      organizeResult = '';
-      organizeInstruction = '';
+      pendingOrganizeResult = '';
     } catch (error) {
-      organizeError = error instanceof Error ? error.message : String(error);
+      toast.show(error instanceof Error ? error.message : '保存失败', undefined, 5000, 'error');
     }
   }
 </script>
 
-<svelte:window onkeydown={onKeydown} />
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape') noteMenu = null;
+    onKeydown(e);
+  }}
+  onclick={() => (noteMenu = null)}
+/>
 
 <section class="flex h-full min-h-0 flex-col">
   {#if !vault}
@@ -649,8 +850,42 @@
             </svg>
           </button>
         </div>
+        <!-- B4 契约⑤：文件夹树（folder 字段聚合；新建/重命名/删除/拖拽移动） -->
+        <div class="max-h-44 shrink-0 overflow-y-auto border-b border-line p-1.5">
+          <div class="flex items-center justify-between px-1 pb-1 text-xs text-muted">
+            <span>文件夹</span>
+            <button
+              class="qx-btn qx-btn-ghost rounded px-1 py-0 text-xs"
+              title="新建文件夹"
+              onclick={() =>
+                (folderDialog = { mode: 'create', parent: folderFilter, path: '', initial: '' })}
+            >
+              ＋
+            </button>
+          </div>
+          <FolderTree
+            node={folderTree}
+            selected={folderFilter}
+            onselect={(path) => (folderFilter = path)}
+            oncreate={(parent) =>
+              (folderDialog = { mode: 'create', parent, path: '', initial: '' })}
+            onrename={(path) =>
+              (folderDialog = {
+                mode: 'rename',
+                parent: '',
+                path,
+                initial: path.slice(path.lastIndexOf('/') + 1),
+              })}
+            ondelete={(path) => (deleteFolderPath = path)}
+            ondropNote={(notePath, folder) => void moveNote(notePath, folder)}
+          />
+        </div>
         <div class="flex items-center justify-between px-2 py-1 text-xs text-muted">
-          <span>{searchHits !== null ? `${searchHits.length} 条结果` : `${notes.length} 篇`}</span>
+          <span
+            >{searchHits !== null
+              ? `${searchHits.length} 条结果`
+              : `${visibleNotes.length} 篇`}</span
+          >
           <button
             class="qx-btn qx-btn-ghost rounded px-1.5 py-0.5 text-xs"
             onclick={() => (trashOpen = true)}
@@ -689,16 +924,28 @@
               <li class="px-2.5 py-6 text-center text-xs text-muted">无匹配</li>
             {/if}
           {:else}
-            {#each notes as note (note.path)}
+            {#each visibleNotes as note (note.path)}
               <li>
                 <button
                   class="w-full rounded-lg px-2.5 py-2 text-left transition-colors outline-none hover:bg-accent-soft/60 focus-visible:ring-2 focus-visible:ring-accent/50 {activePath ===
                   note.path
                     ? 'bg-accent-soft'
                     : ''}"
+                  draggable="true"
+                  ondragstart={(e) => {
+                    e.dataTransfer?.setData('text/qx-note', note.path);
+                    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+                  }}
+                  oncontextmenu={(e) => {
+                    e.preventDefault();
+                    noteMenu = { x: e.clientX, y: e.clientY, note };
+                  }}
                   onclick={() => onListClick(note)}
                 >
                   <p class="flex items-center gap-1.5 truncate text-sm {activePath === note.path ? 'font-medium' : ''}">
+                    {#if note.pinned}
+                      <span class="shrink-0 text-accent" title="已置顶" aria-label="已置顶">📌</span>
+                    {/if}
                     <span class="truncate">{note.title}</span>
                     {#if isConflict(note.path)}
                       <span class="shrink-0 rounded bg-warning/15 px-1 text-[10px] text-warning">{conflictBadge(parseConflict(note.path)?.kind ?? 'local')}</span>
@@ -707,6 +954,9 @@
                   <p class="mt-0.5 truncate text-xs text-muted">{note.excerpt}</p>
                   <p class="mt-1 flex items-center gap-2 text-xs text-muted">
                     <span class="tabular-nums">{formatRelative(note.updated)}</span>
+                    {#if note.folder}
+                      <span class="max-w-20 truncate rounded bg-surface px-1" title={note.folder}>{note.folder}</span>
+                    {/if}
                     {#each note.tags.slice(0, 3) as tag (tag)}
                       <span class="rounded bg-accent-soft px-1 text-muted">{tag}</span>
                     {/each}
@@ -714,9 +964,9 @@
                 </button>
               </li>
             {/each}
-            {#if notes.length === 0}
+            {#if visibleNotes.length === 0}
               <li class="px-2.5 py-6 text-center text-xs text-muted">
-                还没有笔记
+                {folderFilter ? '该文件夹暂无笔记' : '还没有笔记'}
                 <button class="qx-btn qx-btn-soft mt-2 rounded-md px-2 py-1 text-xs" onclick={() => (createOpen = true)}>新建</button>
               </li>
             {/if}
@@ -729,6 +979,23 @@
         <div class="flex items-center gap-1 border-b border-line bg-surface px-3 py-1.5 text-xs">
           <span class="min-w-0 truncate text-muted">{activeNote?.meta.path ?? '未选择笔记'}</span>
           <span class="ml-auto flex shrink-0 items-center gap-1">
+            <button
+              class="rounded-md p-0.5"
+              title="立即同步"
+              onclick={() => void syncNow()}
+            >
+              <SyncStatusBadge status={syncStatus} />
+            </button>
+            <button
+              class="qx-btn qx-btn-ghost rounded-md px-2 py-1 text-xs"
+              disabled={!activeNote}
+              onclick={() => {
+                void refreshSyncStatus();
+                versionsOpen = true;
+              }}
+            >
+              历史
+            </button>
             <button
               class="qx-btn qx-btn-ghost rounded-md px-2 py-1 text-xs"
               disabled={!activeNote || saving}
@@ -746,7 +1013,10 @@
             <button
               class="qx-btn rounded-md px-2 py-1 text-xs text-danger hover:bg-danger/10"
               disabled={!activeNote}
-              onclick={() => (removeOpen = true)}
+              onclick={() => {
+                removeTarget = activeNote?.meta ?? null;
+                removeOpen = true;
+              }}
             >
               删除
             </button>
@@ -766,49 +1036,25 @@
               bind:value={editTags}
               oninput={markDirty}
             />
-          </div>
-        {/if}
-        {#if organizeOpen}
-          <div class="flex shrink-0 flex-col gap-2 border-b border-line bg-surface px-3 py-2">
-            <div class="flex items-center gap-2">
-              <input
-                class="qx-input min-w-0 flex-1 rounded-md bg-bg py-1 text-xs"
-                type="text"
-                placeholder="整理指令，如：合并重复条目成一篇清单"
-                bind:value={organizeInstruction}
-              />
-              <button
-                class="qx-btn qx-btn-primary rounded-md px-2.5 py-1 text-xs"
-                disabled={organizing || !dshProxyBase}
-                onclick={() => void runOrganize()}
-              >
-                {organizing ? '生成中…' : '生成'}
-              </button>
-              {#if organizeResult}
-                <button
-                  class="qx-btn qx-btn-outline rounded-md px-2.5 py-1 text-xs"
-                  onclick={() => (saveAsTitleOpen = true)}
-                >
-                  存为笔记
-                </button>
-              {/if}
-              <button
-                class="qx-btn qx-btn-ghost rounded-md px-2 py-1 text-xs"
-                onclick={() => (organizeOpen = false)}
-              >
-                收起
-              </button>
-            </div>
-            {#if !dshProxyBase}
-              <p class="text-xs text-muted">需先启动 DSH 并部署笔记桥。</p>
-            {/if}
-            {#if organizeError}<p class="text-xs text-danger">{organizeError}</p>{/if}
-            {#if organizeResult}
-              <textarea
-                class="h-40 resize-y rounded-md border border-line bg-bg px-2 py-1 font-mono text-xs leading-relaxed"
-                readonly>{organizeResult}</textarea
-              >
-            {/if}
+            <input
+              class="w-32 shrink-0 rounded-md border border-transparent bg-transparent px-1.5 py-1 text-xs outline-none focus:border-line"
+              placeholder="文件夹"
+              bind:value={editFolder}
+              oninput={markDirty}
+            />
+            <button
+              class="size-7 shrink-0 rounded-md text-sm {editPinned
+                ? 'bg-accent-soft text-accent'
+                : 'text-muted hover:bg-accent-soft/60'}"
+              title={editPinned ? '取消置顶' : '置顶'}
+              aria-pressed={editPinned}
+              onclick={() => {
+                editPinned = !editPinned;
+                markDirty();
+              }}
+            >
+              📌
+            </button>
           </div>
         {/if}
         {#if activeNote}
@@ -817,10 +1063,7 @@
             {organizing}
             onAction={(action) => editor?.command(action)}
             onImage={() => imageInput?.click()}
-            onOrganize={() => {
-              organizeOpen = !organizeOpen;
-              organizeError = '';
-            }}
+            onOrganize={() => (organizeOpen = !organizeOpen)}
           />
           <input
             type="file"
@@ -890,6 +1133,21 @@
             {errorText}
           </p>{/if}
       </div>
+      <!-- B4 契约⑥：AI 整理内嵌侧面板（流式进度由面板计时呈现；应用后可撤销） -->
+      <OrganizePanel
+        open={organizeOpen}
+        proxyBase={dshProxyBase}
+        activePath={activePath}
+        canUndo={canUndoOrganize}
+        onclose={() => (organizeOpen = false)}
+        onapply={applyOrganize}
+        onundo={undoOrganize}
+        onsaveas={(result) => {
+          pendingOrganizeResult = result;
+          saveAsTitleOpen = true;
+        }}
+        onrunning={(running) => (organizing = running)}
+      />
     </div>
   {/if}
 </section>
@@ -923,14 +1181,19 @@
 <ConfirmDialog
   open={removeOpen}
   title="删除笔记"
-  message={activeNote ? `删除「${editTitle || activeNote.meta.title}」？（移入回收站可找回）` : ''}
+  message={removeTarget ? `删除「${removeTarget.title}」？（移入回收站可找回）` : ''}
   confirmLabel="删除"
   danger
   onconfirm={() => {
     removeOpen = false;
-    void remove();
+    const target = removeTarget;
+    removeTarget = null;
+    if (target) void removeNote(target.path);
   }}
-  oncancel={() => (removeOpen = false)}
+  oncancel={() => {
+    removeOpen = false;
+    removeTarget = null;
+  }}
 />
 
 <ConfirmDialog
@@ -966,6 +1229,102 @@
   onclose={() => (trashOpen = false)}
   onrestored={() => void refresh()}
 />
+
+<!-- B4 契约③：版本历史抽屉（列表 + 两版对照 + 恢复走 CAS） -->
+<VersionDrawer
+  open={versionsOpen}
+  {vault}
+  path={activePath}
+  status={syncStatus}
+  onclose={() => (versionsOpen = false)}
+  onrestored={() => void onVersionRestored()}
+/>
+
+<PromptDialog
+  open={folderDialog !== null}
+  title={folderDialog?.mode === 'create'
+    ? '新建文件夹'
+    : folderDialog?.mode === 'rename'
+      ? '重命名文件夹'
+      : '移动到文件夹'}
+  label={folderDialog?.mode === 'move' ? '文件夹路径' : '名称'}
+  placeholder={folderDialog?.mode === 'move' ? '留空移到根' : '如：生活/旅行'}
+  initialValue={folderDialog?.initial ?? ''}
+  confirmLabel="确定"
+  onconfirm={(value) => {
+    const dialog = folderDialog;
+    folderDialog = null;
+    if (!dialog) return;
+    if (dialog.mode === 'create') createFolder(dialog.parent, value);
+    else if (dialog.mode === 'rename') void renameFolder(dialog.path, value);
+    else void moveNote(dialog.path, normalizeFolder(value));
+  }}
+  oncancel={() => (folderDialog = null)}
+/>
+
+<ConfirmDialog
+  open={deleteFolderPath !== null}
+  title="删除文件夹"
+  message={deleteFolderPath ? `删除文件夹「${deleteFolderPath}」？其中笔记将移到父层。` : ''}
+  confirmLabel="删除"
+  danger
+  onconfirm={() => {
+    const path = deleteFolderPath;
+    deleteFolderPath = null;
+    if (path) void deleteFolder(path);
+  }}
+  oncancel={() => (deleteFolderPath = null)}
+/>
+
+{#if noteMenu}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="fixed z-50 min-w-36 rounded-lg border border-line bg-surface py-1 shadow-lg"
+    style="left: {noteMenu.x}px; top: {noteMenu.y}px"
+    role="menu"
+    tabindex="-1"
+    onclick={(e) => e.stopPropagation()}
+  >
+    <button
+      class="block w-full px-3 py-1.5 text-left text-xs hover:bg-accent-soft"
+      role="menuitem"
+      onclick={() => {
+        const note = noteMenu?.note;
+        noteMenu = null;
+        if (note) void togglePin(note);
+      }}
+    >
+      {noteMenu.note.pinned ? '取消置顶' : '置顶'}
+    </button>
+    <button
+      class="block w-full px-3 py-1.5 text-left text-xs hover:bg-accent-soft"
+      role="menuitem"
+      onclick={() => {
+        const note = noteMenu?.note;
+        noteMenu = null;
+        if (note) {
+          folderDialog = { mode: 'move', parent: '', path: note.path, initial: note.folder };
+        }
+      }}
+    >
+      移动到文件夹
+    </button>
+    <button
+      class="block w-full px-3 py-1.5 text-left text-xs text-danger hover:bg-danger/10"
+      role="menuitem"
+      onclick={() => {
+        const note = noteMenu?.note;
+        noteMenu = null;
+        if (note) {
+          removeTarget = note;
+          removeOpen = true;
+        }
+      }}
+    >
+      删除
+    </button>
+  </div>
+{/if}
 
 <style>
   /* 笔记预览的朴素排版（不引 tailwind typography，个人工具够用）。 */

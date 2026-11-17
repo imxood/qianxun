@@ -21,6 +21,10 @@ pub struct NoteMeta {
     /// 文件修改时间（毫秒时间戳）。
     pub updated: i64,
     pub size: u64,
+    /// 文件夹路径（frontmatter `folder:`，'' = 库根；B4 三端契约）。
+    pub folder: String,
+    /// 置顶（frontmatter `pinned: true`；B4 三端契约）。
+    pub pinned: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -83,12 +87,16 @@ pub fn notes_read(vault: String, path: String) -> Result<NoteContent> {
 /// 读（剥）/写（拼）两侧同一实现，杜绝「首存丢元数据」的契约裂缝；
 /// 已有的 created 字段原样保留（用户建笔记日期不因编辑而变）。
 ///
+/// B4：`folder`/`pinned` 可选——未传（None）保留磁盘现值，传入则覆盖
+/// （文件夹移动/置顶开关 = 改字段后正常 save+sync，默认不改既有行为）。
+///
 /// 乐观并发（R0 三方覆盖防护）：`expected_updated` 为调用方最后一次读到
 /// 的文件 mtime（毫秒，即 NoteMeta.updated）。传入且与磁盘当前 mtime 不符
 /// 时**拒绝覆盖**：提交内容写入冲突副本，返回磁盘现内容——这是唯一闸口，
 /// 因为 agent 的 note_write 工具绕过 IPC 直接写文件（bridge/assets/index.js），
 /// 前端持有的 mtime 一过期就会被这里拦住。传 None 保持旧行为（直接保存）。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn notes_save(
     vault: String,
     path: String,
@@ -96,9 +104,21 @@ pub fn notes_save(
     tags: Vec<String>,
     body: String,
     expected_updated: Option<i64>,
+    folder: Option<String>,
+    pinned: Option<bool>,
 ) -> Result<NoteSaveResult> {
     let file = note_path(&vault, &path)?;
     let root = vault_root(&vault)?;
+    let existing_text = std::fs::read_to_string(&file).unwrap_or_default();
+    let existing_fm = parse_frontmatter_full(&existing_text);
+    let eff_folder = match folder {
+        Some(text) => normalize_folder(&text),
+        None => existing_fm
+            .as_ref()
+            .map(|fm| fm.folder.clone())
+            .unwrap_or_default(),
+    };
+    let eff_pinned = pinned.unwrap_or_else(|| existing_fm.as_ref().is_some_and(|fm| fm.pinned));
     if let Some(expected) = expected_updated {
         let actual = file_mtime_ms(&file)?;
         if actual != expected {
@@ -110,7 +130,14 @@ pub fn notes_save(
             };
             // 冲突副本与正文同源：created 取磁盘现文件（created 语义不随编辑变）。
             let created = frontmatter_field(&text, "created");
-            let content = compose_frontmatter(&title, &tags, created.as_deref(), &body);
+            let content = compose_frontmatter_full(
+                &title,
+                &tags,
+                created.as_deref(),
+                &eff_folder,
+                eff_pinned,
+                &body,
+            );
             let backup = conflict_backup_path(&file);
             atomic::write(&backup, content.as_bytes())
                 .map_err(|cause| Error::Notes(format!("写冲突副本失败：{cause}")))?;
@@ -124,10 +151,15 @@ pub fn notes_save(
             });
         }
     }
-    let created = std::fs::read_to_string(&file)
-        .ok()
-        .and_then(|text| frontmatter_field(&text, "created"));
-    let content = compose_frontmatter(&title, &tags, created.as_deref(), &body);
+    let created = frontmatter_field(&existing_text, "created");
+    let content = compose_frontmatter_full(
+        &title,
+        &tags,
+        created.as_deref(),
+        &eff_folder,
+        eff_pinned,
+        &body,
+    );
     atomic::write(&file, content.as_bytes())
         .map_err(|cause| Error::Notes(format!("写笔记失败：{cause}")))?;
     let text = std::fs::read_to_string(&file)
@@ -161,16 +193,18 @@ fn conflict_backup_path(file: &Path) -> PathBuf {
 }
 
 /// 新建笔记：文件名 = 时间戳 slug（防重），带 frontmatter 模板。返回相对路径。
+/// B4：`folder` 可选——非空时写入 frontmatter（文件夹树新建子笔记用）。
 #[tauri::command]
-pub fn notes_create(vault: String, title: String) -> Result<NoteMeta> {
+pub fn notes_create(vault: String, title: String, folder: Option<String>) -> Result<NoteMeta> {
     let root = vault_root(&vault)?;
     let safe_title = sanitize_title(&title);
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let file = root.join(format!("{stamp}-{safe_title}.md"));
-    let content = format!(
-        "---\ntitle: {title}\ntags: []\ncreated: {}\n---\n\n",
-        chrono::Local::now().format("%Y-%m-%d")
-    );
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let folder = folder
+        .map(|text| normalize_folder(&text))
+        .unwrap_or_default();
+    let content = compose_frontmatter_full(&title, &[], Some(&date), &folder, false, "");
     atomic::write(&file, content.as_bytes())
         .map_err(|cause| Error::Notes(format!("建笔记失败：{cause}")))?;
     let text = std::fs::read_to_string(&file)
@@ -293,14 +327,18 @@ pub(crate) fn meta_from_file(file: &Path, root: &Path, text: &str) -> Result<Not
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|span| span.as_millis() as i64)
         .unwrap_or(0);
-    let (title, tags) = parse_frontmatter(text).unwrap_or_else(|| {
-        (
+    let parsed = parse_frontmatter_full(text);
+    let title = parsed
+        .as_ref()
+        .map(|fm| fm.title.clone())
+        .unwrap_or_else(|| {
             file.file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_else(|| relative.clone()),
-            Vec::new(),
-        )
-    });
+                .unwrap_or_else(|| relative.clone())
+        });
+    let tags = parsed.as_ref().map(|fm| fm.tags.clone()).unwrap_or_default();
+    let folder = parsed.as_ref().map(|fm| fm.folder.clone()).unwrap_or_default();
+    let pinned = parsed.as_ref().is_some_and(|fm| fm.pinned);
     Ok(NoteMeta {
         path: relative,
         title,
@@ -308,6 +346,8 @@ pub(crate) fn meta_from_file(file: &Path, root: &Path, text: &str) -> Result<Not
         excerpt: excerpt_of(strip_frontmatter(text)),
         updated,
         size: stat.len(),
+        folder,
+        pinned,
     })
 }
 
@@ -326,14 +366,31 @@ pub(crate) fn excerpt_of(body: &str) -> String {
     }
 }
 
+/// frontmatter 全量字段（B4：folder/pinned 三端契约）。
+pub(crate) struct Frontmatter {
+    pub title: String,
+    pub tags: Vec<String>,
+    pub folder: String,
+    pub pinned: bool,
+}
+
 /// 轻量 frontmatter 解析：`---` 开头块内的 `title:` 与 `tags: [a, b]`。
 /// pub(crate)：同步层（sync::remote）push 侧复用，从文件内容取 title/tags。
 pub(crate) fn parse_frontmatter(text: &str) -> Option<(String, Vec<String>)> {
+    let full = parse_frontmatter_full(text)?;
+    Some((full.title, full.tags))
+}
+
+/// 全量解析（title/tags/folder/pinned）：仅读 `---` 块内行，正文同名行不泄漏。
+/// folder 归一化（去空段/./..）；pinned 仅字面 `true`（忽略大小写）为真。
+pub(crate) fn parse_frontmatter_full(text: &str) -> Option<Frontmatter> {
     let rest = text.strip_prefix("---\n")?;
     let end = rest.find("\n---")?;
     let block = &rest[..end];
     let mut title = None;
     let mut tags = Vec::new();
+    let mut folder = String::new();
+    let mut pinned = false;
     for line in block.lines() {
         if let Some(value) = line.strip_prefix("title:") {
             title = Some(value.trim().trim_matches('"').trim_matches('\'').to_owned());
@@ -344,9 +401,29 @@ pub(crate) fn parse_frontmatter(text: &str) -> Option<(String, Vec<String>)> {
                 .map(|tag| tag.trim().trim_matches('"').trim_matches('\'').to_owned())
                 .filter(|tag| !tag.is_empty())
                 .collect();
+        } else if let Some(value) = line.strip_prefix("folder:") {
+            folder = normalize_folder(value.trim().trim_matches('"').trim_matches('\''));
+        } else if let Some(value) = line.strip_prefix("pinned:") {
+            pinned = value.trim().eq_ignore_ascii_case("true");
         }
     }
-    title.map(|text| (text, tags))
+    title.map(|text| Frontmatter {
+        title: text,
+        tags,
+        folder,
+        pinned,
+    })
+}
+
+/// 文件夹路径归一化：按 / 与 \ 分段，去空白/空段/./..，正斜杠连接。
+/// 与前端 lib/notes/tree.ts normalizeFolder 同语义（三端一致的 PC 侧）。
+pub(crate) fn normalize_folder(input: &str) -> String {
+    input
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// pub(crate)：同步层 push 侧复用，body 只发剥去 frontmatter 的 markdown 正文。
@@ -380,6 +457,19 @@ pub(crate) fn compose_frontmatter(
     created: Option<&str>,
     body: &str,
 ) -> String {
+    compose_frontmatter_full(title, tags, created, "", false, body)
+}
+
+/// 全量拼装（B4）：folder 非空才写 `folder:`，pinned 为真才写 `pinned: true`
+/// （保持 B0 文件形态：无文件夹/未置顶的笔记 frontmatter 不增行）。
+pub(crate) fn compose_frontmatter_full(
+    title: &str,
+    tags: &[String],
+    created: Option<&str>,
+    folder: &str,
+    pinned: bool,
+    body: &str,
+) -> String {
     let flat_title = title.replace(['\n', '\r'], " ");
     let safe_tags: Vec<String> = tags
         .iter()
@@ -396,6 +486,13 @@ pub(crate) fn compose_frontmatter(
     );
     if let Some(date) = created {
         front.push_str(&format!("created: {date}\n"));
+    }
+    let folder = normalize_folder(folder);
+    if !folder.is_empty() {
+        front.push_str(&format!("folder: {folder}\n"));
+    }
+    if pinned {
+        front.push_str("pinned: true\n");
     }
     front.push_str("---\n\n");
     front.push_str(body);
@@ -544,6 +641,8 @@ mod tests {
             vec!["编辑".into()],
             "用户提交的正文".into(),
             Some(0),
+            None,
+            None,
         )
         .expect("保存应返回而不报错");
         let NoteSaveResult::Conflict {
@@ -577,6 +676,8 @@ mod tests {
             vec![],
             "新正文".into(),
             Some(updated),
+            None,
+            None,
         )
         .expect("应保存成功");
         let NoteSaveResult::Saved { meta } = result else {
@@ -604,9 +705,134 @@ mod tests {
             vec![],
             "正文".into(),
             None,
+            None,
+            None,
         )
         .expect("应保存成功");
         assert!(matches!(result, NoteSaveResult::Saved { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B4 契约①：folder/pinned 拼装与解析互逆；空 folder/未置顶不增行。
+    #[test]
+    fn folder与pinned拼装解析互逆() {
+        let tags = vec!["rust".to_owned()];
+        let composed = compose_frontmatter_full(
+            "我的笔记",
+            &tags,
+            Some("2026-09-03"),
+            "工作/项目",
+            true,
+            "正文",
+        );
+        let fm = parse_frontmatter_full(&composed).expect("应解析");
+        assert_eq!(fm.title, "我的笔记");
+        assert_eq!(fm.tags, tags);
+        assert_eq!(fm.folder, "工作/项目");
+        assert!(fm.pinned);
+        assert_eq!(strip_frontmatter(&composed), "正文");
+        assert_eq!(
+            frontmatter_field(&composed, "created").as_deref(),
+            Some("2026-09-03")
+        );
+
+        // 空 folder + 未置顶 → 与 B0 形态一致（不增行）。
+        let plain = compose_frontmatter_full("T", &[], None, "", false, "b");
+        assert_eq!(plain, "---\ntitle: T\ntags: []\n---\n\nb");
+        let fm = parse_frontmatter_full(&plain).expect("应解析");
+        assert_eq!(fm.folder, "");
+        assert!(!fm.pinned);
+
+        // pinned 仅字面 true；folder 归一化丢弃 .. 与空段（不做父级回退，防越界）。
+        let text = "---\ntitle: X\nfolder: /a//b/../c\\\npinned: false\n---\n\nbody";
+        let fm = parse_frontmatter_full(text).expect("应解析");
+        assert_eq!(fm.folder, "a/b/c");
+        assert!(!fm.pinned);
+    }
+
+    #[test]
+    fn 文件夹路径归一化() {
+        assert_eq!(normalize_folder(" 工作 / 项目 "), "工作/项目");
+        assert_eq!(normalize_folder("a\\b\\c"), "a/b/c");
+        assert_eq!(normalize_folder("/a//b/.././c/"), "a/b/c");
+        assert_eq!(normalize_folder(""), "");
+        assert_eq!(normalize_folder("///"), "");
+    }
+
+    /// B4：save 未传 folder/pinned 保留磁盘现值；传入则覆盖（移动/置顶）。
+    #[test]
+    fn 保存保留或覆盖folder与pinned() {
+        let dir = std::env::temp_dir().join("qx-notes-folder-save-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建库目录");
+        let vault = dir.to_string_lossy().into_owned();
+        std::fs::write(
+            dir.join("a.md"),
+            "---\ntitle: A\ntags: []\nfolder: 工作/项目\npinned: true\n---\n\n旧正文",
+        )
+        .expect("写 A");
+
+        // 未传 → 保留。
+        let result = notes_save(
+            vault.clone(),
+            "a.md".into(),
+            "A".into(),
+            vec![],
+            "新正文".into(),
+            None,
+            None,
+            None,
+        )
+        .expect("应保存成功");
+        let NoteSaveResult::Saved { meta } = result else {
+            panic!("应正常保存");
+        };
+        assert_eq!(meta.folder, "工作/项目");
+        assert!(meta.pinned);
+
+        // 传入 → 覆盖（移动到另一文件夹 + 取消置顶）。
+        let result = notes_save(
+            vault,
+            "a.md".into(),
+            "A".into(),
+            vec![],
+            "再改".into(),
+            None,
+            Some("生活".into()),
+            Some(false),
+        )
+        .expect("应保存成功");
+        let NoteSaveResult::Saved { meta } = result else {
+            panic!("应正常保存");
+        };
+        assert_eq!(meta.folder, "生活");
+        assert!(!meta.pinned);
+        let text = std::fs::read_to_string(dir.join("a.md")).expect("读回");
+        assert!(text.contains("folder: 生活"));
+        assert!(!text.contains("pinned: true"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B4：create 带 folder 写入 frontmatter；不带保持 B0 形态。
+    #[test]
+    fn 新建笔记带文件夹() {
+        let dir = std::env::temp_dir().join("qx-notes-folder-create-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建库目录");
+        let vault = dir.to_string_lossy().into_owned();
+        let meta = notes_create(vault.clone(), "子笔记".into(), Some("工作/项目".into()))
+            .expect("应创建");
+        assert_eq!(meta.folder, "工作/项目");
+        assert!(!meta.pinned);
+        let text = std::fs::read_to_string(dir.join(&meta.path)).expect("读回");
+        assert!(text.contains("folder: 工作/项目"));
+
+        let meta = notes_create(vault, "根笔记".into(), None).expect("应创建");
+        assert_eq!(meta.folder, "");
+        let text = std::fs::read_to_string(dir.join(&meta.path)).expect("读回");
+        assert!(!text.contains("folder:"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,7 @@
 <script lang="ts">
   /**
-   * 回收站（B1 0.3）：列出 .trash 软删笔记，支持恢复 / 彻底删除（二次确认）/ 清空。
+   * 回收站（B1 0.3 / B4 契约④）：列出 .trash 软删笔记，支持恢复 / 彻底删除 / 清空。
+   * 彻底删除走 notes_hard_delete：远端真删（DELETE ?hard=1）+ 本地移除，重拉不带回。
    */
   import { call } from '../ipc';
   import type { NoteMeta } from '../ipc/contract';
@@ -65,7 +66,7 @@
   async function purge(item: NoteMeta): Promise<void> {
     busy = true;
     try {
-      await call('notes_purge', { vault, path: item.path });
+      await call('notes_hard_delete', { vault, path: item.path });
       await load();
     } catch (cause) {
       toast.show(cause instanceof Error ? cause.message : '删除失败', undefined, 5000, 'error');
@@ -77,7 +78,7 @@
     busy = true;
     try {
       for (const item of items) {
-        await call('notes_purge', { vault, path: item.path });
+        await call('notes_hard_delete', { vault, path: item.path });
       }
       toast.show('回收站已清空', undefined, 4000, 'success');
       await load();
@@ -155,7 +156,7 @@
   <ConfirmDialog
     open={confirmPurge !== null}
     title="彻底删除"
-    message="彻底删除「{confirmPurge?.title ?? ''}」？此操作不可恢复。"
+    message="彻底删除「{confirmPurge?.title ?? ''}」？本地与远端均不可恢复。"
     confirmLabel="彻底删除"
     danger
     onconfirm={() => {
@@ -169,7 +170,7 @@
   <ConfirmDialog
     open={confirmEmpty}
     title="清空回收站"
-    message="彻底删除全部 {items.length} 篇？此操作不可恢复。"
+    message="彻底删除全部 {items.length} 篇？本地与远端均不可恢复。"
     confirmLabel="清空"
     danger
     onconfirm={() => {

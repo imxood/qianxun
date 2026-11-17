@@ -72,6 +72,11 @@ export const IPC_COMMANDS = [
   'notes_purge',
   'notes_save_asset',
   'notes_read_asset',
+  'notes_upload_blob',
+  'notes_fetch_blob',
+  'notes_versions',
+  'notes_restore_version',
+  'notes_hard_delete',
   'intel_topics',
   'intel_topic_day',
   'intel_articles',
@@ -987,6 +992,10 @@ export interface NoteMeta {
   /** 文件修改时间（毫秒时间戳）。 */
   updated: number;
   size: number;
+  /** B4：文件夹路径（frontmatter folder，缺省空串=根）。 */
+  folder: string;
+  /** B4：置顶（frontmatter pinned: true）。 */
+  pinned: boolean;
 }
 
 export interface NoteContent {
@@ -1020,6 +1029,29 @@ export type NoteSaveResult =
 export interface NotesSettings {
   /** 库目录绝对路径；空串 = 尚未初始化。 */
   vaultDir: string;
+}
+
+/** B4：版本快照（服务端 note_versions；createdAt 为 Unix 秒）。 */
+export interface NoteVersion {
+  rev: number;
+  title: string;
+  tags: string[];
+  folder: string;
+  contentHash: string;
+  createdAt: number;
+  /** 仅单版详情携带（列表不带）；空正文/极端缺失为 null。 */
+  content?: string | null;
+}
+
+/** notes_versions rev 缺省 → 列表（rev 降序）。 */
+export interface NoteVersionList {
+  versions: NoteVersion[];
+}
+
+/** notes_restore_version 成功响应（恢复=新 rev，随后走 pull 收敛）。 */
+export interface NoteRestoreResult {
+  rev: number;
+  updatedAt: number;
 }
 
 // ---------------------------------------------------------------------------

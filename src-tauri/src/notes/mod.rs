@@ -5,3 +5,4 @@
 
 pub mod commands;
 pub mod library;
+pub mod remote_api;

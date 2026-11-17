@@ -44,7 +44,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
-use crate::notes::commands::{compose_frontmatter, parse_frontmatter, strip_frontmatter};
+use crate::notes::commands::{
+    compose_frontmatter_full, parse_frontmatter_full, strip_frontmatter,
+};
 
 /// 单文件内联上限（与服务端 SYNC_INLINE_MAX 同值：≤ 此值正文随 changes 行
 /// 内联；超过走 blob 通道）。
@@ -53,8 +55,8 @@ const MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
 /// 扫描周期（天然 debounce；inotify 精细 watcher 留待后续）。
 const SCAN_INTERVAL: Duration = Duration::from_secs(30);
-/// 单请求超时。
-const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+/// 单请求超时。pub(crate)：notes::remote_api 复用。
+pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 /// 远端删除的本地备份目录（vault 内，notes 清单自动跳过 `.` 开头目录）。
 const TRASH_DIR: &str = ".trash";
 /// 同步游标与指纹的持久化文件（vault 内隐藏文件，不进白名单）。
@@ -67,13 +69,14 @@ const MAX_DEPTH: usize = 8;
 // ---------------------------------------------------------------------------
 
 /// 一次同步的输入（纯数据，不依赖 tauri——测试直接构造）。
+/// 字段 pub(crate)：notes::remote_api（版本历史/硬删/图片 blob）复用同一配置派生。
 #[derive(Debug, Clone)]
 pub struct SyncConfig {
     /// `http(s)://host[:port]`（由 settings.server.url 翻译）。
-    api_base: String,
-    instance_token: String,
-    vault: PathBuf,
-    dsh_home: PathBuf,
+    pub(crate) api_base: String,
+    pub(crate) instance_token: String,
+    pub(crate) vault: PathBuf,
+    pub(crate) dsh_home: PathBuf,
 }
 
 impl SyncConfig {
@@ -114,19 +117,20 @@ impl SyncConfig {
 }
 
 /// 本地持久化的同步状态（vault/.qianxun-sync.json）。
+/// pub(crate)：notes::remote_api 读 revs/note_names 定位服务端 id、硬删后清理。
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
-struct SyncState {
+pub(crate) struct SyncState {
     /// 服务端 change_log 游标（增量拉取起点）。
-    cursor: u64,
+    pub(crate) cursor: u64,
     /// 已知服务端 rev（按同步 id）——PUT 的 baseRev。
-    revs: BTreeMap<String, u64>,
+    pub(crate) revs: BTreeMap<String, u64>,
     /// 上次同步确认的内容指纹 sha256（按同步 id）——dirty 判定基准。
-    fingerprints: BTreeMap<String, String>,
+    pub(crate) fingerprints: BTreeMap<String, String>,
     /// 服务端随机 id（无 .md 后缀，如 flutter 端笔记）→ 本地文件名（含 .md）。
     /// 同步 id 恒为服务端原始 id（revs/fingerprints/URL 都用它），映射只决定
     /// 落盘文件名；首次拉取生成、此后复用（幂等），title 碰撞追加序号消歧。
     #[serde(default)]
-    note_names: BTreeMap<String, String>,
+    pub(crate) note_names: BTreeMap<String, String>,
 }
 
 /// 一次同步的结果摘要（IPC 可见）。
@@ -455,6 +459,16 @@ struct RemoteChange {
     /// 用 Value 容错兼收，经 `remote_tags` 归一成 `Vec<String>`。
     #[serde(default)]
     tags: Option<serde_json::Value>,
+    /// B4 契约①：note 行文件夹路径（'' = 库根；缺省按 '' 容错旧服务端）。
+    #[serde(default)]
+    folder: Option<String>,
+    /// B4 契约①：note 行置顶标志（缺省 false）。
+    #[serde(default)]
+    pinned: Option<bool>,
+    /// B4 契约④：硬删墓碑标志（服务端合成最小墓碑 purged=true；正常行与
+    /// 软删墓碑恒 false/缺省）。true → 本地真删（含 .trash 备份），不可恢复。
+    #[serde(default)]
+    purged: bool,
     #[serde(default)]
     rev: u64,
 }
@@ -557,7 +571,10 @@ async fn pull(cfg: &SyncConfig, state: &mut SyncState, report: &mut SyncReport) 
             id.clone()
         };
         if change.deleted {
-            match apply_remote_deletion(cfg, &local_rel, kind) {
+            // B4 契约④：purged=true 是硬删墓碑（服务端真删行后合成）——
+            // 本地真删且移除 .trash 同名备份；软删（purged=false）语义不变。
+            let hard = kind == SyncKind::Note && change.purged;
+            match apply_remote_deletion(cfg, &local_rel, kind, hard) {
                 Ok(applied) => {
                     if applied {
                         report.pulled += 1;
@@ -589,10 +606,17 @@ async fn pull(cfg: &SyncConfig, state: &mut SyncState, report: &mut SyncReport) 
         let text = if kind == SyncKind::Kv {
             serde_json::from_str::<String>(&raw).unwrap_or(raw)
         } else {
-            // note：服务端 body 是纯 markdown 正文，title/tags 独立字段——
-            // compose 回 frontmatter 再落盘，与桌面本地 notes 存储格式一致。
+            // note：服务端 body 是纯 markdown 正文，title/tags/folder/pinned
+            // 独立字段——compose 回 frontmatter 再落盘（B4 契约①透传）。
             let stem = file_stem(Path::new(&local_rel));
-            note_pull_text(change.title.as_deref(), &change.tags(), &stem, &raw)
+            note_pull_text(
+                change.title.as_deref(),
+                &change.tags(),
+                change.folder.as_deref().unwrap_or_default(),
+                change.pinned.unwrap_or(false),
+                &stem,
+                &raw,
+            )
         };
         let known_fp = state.fingerprints.get(&id).cloned();
         match apply_remote_content(cfg, &local_rel, kind, &text, known_fp.as_deref()) {
@@ -612,6 +636,12 @@ async fn pull(cfg: &SyncConfig, state: &mut SyncState, report: &mut SyncReport) 
             }
             Err(_) => report.skipped += 1,
         }
+        // B4 契约②：正文 qx-blob 图片引用还原到 vault assets/（引用形式
+        // 不变，三端统一）。best-effort：缺 blob 不阻断笔记同步，预览侧按需拉。
+        // 用 compose 后的 text：正文原样保留，引用与 raw 一致。
+        if kind == SyncKind::Note {
+            restore_note_blobs(cfg, &text).await;
+        }
     }
     if body.cursor > state.cursor {
         state.cursor = body.cursor;
@@ -622,7 +652,7 @@ async fn pull(cfg: &SyncConfig, state: &mut SyncState, report: &mut SyncReport) 
 // ---- 推 ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SyncKind {
+pub(crate) enum SyncKind {
     Note,
     Kv,
 }
@@ -660,14 +690,16 @@ async fn push_one(
         // 取自文件 frontmatter（无则 title 回退文件名 stem、tags 空），body 只发
         // 剥去 YAML frontmatter 的 markdown 正文（三端契约：body 不含 frontmatter）。
         SyncKind::Note => {
-            let (title, tags, body) = note_push_fields(&entry.id, content);
+            let fields = note_push_fields(&entry.id, content);
             (
                 format!("{}/api/notes/{}", cfg.api_base, encode_segments(sync_id)),
                 serde_json::json!({
                     "baseRev": base,
-                    "title": title,
-                    "tags": tags,
-                    "body": body,
+                    "title": fields.title,
+                    "tags": fields.tags,
+                    "body": fields.body,
+                    "folder": fields.folder,
+                    "pinned": fields.pinned,
                 }),
             )
         }
@@ -787,26 +819,57 @@ fn apply_remote_content(
     Ok(ApplyOutcome::Applied)
 }
 
-/// 应用远端删除：clean 文件先备份进 vault `.trash/` 再删；
-/// 本地 dirty（有未同步修改）时保留本地（本地赢，不删）。
-fn apply_remote_deletion(cfg: &SyncConfig, local_rel: &str, kind: SyncKind) -> Result<bool> {
+/// 应用远端删除：软删（hard=false）clean 文件先备份进 vault `.trash/` 再删；
+/// 硬删（hard=true，B4 契约④ purged 墓碑）真删且移除 `.trash/` 同名备份，
+/// 不可恢复。本地 dirty 时软删保留本地（本地赢）；硬删是服务端终态，无条件删。
+fn apply_remote_deletion(
+    cfg: &SyncConfig,
+    local_rel: &str,
+    kind: SyncKind,
+    hard: bool,
+) -> Result<bool> {
     let path = resolve_local(cfg, local_rel, kind)?;
-    if !path.exists() {
-        return Ok(false);
+    let existed = path.exists();
+    if existed {
+        if hard {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            let trash = cfg.vault.join(TRASH_DIR);
+            std::fs::create_dir_all(&trash)
+                .map_err(|cause| Error::Sync(format!("建回收目录失败：{cause}")))?;
+            let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
+            let name = entry_name(&path);
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            std::fs::write(trash.join(format!("remote-{stamp}-{name}")), text)
+                .map_err(|cause| Error::Sync(format!("删除备份失败：{cause}")))?;
+            let _ = std::fs::remove_file(&path);
+        }
     }
-    let trash = cfg.vault.join(TRASH_DIR);
-    std::fs::create_dir_all(&trash)
-        .map_err(|cause| Error::Sync(format!("建回收目录失败：{cause}")))?;
-    let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".into());
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    std::fs::write(trash.join(format!("remote-{stamp}-{name}")), text)
-        .map_err(|cause| Error::Sync(format!("删除备份失败：{cause}")))?;
-    let _ = std::fs::remove_file(&path);
-    Ok(true)
+    // 硬删连 .trash 里的同名备份一起清（本地可能已先软删进回收站）。
+    if hard && kind == SyncKind::Note {
+        let trash = cfg.vault.join(TRASH_DIR);
+        if let Ok(entries) = std::fs::read_dir(&trash) {
+            let name = entry_name(&path);
+            for entry in entries.flatten() {
+                if trash_backup_matches(&entry_name(&entry.path()), &name) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    Ok(existed)
+}
+
+/// `.trash/` 备份名是否对应原文件 `name`：形态 `{14位时间戳}-{name}` 或
+/// `remote-{14位时间戳}-{name}`（notes_delete / 远端软删备份同源）。
+/// 精确匹配时间戳前缀，避免 `x-a.md` 误配 `-a.md` 后缀。
+fn trash_backup_matches(entry: &str, name: &str) -> bool {
+    let rest = entry.strip_prefix("remote-").unwrap_or(entry);
+    let bytes = rest.as_bytes();
+    bytes.len() > 15
+        && bytes[..14].iter().all(u8::is_ascii_digit)
+        && bytes[14] == b'-'
+        && &rest[15..] == name
 }
 
 // ---------------------------------------------------------------------------
@@ -909,16 +972,30 @@ fn walk(dir: &Path, depth: usize, visit: &mut dyn FnMut(&Path) -> bool) {
 // 工具
 // ---------------------------------------------------------------------------
 
-fn client() -> &'static reqwest::Client {
+pub(crate) fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(reqwest::Client::new)
 }
 
-// ---- blob 通道（>256KiB 正文，`/api/sync/blobs/{sha256}`）----
+// ---- blob 通道（>256KiB 正文与笔记图片，`/api/sync/blobs/{sha256}`）----
 
-/// 直传 blob：sha256 必须与内容一致（服务端校验），同哈希幂等。
-async fn upload_blob(cfg: &SyncConfig, sha: &str, bytes: &[u8]) -> Result<()> {
-    let url = format!("{}/api/sync/blobs/{sha}", cfg.api_base);
+/// 直传 blob（通用通道）：sha256 必须与内容一致（服务端校验），同哈希幂等。
+pub(crate) async fn upload_blob(cfg: &SyncConfig, sha: &str, bytes: &[u8]) -> Result<()> {
+    upload_blob_inner(cfg, sha, bytes, false).await
+}
+
+/// 图片直传（B4 契约②）：`?image=1` 启用服务端魔数门槛（png/jpeg/gif/webp，
+/// 拒 SVG/文本）。PC 侧先做同款魔数预检（notes::remote_api），双保险。
+pub(crate) async fn upload_blob_image(cfg: &SyncConfig, sha: &str, bytes: &[u8]) -> Result<()> {
+    upload_blob_inner(cfg, sha, bytes, true).await
+}
+
+async fn upload_blob_inner(cfg: &SyncConfig, sha: &str, bytes: &[u8], image: bool) -> Result<()> {
+    let url = format!(
+        "{}/api/sync/blobs/{sha}{}",
+        cfg.api_base,
+        if image { "?image=1" } else { "" }
+    );
     let resp = client()
         .put(&url)
         .bearer_auth(&cfg.instance_token)
@@ -933,8 +1010,8 @@ async fn upload_blob(cfg: &SyncConfig, sha: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// 取回 blob 并校验内容哈希（远端数据不可信）。
-async fn fetch_blob(cfg: &SyncConfig, sha: &str) -> Result<String> {
+/// 取回 blob 字节并校验内容哈希（远端数据不可信）。图片等非 UTF-8 内容用这个。
+pub(crate) async fn fetch_blob_bytes(cfg: &SyncConfig, sha: &str) -> Result<Vec<u8>> {
     let url = format!("{}/api/sync/blobs/{sha}", cfg.api_base);
     let resp = client()
         .get(&url)
@@ -959,10 +1036,97 @@ async fn fetch_blob(cfg: &SyncConfig, sha: &str) -> Result<String> {
             "blob 哈希不符：期望 {sha} 实得 {digest}"
         )));
     }
+    Ok(bytes.to_vec())
+}
+
+/// 取回 blob 文本（>256KiB 正文通道）：字节校验后按 UTF-8 容错解码。
+async fn fetch_blob(cfg: &SyncConfig, sha: &str) -> Result<String> {
+    let bytes = fetch_blob_bytes(cfg, sha).await?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn sha_hex(bytes: &[u8]) -> String {
+/// 正文里的 `qx-blob:<sha256>` 图片引用（B4 三端统一形式）：去重、保序、
+/// 小写归一（服务端 blob 键恒小写）；64 位 hex 边界校验，长串截断不误认。
+pub(crate) fn qx_blob_refs(body: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = body;
+    while let Some(pos) = rest.find("qx-blob:") {
+        let candidate = &rest[pos + "qx-blob:".len()..];
+        let sha: String = candidate.chars().take(64).collect();
+        let boundary_ok = candidate
+            .chars()
+            .nth(64)
+            .map(|c| !c.is_ascii_hexdigit())
+            .unwrap_or(true);
+        if sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit()) && boundary_ok {
+            let sha = sha.to_ascii_lowercase();
+            if !out.contains(&sha) {
+                out.push(sha);
+            }
+        }
+        rest = candidate;
+    }
+    out
+}
+
+/// 图片魔数 → 扩展名（与服务端 ?image=1 门槛同集合）；未知回退 bin。
+pub(crate) fn blob_image_ext(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else if bytes.starts_with(b"GIF8") {
+        "gif"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "bin"
+    }
+}
+
+/// blob 本地缓存落点：`assets/blob-<sha>.<ext>`（sha 定名 → 天然去重）。
+pub(crate) fn blob_asset_rel(sha: &str, bytes: &[u8]) -> String {
+    format!("assets/blob-{sha}.{}", blob_image_ext(bytes))
+}
+
+/// 查本地 blob 缓存（任一已知扩展名命中即返回）。
+pub(crate) fn find_blob_asset(vault: &Path, sha: &str) -> Option<PathBuf> {
+    for ext in ["png", "jpg", "gif", "webp", "bin"] {
+        let path = vault.join(format!("assets/blob-{sha}.{ext}"));
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// blob 落 vault assets/（已有缓存直接复用）；返回相对路径。
+pub(crate) fn store_blob_asset(vault: &Path, sha: &str, bytes: &[u8]) -> Result<PathBuf> {
+    if let Some(existing) = find_blob_asset(vault, sha) {
+        return Ok(existing);
+    }
+    let rel = blob_asset_rel(sha, bytes);
+    let path = vault.join(&rel);
+    ensure_parent(&path)?;
+    crate::atomic::write(&path, bytes)
+        .map_err(|cause| Error::Sync(format!("blob 缓存写入失败：{cause}")))?;
+    Ok(path)
+}
+
+/// pull 侧图片还原（B4 契约②）：正文引用的 blob 逐个落 assets/，引用形式
+/// 不变（⛔ 不改写为相对路径）。best-effort：单个失败跳过，不阻断同步。
+async fn restore_note_blobs(cfg: &SyncConfig, body: &str) {
+    for sha in qx_blob_refs(body) {
+        if find_blob_asset(&cfg.vault, &sha).is_some() {
+            continue;
+        }
+        if let Ok(bytes) = fetch_blob_bytes(cfg, &sha).await {
+            let _ = store_blob_asset(&cfg.vault, &sha, &bytes);
+        }
+    }
+}
+
+pub(crate) fn sha_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
@@ -998,7 +1162,7 @@ fn valid_rel_id(id: &str) -> bool {
 
 /// entry.id(本地文件名)→ 服务端同步 id:note 经 note_names 反查原 id
 /// (PC 原生笔记文件名即 id,映射到自身);kv 即键本身。
-fn sync_id_for(state: &SyncState, kind: SyncKind, id: &str) -> String {
+pub(crate) fn sync_id_for(state: &SyncState, kind: SyncKind, id: &str) -> String {
     if kind == SyncKind::Note {
         state
             .note_names
@@ -1128,36 +1292,71 @@ fn remote_tags(raw: Option<&serde_json::Value>) -> Vec<String> {
     }
 }
 
-/// push payload 的 note 三元组 (title, tags, body)：从文件内容解析 frontmatter
-/// 取 title/tags；title 缺失或空回退文件名 stem；body 只取剥去 YAML 的正文。
-fn note_push_fields(id: &str, content: &str) -> (String, Vec<String>, String) {
-    let (title, tags) = match parse_frontmatter(content) {
-        Some((t, tags)) if !t.trim().is_empty() => (t, tags),
-        Some((_, tags)) => (id_stem(id), tags),
-        None => (id_stem(id), Vec::new()),
-    };
-    let body = strip_frontmatter(content).to_owned();
-    (title, tags, body)
+/// push payload 的 note 字段（B4：+folder/pinned 透传）：从文件内容解析
+/// frontmatter 取 title/tags/folder/pinned；title 缺失或空回退文件名 stem；
+/// body 只取剥去 YAML 的正文。
+pub(crate) struct NotePushFields {
+    pub title: String,
+    pub tags: Vec<String>,
+    pub body: String,
+    pub folder: String,
+    pub pinned: bool,
 }
 
-/// pull 落盘文本：用服务端 title/tags compose frontmatter + 纯正文 body。
-/// title 空/缺省回退文件名 stem（与 note_filename 落盘名一致）。
-fn note_pull_text(title: Option<&str>, tags: &[String], fallback_stem: &str, body: &str) -> String {
+fn note_push_fields(id: &str, content: &str) -> NotePushFields {
+    let fm = parse_frontmatter_full(content);
+    let title = fm
+        .as_ref()
+        .map(|f| f.title.clone())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| id_stem(id));
+    NotePushFields {
+        title,
+        tags: fm.as_ref().map(|f| f.tags.clone()).unwrap_or_default(),
+        body: strip_frontmatter(content).to_owned(),
+        folder: fm.as_ref().map(|f| f.folder.clone()).unwrap_or_default(),
+        pinned: fm.as_ref().is_some_and(|f| f.pinned),
+    }
+}
+
+/// pull 落盘文本：用服务端 title/tags/folder/pinned compose frontmatter +
+/// 纯正文 body。title 空/缺省回退文件名 stem（与 note_filename 落盘名一致）。
+fn note_pull_text(
+    title: Option<&str>,
+    tags: &[String],
+    folder: &str,
+    pinned: bool,
+    fallback_stem: &str,
+    body: &str,
+) -> String {
     let effective = title
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .unwrap_or(fallback_stem);
-    compose_frontmatter(effective, tags, None, body)
+    compose_frontmatter_full(effective, tags, None, folder, pinned, body)
 }
 
 /// note 语义相等判定（拉取去抖）：忽略 frontmatter 排版与 created 等附加字段，
-/// 只比 (title, tags, 正文)。无 frontmatter 的本地文件 title 回退文件名 stem、
-/// tags 空、正文取整文——与 compose 出的远端文本按同口径归一后比较。
+/// 只比 (title, tags, folder, pinned, 正文)——B4 新字段参与语义（文件夹移动/
+/// 置顶是真实变更，不得被去抖吞掉）。无 frontmatter 的本地文件 title 回退
+/// 文件名 stem、tags 空、folder ''、pinned false、正文取整文。
 fn note_semantically_equal(path: &Path, local: &str, remote: &str) -> bool {
-    fn norm(text: &str, fallback_stem: &str) -> (String, Vec<String>, String) {
-        match parse_frontmatter(text) {
-            Some((title, tags)) => (title, tags, strip_frontmatter(text).to_owned()),
-            None => (fallback_stem.to_owned(), Vec::new(), text.to_owned()),
+    fn norm(text: &str, fallback_stem: &str) -> (String, Vec<String>, String, bool, String) {
+        match parse_frontmatter_full(text) {
+            Some(fm) => (
+                fm.title,
+                fm.tags,
+                fm.folder,
+                fm.pinned,
+                strip_frontmatter(text).to_owned(),
+            ),
+            None => (
+                fallback_stem.to_owned(),
+                Vec::new(),
+                String::new(),
+                false,
+                text.to_owned(),
+            ),
         }
     }
     let stem = file_stem(path);
@@ -1165,7 +1364,7 @@ fn note_semantically_equal(path: &Path, local: &str, remote: &str) -> bool {
 }
 
 /// 路径段百分号编码（URL path 未保留字符直通）。
-fn encode_segments(id: &str) -> String {
+pub(crate) fn encode_segments(id: &str) -> String {
     id.split('/')
         .map(encode_single_segment)
         .collect::<Vec<_>>()
@@ -1191,14 +1390,14 @@ fn state_path(cfg: &SyncConfig) -> PathBuf {
     cfg.vault.join(STATE_FILE)
 }
 
-fn load_state(cfg: &SyncConfig) -> SyncState {
+pub(crate) fn load_state(cfg: &SyncConfig) -> SyncState {
     std::fs::read_to_string(state_path(cfg))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
 
-fn save_state(cfg: &SyncConfig, state: &SyncState) -> Result<()> {
+pub(crate) fn save_state(cfg: &SyncConfig, state: &SyncState) -> Result<()> {
     let text = serde_json::to_string(state).map_err(|cause| Error::Sync(format!("{cause}")))?;
     crate::atomic::write(&state_path(cfg), text.as_bytes())
         .map_err(|cause| Error::Sync(format!("状态写入失败：{cause}")))
@@ -1211,6 +1410,9 @@ fn save_state(cfg: &SyncConfig, state: &SyncState) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notes::commands::{
+        compose_frontmatter, compose_frontmatter_full, parse_frontmatter, parse_frontmatter_full,
+    };
     use axum::body::Bytes;
     use axum::extract::{Path as AxPath, Query, State};
     use axum::http::StatusCode;
@@ -1259,6 +1461,11 @@ mod tests {
         title: String,
         /// note 行标签（服务端存 JSON 文本，changes 行以字符串形态下发）。
         tags: Vec<String>,
+        /// B4：note 行 folder/pinned（缺省 ''/false）。
+        folder: String,
+        pinned: bool,
+        /// B4：硬删墓碑标志（DELETE ?hard=1 合成最小墓碑 purged=true）。
+        purged: bool,
         rev: u64,
     }
 
@@ -1293,6 +1500,10 @@ mod tests {
                 // changes 行原样下发 JSON 字符串文本（非数组）。
                 note["tags"] =
                     serde_json::Value::String(serde_json::to_string(&entry.tags).unwrap());
+                // B4：folder/pinned/purged 恒带（软删与正常行 purged=false）。
+                note["folder"] = serde_json::json!(entry.folder);
+                note["pinned"] = serde_json::json!(entry.pinned);
+                note["purged"] = serde_json::json!(entry.purged);
                 note
             } else {
                 serde_json::json!({
@@ -1342,6 +1553,9 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default();
+        // B4：folder/pinned 透传（缺省 ''/false，对齐服务端列默认值）。
+        let folder = payload["folder"].as_str().unwrap_or_default().to_owned();
+        let pinned = payload["pinned"].as_bool().unwrap_or(false);
         mirror_blob(&mock, &body);
         let deleted = payload["deleted"].as_bool().unwrap_or(false);
         put_entry(
@@ -1355,6 +1569,8 @@ mod tests {
             deleted,
             &title,
             &tags,
+            &folder,
+            pinned,
             payload["baseRev"].as_u64(),
         )
         .await
@@ -1390,6 +1606,8 @@ mod tests {
             deleted,
             "",
             &[],
+            "",
+            false,
             payload["baseRev"].as_u64(),
         )
         .await
@@ -1407,6 +1625,8 @@ mod tests {
         deleted: bool,
         title: &str,
         tags: &[String],
+        folder: &str,
+        pinned: bool,
         base: Option<u64>,
     ) -> Response {
         let mut guard = table.lock().unwrap();
@@ -1445,9 +1665,59 @@ mod tests {
             key: key.to_owned(),
             title: title.to_owned(),
             tags: tags.to_vec(),
+            folder: folder.to_owned(),
+            pinned,
+            purged: false,
             rev,
         });
         (StatusCode::OK, Json(serde_json::json!({ "rev": rev }))).into_response()
+    }
+
+    /// B4：DELETE /api/notes/{id}?hard=1 → 真删 + purged 墓碑（rev=cur+1，
+    /// 最小行 title:''）；不带 hard 软删（保留 title 的墓碑）。未知 id → 404。
+    async fn delete_note(
+        State(mock): State<Shared>,
+        AxPath(id): AxPath<String>,
+        Query(query): Query<HashMap<String, String>>,
+    ) -> Response {
+        let hard = query.get("hard").map(|v| v == "1").unwrap_or(false);
+        let cur_rev = {
+            let mut guard = mock.notes.lock().unwrap();
+            let Some((_, rev)) = guard.get(&id).cloned() else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            guard.remove(&id);
+            rev
+        };
+        let prev = mock
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|entry| entry.kind == "note" && entry.id == id)
+            .cloned();
+        let (title, tags, folder, pinned) = if hard {
+            (String::new(), Vec::new(), String::new(), false)
+        } else {
+            match prev {
+                Some(entry) => (entry.title, entry.tags, entry.folder, entry.pinned),
+                None => (String::new(), Vec::new(), String::new(), false),
+            }
+        };
+        mock.log.lock().unwrap().push(LogEntry {
+            kind: "note",
+            id: id.clone(),
+            ns: String::new(),
+            key: id.clone(),
+            title,
+            tags,
+            folder,
+            pinned,
+            purged: hard,
+            rev: cur_rev + 1,
+        });
+        (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
     }
 
     /// blob 拉取：octet-stream，无此 blob 404（对齐服务端 sync_blob_get）。
@@ -1463,9 +1733,11 @@ mod tests {
     }
 
     /// blob 上传：校验 sha256 与内容一致、同哈希幂等（对齐服务端 sync_blob_put）。
+    /// B4：`?image=1` 启用图片魔数门槛（png/jpeg/gif/webp，拒 SVG/文本→400）。
     async fn blob_put(
         State(mock): State<Shared>,
         AxPath(sha): AxPath<String>,
+        Query(query): Query<HashMap<String, String>>,
         body: Bytes,
     ) -> Response {
         if sha_hex(&body) != sha {
@@ -1474,6 +1746,19 @@ mod tests {
                 Json(serde_json::json!({ "error": "hash mismatch" })),
             )
                 .into_response();
+        }
+        if query.get("image").map(|v| v == "1").unwrap_or(false) {
+            let ok = body.starts_with(&[0x89, b'P', b'N', b'G'])
+                || body.starts_with(&[0xFF, 0xD8, 0xFF])
+                || body.starts_with(b"GIF8")
+                || (body.len() >= 12 && &body[..4] == b"RIFF" && &body[8..12] == b"WEBP");
+            if !ok {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "not an image" })),
+                )
+                    .into_response();
+            }
         }
         mock.blobs
             .lock()
@@ -1494,7 +1779,9 @@ mod tests {
             .route("/api/sync/changes", get(changes))
             .route(
                 "/api/notes/{id}",
-                put(put_note).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+                put(put_note)
+                    .delete(delete_note)
+                    .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
             )
             .route(
                 "/api/kv/{ns}/{key}",
@@ -1555,6 +1842,19 @@ mod tests {
 
     /// 带 title + tags 的注入（验证三端 tags 契约：服务端字符串形态下发）。
     fn push_note_log_tagged(mock: &Mock, id: &str, rev: u64, title: &str, tags: &[String]) {
+        push_note_log_full(mock, id, rev, title, tags, "", false);
+    }
+
+    /// B4：带 folder/pinned 的注入（验证三端 folder/pinned 契约）。
+    fn push_note_log_full(
+        mock: &Mock,
+        id: &str,
+        rev: u64,
+        title: &str,
+        tags: &[String],
+        folder: &str,
+        pinned: bool,
+    ) {
         mock.log.lock().unwrap().push(LogEntry {
             kind: "note",
             id: id.to_owned(),
@@ -1562,6 +1862,9 @@ mod tests {
             key: id.to_owned(),
             title: title.to_owned(),
             tags: tags.to_vec(),
+            folder: folder.to_owned(),
+            pinned,
+            purged: false,
             rev,
         });
     }
@@ -1579,6 +1882,9 @@ mod tests {
             key: key.to_owned(),
             title: String::new(),
             tags: Vec::new(),
+            folder: String::new(),
+            pinned: false,
+            purged: false,
             rev,
         });
     }
@@ -2122,32 +2428,34 @@ mod tests {
     fn push_fields_解析frontmatter且body无yaml() {
         let content =
             "---\ntitle: 我的笔记\ntags: [rust, 工具]\ncreated: 2026-09-03\n---\n\n# 标题\n\n正文段落\n";
-        let (title, tags, body) = note_push_fields("我的笔记.md", content);
-        assert_eq!(title, "我的笔记");
-        assert_eq!(tags, vec!["rust".to_owned(), "工具".to_owned()]);
-        assert_eq!(body, "# 标题\n\n正文段落\n", "body 应为纯 markdown 正文");
-        assert!(!body.contains("---"), "body 不得含 frontmatter 分隔符");
-        assert!(!body.contains("title:"), "body 不得含 YAML title 行");
-        assert!(!body.contains("tags:"), "body 不得含 YAML tags 行");
+        let fields = note_push_fields("我的笔记.md", content);
+        assert_eq!(fields.title, "我的笔记");
+        assert_eq!(fields.tags, vec!["rust".to_owned(), "工具".to_owned()]);
+        assert_eq!(fields.body, "# 标题\n\n正文段落\n", "body 应为纯 markdown 正文");
+        assert!(!fields.body.contains("---"), "body 不得含 frontmatter 分隔符");
+        assert!(!fields.body.contains("title:"), "body 不得含 YAML title 行");
+        assert!(!fields.body.contains("tags:"), "body 不得含 YAML tags 行");
+        assert_eq!(fields.folder, "", "无 folder 字段缺省空串");
+        assert!(!fields.pinned, "无 pinned 字段缺省 false");
     }
 
     /// 无 frontmatter 文件兜底：title 回退文件名 stem（去路径与 .md），tags 空。
     #[test]
     fn push_fields_无frontmatter回退stem() {
-        let (title, tags, body) = note_push_fields("目录/我的笔记.md", "纯正文没有frontmatter\n");
-        assert_eq!(title, "我的笔记");
-        assert!(tags.is_empty());
-        assert_eq!(body, "纯正文没有frontmatter\n");
+        let fields = note_push_fields("目录/我的笔记.md", "纯正文没有frontmatter\n");
+        assert_eq!(fields.title, "我的笔记");
+        assert!(fields.tags.is_empty());
+        assert_eq!(fields.body, "纯正文没有frontmatter\n");
     }
 
     /// frontmatter 存在但 title 空：title 回退 stem，tags 仍保留。
     #[test]
     fn push_fields_空title回退stem保留tags() {
         let content = "---\ntitle: \ntags: [仅标签]\n---\n\nbody\n";
-        let (title, tags, body) = note_push_fields("路径/笔记.md", content);
-        assert_eq!(title, "笔记");
-        assert_eq!(tags, vec!["仅标签".to_owned()]);
-        assert_eq!(body, "body\n");
+        let fields = note_push_fields("路径/笔记.md", content);
+        assert_eq!(fields.title, "笔记");
+        assert_eq!(fields.tags, vec!["仅标签".to_owned()]);
+        assert_eq!(fields.body, "body\n");
     }
 
     /// 服务端 tags 两形态容错：数组直取；JSON 字符串解析；非法/缺省→空。
@@ -2172,8 +2480,15 @@ mod tests {
     fn pull_compose_roundtrip语义一致() {
         let tags = vec!["a".to_owned(), "b".to_owned()];
         let original = compose_frontmatter("往返笔记", &tags, Some("2026-01-01"), "正文\n");
-        let (title, ptags, body) = note_push_fields("往返笔记.md", &original);
-        let pulled = note_pull_text(Some(&title), &ptags, "往返笔记", &body);
+        let fields = note_push_fields("往返笔记.md", &original);
+        let pulled = note_pull_text(
+            Some(&fields.title),
+            &fields.tags,
+            "",
+            false,
+            "往返笔记",
+            &fields.body,
+        );
         let (rt, rtags) = parse_frontmatter(&pulled).expect("compose 应可解析");
         assert_eq!(rt, "往返笔记");
         assert_eq!(rtags, tags);
@@ -2189,11 +2504,11 @@ mod tests {
     #[test]
     fn pull_text_title空回退stem() {
         for t in [None, Some(""), Some("   ")] {
-            let text = note_pull_text(t, &[], "兜底", "b");
+            let text = note_pull_text(t, &[], "", false, "兜底", "b");
             let (title, _) = parse_frontmatter(&text).unwrap();
             assert_eq!(title, "兜底", "title={t:?} 应回退 stem");
         }
-        let text = note_pull_text(Some("真标题"), &[], "兜底", "b");
+        let text = note_pull_text(Some("真标题"), &[], "", false, "兜底", "b");
         assert_eq!(parse_frontmatter(&text).unwrap().0, "真标题");
     }
 
@@ -2203,13 +2518,13 @@ mod tests {
     fn 语义去抖_忽略created与排版() {
         let tags = vec!["生活".to_owned()];
         let local = compose_frontmatter("日记", &tags, Some("2026-11-16"), "今天天气好\n");
-        let remote = note_pull_text(Some("日记"), &tags, "日记", "今天天气好\n");
+        let remote = note_pull_text(Some("日记"), &tags, "", false, "日记", "今天天气好\n");
         assert!(note_semantically_equal(Path::new("日记.md"), &local, &remote));
-        let remote_diff = note_pull_text(Some("日记"), &tags, "日记", "别的正文\n");
+        let remote_diff = note_pull_text(Some("日记"), &tags, "", false, "日记", "别的正文\n");
         assert!(!note_semantically_equal(Path::new("日记.md"), &local, &remote_diff));
         // 本地无 frontmatter（旧文件）：title 回退 stem、tags 空、正文整文。
         let plain = "今天天气好\n";
-        let remote_plain = note_pull_text(Some("日记"), &[], "日记", "今天天气好\n");
+        let remote_plain = note_pull_text(Some("日记"), &[], "", false, "日记", "今天天气好\n");
         assert!(note_semantically_equal(Path::new("日记.md"), plain, &remote_plain));
     }
 
@@ -2294,6 +2609,249 @@ mod tests {
             std::fs::read_to_string(vault.join("日记.md")).unwrap(),
             original,
             "本地 created 字段必须原样保留，不被 compose 覆盖"
+        );
+
+        let _ = std::fs::remove_dir_all(&vault);
+        let _ = std::fs::remove_dir_all(&dsh);
+    }
+
+    // -----------------------------------------------------------------------
+    // B4：folder/pinned 透传、qx-blob 图片、硬删墓碑
+    // -----------------------------------------------------------------------
+
+    /// 契约①：folder/pinned push 透传 + pull compose 落盘 + 移动跨端收敛。
+    #[tokio::test]
+    async fn folder_pinned跨端往返与移动收敛() {
+        let (base, mock) = spawn_mock().await;
+        let (vault_a, dsh_a) = temp_roots("folder-rt-a");
+        let (vault_b, dsh_b) = temp_roots("folder-rt-b");
+        let tags = vec!["旅行".to_owned()];
+        let local = compose_frontmatter_full(
+            "旅行计划",
+            &tags,
+            Some("2026-11-16"),
+            "生活/旅行",
+            true,
+            "正文内容\n",
+        );
+        std::fs::write(vault_a.join("旅行计划.md"), &local).unwrap();
+
+        let cfg_a = test_cfg(&base, &vault_a, &dsh_a);
+        let report_a = run_inner(&cfg_a).await.expect("A 推送");
+        assert_eq!(report_a.pushed, 1);
+        {
+            let log = mock.log.lock().unwrap();
+            let entry = log
+                .iter()
+                .find(|e| e.kind == "note" && e.id == "旅行计划.md")
+                .expect("push 应记 note log");
+            assert_eq!(entry.folder, "生活/旅行", "push folder 透传");
+            assert!(entry.pinned, "push pinned 透传");
+        }
+
+        let cfg_b = test_cfg(&base, &vault_b, &dsh_b);
+        let report_b = run_inner(&cfg_b).await.expect("B 拉取");
+        assert_eq!(report_b.pulled, 1);
+        let landed = std::fs::read_to_string(vault_b.join("旅行计划.md")).unwrap();
+        let fm = parse_frontmatter_full(&landed).expect("落盘应含 frontmatter");
+        assert_eq!(fm.folder, "生活/旅行", "pull compose 回 folder");
+        assert!(fm.pinned, "pull compose 回 pinned");
+        assert_eq!(strip_frontmatter(&landed), "正文内容\n");
+
+        // B 稳定轮零动作（语义去抖含新字段，compose 与本地语义一致）。
+        let report_b2 = run_inner(&cfg_b).await.expect("B 稳定轮");
+        assert_eq!((report_b2.pulled, report_b2.pushed), (0, 0));
+
+        // B 移动文件夹 → 推送 → A 拉取收敛（移动是真实变更，不得被去抖吞掉）。
+        let moved =
+            compose_frontmatter_full("旅行计划", &tags, None, "归档", true, "正文内容\n");
+        std::fs::write(vault_b.join("旅行计划.md"), &moved).unwrap();
+        let report_b3 = run_inner(&cfg_b).await.expect("B 移动推送");
+        assert_eq!(report_b3.pushed, 1);
+        let report_a2 = run_inner(&cfg_a).await.expect("A 拉取移动");
+        assert_eq!(report_a2.pulled, 1);
+        let landed_a = std::fs::read_to_string(vault_a.join("旅行计划.md")).unwrap();
+        assert_eq!(parse_frontmatter_full(&landed_a).unwrap().folder, "归档");
+
+        let _ = std::fs::remove_dir_all(&vault_a);
+        let _ = std::fs::remove_dir_all(&dsh_a);
+        let _ = std::fs::remove_dir_all(&vault_b);
+        let _ = std::fs::remove_dir_all(&dsh_b);
+    }
+
+    /// 契约①：语义去抖五元组——folder/pinned 参与比较，仅 created 差异仍相等。
+    #[test]
+    fn 语义去抖_folder与pinned参与() {
+        let tags = vec!["t".to_owned()];
+        let local =
+            compose_frontmatter_full("n", &tags, Some("2026-11-16"), "工作", true, "body\n");
+        let same = note_pull_text(Some("n"), &tags, "工作", true, "n", "body\n");
+        assert!(note_semantically_equal(Path::new("n.md"), &local, &same));
+        let moved = note_pull_text(Some("n"), &tags, "归档", true, "n", "body\n");
+        assert!(
+            !note_semantically_equal(Path::new("n.md"), &local, &moved),
+            "folder 变化是真实变更"
+        );
+        let unpinned = note_pull_text(Some("n"), &tags, "工作", false, "n", "body\n");
+        assert!(
+            !note_semantically_equal(Path::new("n.md"), &local, &unpinned),
+            "pinned 变化是真实变更"
+        );
+    }
+
+    /// 契约②：qx-blob 引用提取——去重保序、大小写归一、64hex 边界校验。
+    #[test]
+    fn qx_blob_refs_去重与边界() {
+        let sha = "a".repeat(64);
+        let sha2 = "b".repeat(64);
+        let body = format!("![x](qx-blob:{sha}) 文本 qx-blob:{sha2} 再来 qx-blob:{sha}");
+        assert_eq!(qx_blob_refs(&body), vec![sha.clone(), sha2.clone()]);
+        // 大写归一为小写。
+        let upper = "B".repeat(64);
+        assert_eq!(qx_blob_refs(&format!("qx-blob:{upper}")), vec![sha2]);
+        // 第 65 字符仍是 hex → 不是合法 sha 引用。
+        let long = "c".repeat(65);
+        assert!(qx_blob_refs(&format!("qx-blob:{long}")).is_empty());
+        // 非 hex / 长度不足 → 跳过。
+        assert!(qx_blob_refs("qx-blob:zzz").is_empty());
+        assert!(qx_blob_refs("qx-blob:abc").is_empty());
+        assert!(qx_blob_refs("没有引用").is_empty());
+    }
+
+    /// 契约②：pull 侧远端 blob 还原到 vault assets/，正文引用形式不变。
+    #[tokio::test]
+    async fn pull笔记blob还原到assets() {
+        let (base, mock) = spawn_mock().await;
+        let (vault, dsh) = temp_roots("blob-restore");
+        let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let sha = sha_hex(&png);
+        mock.blobs.lock().unwrap().insert(sha.clone(), png.clone());
+        let body = format!("图片 ![img](qx-blob:{sha}) 结束\n");
+        mock.notes
+            .lock()
+            .unwrap()
+            .insert("pic.md".to_owned(), (body, 1));
+        push_note_log_full(&mock, "pic.md", 1, "pic", &[], "", false);
+
+        let cfg = test_cfg(&base, &vault, &dsh);
+        let report = run_inner(&cfg).await.expect("拉取");
+        assert_eq!(report.pulled, 1);
+        let landed = std::fs::read_to_string(vault.join("pic.md")).unwrap();
+        assert!(
+            landed.contains(&format!("qx-blob:{sha}")),
+            "引用形式必须保持 qx-blob 不变"
+        );
+        let asset = vault.join(format!("assets/blob-{sha}.png"));
+        assert!(asset.exists(), "blob 应还原到 assets/");
+        assert_eq!(std::fs::read(&asset).unwrap(), png);
+
+        // 第二轮：缓存命中不重拉，零动作。
+        let report2 = run_inner(&cfg).await.expect("稳定轮");
+        assert_eq!((report2.pulled, report2.pushed), (0, 0));
+
+        let _ = std::fs::remove_dir_all(&vault);
+        let _ = std::fs::remove_dir_all(&dsh);
+    }
+
+    /// 契约④：purged=true 硬删墓碑→本地真删 + .trash 同名备份清除、重拉不带回；
+    /// purged=false 软删墓碑→备份语义不变。
+    #[tokio::test]
+    async fn 硬删墓碑真删_软删保留备份() {
+        let (base, _mock) = spawn_mock().await;
+        let (vault, dsh) = temp_roots("hard-soft-del");
+        std::fs::write(vault.join("gone.md"), compose_frontmatter("gone", &[], None, "a\n"))
+            .unwrap();
+        std::fs::write(vault.join("soft.md"), compose_frontmatter("soft", &[], None, "b\n"))
+            .unwrap();
+        let cfg = test_cfg(&base, &vault, &dsh);
+        run_inner(&cfg).await.expect("首推");
+        // 预置 .trash 同名软删备份（硬删应连带清除）。
+        let trash = vault.join(".trash");
+        std::fs::create_dir_all(&trash).unwrap();
+        std::fs::write(trash.join("remote-20260101000000-gone.md"), "旧备份").unwrap();
+
+        let hard = client()
+            .delete(format!("{base}/api/notes/gone.md?hard=1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hard.status().as_u16(), 200);
+        let soft = client()
+            .delete(format!("{base}/api/notes/soft.md"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(soft.status().as_u16(), 200);
+
+        let report = run_inner(&cfg).await.expect("拉墓碑");
+        assert_eq!(report.pulled, 2);
+        assert!(!vault.join("gone.md").exists(), "硬删应真删");
+        assert!(
+            !trash.join("remote-20260101000000-gone.md").exists(),
+            "硬删应清 .trash 同名备份"
+        );
+        assert!(!vault.join("soft.md").exists());
+        let backups: Vec<String> = std::fs::read_dir(&trash)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with("-soft.md"))
+            .collect();
+        assert_eq!(backups.len(), 1, "软删应保留 .trash 备份");
+
+        // 重拉不带回硬删笔记。
+        let report2 = run_inner(&cfg).await.expect("稳定轮");
+        assert_eq!(report2.pulled, 0);
+        assert!(!vault.join("gone.md").exists());
+
+        let _ = std::fs::remove_dir_all(&vault);
+        let _ = std::fs::remove_dir_all(&dsh);
+    }
+
+    /// 契约②：图片上传走 ?image=1 魔数门槛（png 过、SVG 拒）；通用通道不受影响。
+    #[tokio::test]
+    async fn upload_blob_image魔数门槛() {
+        let (base, _mock) = spawn_mock().await;
+        let (vault, dsh) = temp_roots("blob-image");
+        let cfg = test_cfg(&base, &vault, &dsh);
+        let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9];
+        let sha = sha_hex(&png);
+        upload_blob_image(&cfg, &sha, &png).await.expect("png 应通过");
+        assert_eq!(fetch_blob_bytes(&cfg, &sha).await.unwrap(), png);
+        upload_blob_image(&cfg, &sha, &png).await.expect("同哈希幂等");
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg'></svg>";
+        let bad_sha = sha_hex(svg);
+        assert!(
+            upload_blob_image(&cfg, &bad_sha, svg).await.is_err(),
+            "SVG 应被魔数门槛拒绝"
+        );
+        upload_blob(&cfg, &bad_sha, svg)
+            .await
+            .expect("通用通道（无 image 旗标）应接受文本");
+
+        let _ = std::fs::remove_dir_all(&vault);
+        let _ = std::fs::remove_dir_all(&dsh);
+    }
+
+    /// 契约④（b4-server 补充）：硬删后历史软删条目也会合成 purged=true，
+    /// 全量重拉可能收到重复 purged 墓碑——硬删必须幂等：文件缺失 Ok(false)
+    /// 不报错；.trash 同名备份首轮即清。
+    #[test]
+    fn 硬删幂等_重复purged墓碑() {
+        let (vault, dsh) = temp_roots("hard-idempotent");
+        let cfg = test_cfg("http://127.0.0.1:0", &vault, &dsh);
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(vault.join("gone.md"), "x").unwrap();
+        let trash = vault.join(TRASH_DIR);
+        std::fs::create_dir_all(&trash).unwrap();
+        std::fs::write(trash.join("remote-20260101000000-gone.md"), "x").unwrap();
+
+        assert!(apply_remote_deletion(&cfg, "gone.md", SyncKind::Note, true).unwrap());
+        // 第二条墓碑（历史软删条目合成 purged）：文件已缺失，不得报错。
+        assert!(!apply_remote_deletion(&cfg, "gone.md", SyncKind::Note, true).unwrap());
+        assert!(
+            !trash.join("remote-20260101000000-gone.md").exists(),
+            "硬删应清 .trash 同名备份"
         );
 
         let _ = std::fs::remove_dir_all(&vault);

@@ -167,7 +167,7 @@ fn trash_list_inner(vault: &str) -> Result<Vec<NoteMeta>> {
 }
 
 /// 回收站路径校验：必须位于 `.trash/` 内，再走通用越界防护。
-fn trash_path(vault: &str, path: &str) -> Result<PathBuf> {
+pub(crate) fn trash_path(vault: &str, path: &str) -> Result<PathBuf> {
     let norm = path.replace('\\', "/");
     if !norm.starts_with(".trash/") {
         return Err(Error::Notes(format!("非法回收站路径：{path}")));
