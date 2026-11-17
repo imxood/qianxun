@@ -1838,7 +1838,7 @@ async fn 同步前缀未匹配路径直接404不代理() {
     // 同样不会代理到 PC，行为正确）。合法路由不被守卫误伤——无鉴权时是
     // 401（鉴权层拒绝）而非 404。
     let not_404 = [
-        "GET /api/notes/whatever", // notes 无 GET 路由 → 405
+        "GET /api/notes/whatever", // B4 已注册 GET 路由，无鉴权 → 401
         "GET /api/kv/a/b",         // kv 无 GET 路由 → 405
         "GET /api/sync/changes",   // 注册路由，无鉴权 → 401
         "PUT /api/notes/n1",       // 注册路由，无鉴权 → 401
@@ -2393,6 +2393,8 @@ async fn 同步增量tags统一下发数组() {
             0,
             "旧笔记",
             "\"[\\\"旧标签\\\"]\"",
+            "",
+            false,
             b"legacy",
             false,
             None,
@@ -2445,6 +2447,710 @@ async fn 同步增量tags统一下发数组() {
     for note in list["notes"].as_array().expect("数组") {
         assert!(note["tags"].is_array(), "console 列表 tags 也是数组");
     }
+}
+
+// ---- B4：文件夹/置顶/版本快照/硬删/设备面 blob（docs/34 §1.3 完整笔记）----
+
+/// 设备面 JSON 请求帮手（Json 提取器要 content-type，公共 request() 不带）。
+async fn device_json(
+    client: &HttpClient,
+    edge: &Edge,
+    method: &str,
+    path: &str,
+    token: &str,
+    payload: Option<serde_json::Value>,
+) -> (StatusCode, Bytes) {
+    let builder = Request::builder()
+        .method(method)
+        .uri(format!("http://{}{path}", edge.addr))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::COOKIE, format!("qx_token={token}"));
+    let body = payload
+        .map(|v| axum::body::Body::from(v.to_string()))
+        .unwrap_or_default();
+    let response = client
+        .request(builder.body(body).expect("请求合法"))
+        .await
+        .expect("请求成功");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("读体")
+        .to_bytes();
+    (status, bytes)
+}
+
+/// 设备面笔记列表/单篇：folder 前缀过滤（含子文件夹）、pinned 优先排序、
+/// folder/pinned 字段透传；console 列表同口径；文件夹移动=改 folder 正常 PUT。
+#[tokio::test]
+async fn 设备面笔记列表过滤排序与字段透传() {
+    let edge = start_edge().await;
+    let client = http_client();
+    let token = edge.db.import_device("测试设备", None).expect("预置设备");
+
+    for (id, folder, pinned, mtime) in [
+        ("n-a", "工作/项目", true, 1000_i64),
+        ("n-b", "工作", false, 2000),
+        ("n-c", "", true, 500),
+    ] {
+        let (status, _) = device_json(
+            &client,
+            &edge,
+            "PUT",
+            &format!("/api/notes/{id}"),
+            &token,
+            Some(serde_json::json!({
+                "baseRev": 0, "title": id, "tags": ["工作"],
+                "folder": folder, "pinned": pinned, "body": "v1", "mtimeMs": mtime
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{id} 创建");
+    }
+
+    // 全量列表：pinned 优先（n-a mtime1000 > n-c mtime500），再 mtime 降序。
+    let (status, body) = device_json(&client, &edge, "GET", "/api/notes", &token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: serde_json::Value = serde_json::from_slice(&body).expect("列表响应");
+    let ids: Vec<&str> = page["notes"]
+        .as_array()
+        .expect("notes 数组")
+        .iter()
+        .map(|n| n["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, ["n-a", "n-c", "n-b"], "pinned desc, mtime desc");
+    let folders = page["folders"].as_array().expect("folders 数组");
+    assert!(folders.iter().any(|f| f == "工作"));
+    assert!(folders.iter().any(|f| f == "工作/项目"));
+    let first = &page["notes"][0];
+    assert_eq!(first["folder"], "工作/项目");
+    assert_eq!(first["pinned"], true);
+
+    // folder 前缀过滤含子文件夹；尾斜杠归一。
+    let (_, body) =
+        device_json(&client, &edge, "GET", "/api/notes?folder=工作/", &token, None).await;
+    let page: serde_json::Value = serde_json::from_slice(&body).expect("过滤响应");
+    let ids: Vec<&str> = page["notes"]
+        .as_array()
+        .expect("数组")
+        .iter()
+        .map(|n| n["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, ["n-a", "n-b"], "工作 前缀含 工作/项目");
+
+    // 单篇全文：folder/pinned/content 齐备；未知 id 404。
+    let (status, body) = device_json(&client, &edge, "GET", "/api/notes/n-a", &token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let note: serde_json::Value = serde_json::from_slice(&body).expect("单篇");
+    assert_eq!(note["folder"], "工作/项目");
+    assert_eq!(note["pinned"], true);
+    assert_eq!(note["content"], "v1");
+    let (status, _) = device_json(&client, &edge, "GET", "/api/notes/nope", &token, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 增量下发带 folder/pinned/purged（契约1）。
+    let (status, _, body) = request(
+        &client,
+        &edge,
+        "GET",
+        "/api/sync/changes?cursor=0",
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let page: serde_json::Value = serde_json::from_slice(&body).expect("增量响应");
+    let change = page["changes"]
+        .as_array()
+        .expect("数组")
+        .iter()
+        .find(|c| c["id"] == "n-a")
+        .expect("n-a 条目");
+    assert_eq!(change["folder"], "工作/项目");
+    assert_eq!(change["pinned"], true);
+    assert_eq!(change["purged"], false);
+
+    // console 列表同口径；文件夹移动=改 folder 字段正常 PUT（契约7，无专用端点）。
+    let session = console_session(&client, &edge).await;
+    let (status, _, body) = request_with_session(
+        &client,
+        &edge,
+        "GET",
+        "/console/api/notes?folder=工作/项目",
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let page: serde_json::Value = serde_json::from_slice(&body).expect("console 列表");
+    assert_eq!(page["notes"].as_array().expect("数组").len(), 1);
+    assert_eq!(page["notes"][0]["folder"], "工作/项目");
+    assert_eq!(page["notes"][0]["pinned"], true);
+    assert!(page["folders"].as_array().expect("folders").len() >= 2);
+
+    let (status, _, body) = request_with_session(
+        &client,
+        &edge,
+        "PUT",
+        "/console/api/notes/n-b",
+        &session,
+        Some(
+            serde_json::json!({
+                "title": "n-b", "tags": ["工作"], "folder": "工作/归档",
+                "pinned": false, "body": "v1", "expectedRevision": 1
+            })
+            .to_string()
+            .into_bytes(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "移动=正常 PUT：{}", String::from_utf8_lossy(&body));
+    let moved: serde_json::Value = serde_json::from_slice(&body).expect("put 响应");
+    assert_eq!(moved["rev"], 2);
+    let (_, _, body) = request_with_session(
+        &client,
+        &edge,
+        "GET",
+        "/console/api/notes?folder=工作",
+        &session,
+        None,
+    )
+    .await;
+    let page: serde_json::Value = serde_json::from_slice(&body).expect("过滤响应");
+    assert_eq!(page["notes"].as_array().expect("数组").len(), 2, "子文件夹仍在前缀内");
+}
+
+/// 版本快照双面：列表 rev 降序无正文、单版全文对照、restore=新一次 put（rev+1）、
+/// baseRev/expectedRevision CAS 409 语义各面同既有 note_put、墓碑可经版本恢复。
+#[tokio::test]
+async fn 版本快照与恢复cas双面() {
+    let edge = start_edge().await;
+    let client = http_client();
+    let token = edge.db.import_device("测试设备", None).expect("预置设备");
+
+    for (rev, title, folder, body) in [
+        (0, "v1", "工作", "first"),
+        (1, "v2", "工作/子", "second"),
+        (2, "v3", "工作/子", "third"),
+    ] {
+        let (status, _) = device_json(
+            &client,
+            &edge,
+            "PUT",
+            "/api/notes/n-v",
+            &token,
+            Some(serde_json::json!({
+                "baseRev": rev, "title": title, "tags": ["甲"],
+                "folder": folder, "pinned": true, "body": body
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    // 设备面版本列表：rev 降序、无 content/pinned 字段、createdAt 为秒级数字。
+    let (status, body) =
+        device_json(&client, &edge, "GET", "/api/notes/n-v/versions", &token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: serde_json::Value = serde_json::from_slice(&body).expect("版本列表");
+    let versions = page["versions"].as_array().expect("versions 数组");
+    assert_eq!(versions.len(), 2, "3 次写产生 rev1/rev2 两个快照");
+    assert_eq!(versions[0]["rev"], 2);
+    assert_eq!(versions[1]["rev"], 1);
+    assert!(versions[0].get("content").is_none());
+    assert!(versions[0].get("pinned").is_none());
+    assert!(versions[0]["createdAt"].is_number());
+    assert_eq!(versions[1]["folder"], "工作");
+    assert_eq!(versions[0]["folder"], "工作/子");
+
+    // 单版全文（对照用）；未知版本 404、非法 rev 400、未知笔记 404。
+    let (status, body) =
+        device_json(&client, &edge, "GET", "/api/notes/n-v/versions/1", &token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let ver: serde_json::Value = serde_json::from_slice(&body).expect("单版");
+    assert_eq!(ver["content"], "first");
+    assert_eq!(ver["title"], "v1");
+    let (status, _) =
+        device_json(&client, &edge, "GET", "/api/notes/n-v/versions/99", &token, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) =
+        device_json(&client, &edge, "GET", "/api/notes/n-v/versions/abc", &token, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) =
+        device_json(&client, &edge, "GET", "/api/notes/nope/versions", &token, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // restore rev1：CAS baseRev=3 命中 → 新 rev4，内容/标题/folder 回到 v1，pinned 保留。
+    let (status, body) = device_json(
+        &client,
+        &edge,
+        "POST",
+        "/api/notes/n-v/versions/1/restore",
+        &token,
+        Some(serde_json::json!({ "baseRev": 3 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let applied: serde_json::Value = serde_json::from_slice(&body).expect("restore 响应");
+    assert_eq!(applied["rev"], 4);
+    assert!(applied["updatedAt"].is_number());
+    let (_, body) = device_json(&client, &edge, "GET", "/api/notes/n-v", &token, None).await;
+    let note: serde_json::Value = serde_json::from_slice(&body).expect("单篇");
+    assert_eq!(note["content"], "first");
+    assert_eq!(note["title"], "v1");
+    assert_eq!(note["folder"], "工作");
+    assert_eq!(note["pinned"], true);
+
+    // 过期 baseRev → 409，设备面形状同 note_put（current 无全文）。
+    let (status, body) = device_json(
+        &client,
+        &edge,
+        "POST",
+        "/api/notes/n-v/versions/1/restore",
+        &token,
+        Some(serde_json::json!({ "baseRev": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let conflict: serde_json::Value = serde_json::from_slice(&body).expect("409");
+    assert_eq!(conflict["error"], "conflict");
+    assert_eq!(conflict["current"]["rev"], 4);
+    assert!(conflict["current"].get("content").is_none());
+
+    // 空体 restore（省略 baseRev）→ 不做预检，直接 rev5。
+    let (status, body) = device_json(
+        &client,
+        &edge,
+        "POST",
+        "/api/notes/n-v/versions/2/restore",
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let applied: serde_json::Value = serde_json::from_slice(&body).expect("restore 响应");
+    assert_eq!(applied["rev"], 5);
+
+    // restore 进 change_log（purged=false）。
+    let (_, _, body) = request(
+        &client,
+        &edge,
+        "GET",
+        "/api/sync/changes?cursor=0",
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    let page: serde_json::Value = serde_json::from_slice(&body).expect("增量");
+    let last = page["changes"]
+        .as_array()
+        .expect("数组")
+        .iter()
+        .filter(|c| c["id"] == "n-v")
+        .next_back()
+        .expect("n-v 条目");
+    assert_eq!(last["rev"], 5);
+    assert_eq!(last["content"], "second");
+    assert_eq!(last["purged"], false);
+
+    // console 面：列表/单版/restore + expectedRevision CAS（409 带全文）+ 审计。
+    let session = console_session(&client, &edge).await;
+    let (status, _, body) = request_with_session(
+        &client,
+        &edge,
+        "GET",
+        "/console/api/notes/n-v/versions",
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let page: serde_json::Value = serde_json::from_slice(&body).expect("console 版本列表");
+    let revs: Vec<i64> = page["versions"]
+        .as_array()
+        .expect("数组")
+        .iter()
+        .map(|v| v["rev"].as_i64().expect("rev"))
+        .collect();
+    assert_eq!(revs, [4, 3, 2, 1], "restore 也产生快照");
+    let (status, _, body) = request_with_session(
+        &client,
+        &edge,
+        "GET",
+        "/console/api/notes/n-v/versions/3",
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ver: serde_json::Value = serde_json::from_slice(&body).expect("单版");
+    assert_eq!(ver["content"], "third");
+
+    let (status, _, body) = request_with_session(
+        &client,
+        &edge,
+        "POST",
+        "/console/api/notes/n-v/versions/3/restore",
+        &session,
+        Some(serde_json::json!({ "expectedRevision": 5 }).to_string().into_bytes()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let applied: serde_json::Value = serde_json::from_slice(&body).expect("restore 响应");
+    assert_eq!(applied["ok"], true);
+    assert_eq!(applied["rev"], 6);
+
+    // 过期 expectedRevision → 409 附服务端全文（走既有合并 UI）。
+    let (status, _, body) = request_with_session(
+        &client,
+        &edge,
+        "POST",
+        "/console/api/notes/n-v/versions/1/restore",
+        &session,
+        Some(serde_json::json!({ "expectedRevision": 1 }).to_string().into_bytes()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let conflict: serde_json::Value = serde_json::from_slice(&body).expect("409");
+    assert_eq!(conflict["current"]["rev"], 6);
+    assert_eq!(conflict["current"]["content"], "third");
+
+    // 软删成墓碑后仍可经版本恢复（deleted=false 复活）。
+    let (status, _, _) = request_with_session(
+        &client,
+        &edge,
+        "DELETE",
+        "/console/api/notes/n-v",
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = request_with_session(
+        &client,
+        &edge,
+        "POST",
+        "/console/api/notes/n-v/versions/3/restore",
+        &session,
+        Some(serde_json::json!({}).to_string().into_bytes()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (_, _, body) = request_with_session(
+        &client,
+        &edge,
+        "GET",
+        "/console/api/notes/n-v",
+        &session,
+        None,
+    )
+    .await;
+    let note: serde_json::Value = serde_json::from_slice(&body).expect("单篇");
+    assert_eq!(note["deleted"], false);
+    assert_eq!(note["content"], "third");
+    assert_eq!(note["rev"], 8);
+
+    let rows = edge.db.audit_query(Some("note.version_restore"), None, None, None, None, 10);
+    assert!(!rows.is_empty(), "console 版本恢复审计");
+    assert!(rows.iter().any(|r| r.detail_json.contains("\"via\":\"console\"")));
+    let rows = edge.db.audit_query(Some("sync.note_version_restore"), None, None, None, None, 10);
+    assert!(!rows.is_empty(), "设备面版本恢复审计");
+}
+
+/// 硬删双面：真删 notes+versions、孤儿 blob 清理（共享引用保留）、change_log
+/// purged 墓碑传播（硬删 true / 软删 false）、404 幂等、审计。
+#[tokio::test]
+async fn 硬删双面与purged墓碑传播() {
+    let edge = start_edge().await;
+    let client = http_client();
+    let token = edge.db.import_device("测试设备", None).expect("预置设备");
+    let sha_keep = qx_server::crypto::sha256_hex(b"keepme");
+    let sha_keep2 = qx_server::crypto::sha256_hex(b"keepme2");
+
+    // n-h1 两版（rev1 正文与 n-h2 共享 sha_keep）；n-h2 单版。
+    for (id, base, body) in [("n-h1", 0, "keepme"), ("n-h1", 1, "keepme2"), ("n-h2", 0, "keepme")] {
+        let (status, _) = device_json(
+            &client,
+            &edge,
+            "PUT",
+            &format!("/api/notes/{id}"),
+            &token,
+            Some(serde_json::json!({ "baseRev": base, "title": id, "tags": [], "body": body })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    // 设备面软删（默认无 hard）：墓碑 rev3，purged=false 且保留 title。
+    let (status, body) =
+        device_json(&client, &edge, "DELETE", "/api/notes/n-h1", &token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let soft: serde_json::Value = serde_json::from_slice(&body).expect("软删响应");
+    assert_eq!(soft["ok"], true);
+    assert_eq!(soft["rev"], 3);
+    let (_, _, body) = request(
+        &client,
+        &edge,
+        "GET",
+        "/api/sync/changes?cursor=0",
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    let page: serde_json::Value = serde_json::from_slice(&body).expect("增量");
+    let soft_change = page["changes"]
+        .as_array()
+        .expect("数组")
+        .iter()
+        .filter(|c| c["id"] == "n-h1")
+        .next_back()
+        .expect("软删条目");
+    assert_eq!(soft_change["deleted"], true);
+    assert_eq!(soft_change["purged"], false, "软删墓碑不带 purged");
+    assert_eq!(soft_change["title"], "n-h1");
+    let cursor = page["cursor"].as_i64().expect("cursor");
+
+    // 设备面硬删：真删行+快照；孤儿 sha_keep2 清理，共享 sha_keep 保留（n-h2 引用）。
+    let (status, body) =
+        device_json(&client, &edge, "DELETE", "/api/notes/n-h1?hard=1", &token, None).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).expect("硬删响应")["ok"],
+        true
+    );
+    let (status, _) = device_json(&client, &edge, "GET", "/api/notes/n-h1", &token, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) =
+        device_json(&client, &edge, "GET", "/api/notes/n-h1/versions", &token, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = request(
+        &client,
+        &edge,
+        "GET",
+        &format!("/api/sync/blobs/{sha_keep2}"),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "孤儿 blob 已清理");
+    let (status, _, _) = request(
+        &client,
+        &edge,
+        "GET",
+        &format!("/api/sync/blobs/{sha_keep}"),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "共享 blob 保留");
+
+    // 硬删墓碑下发：purged=true、rev 续增、无正文；全量重拉同样 purged。
+    let (_, _, body) = request(
+        &client,
+        &edge,
+        "GET",
+        &format!("/api/sync/changes?cursor={cursor}"),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    let page: serde_json::Value = serde_json::from_slice(&body).expect("增量");
+    let tomb = page["changes"]
+        .as_array()
+        .expect("数组")
+        .iter()
+        .find(|c| c["id"] == "n-h1")
+        .expect("硬删墓碑");
+    assert_eq!(tomb["purged"], true);
+    assert_eq!(tomb["deleted"], true);
+    assert_eq!(tomb["rev"], 4);
+    assert_eq!(tomb["content"], serde_json::Value::Null);
+    assert_eq!(tomb["title"], "");
+
+    // console 面硬删 n-h2：共享 sha_keep 失去最后引用 → 清理；审计双面齐备。
+    let session = console_session(&client, &edge).await;
+    let (status, _, body) = request_with_session(
+        &client,
+        &edge,
+        "DELETE",
+        "/console/api/notes/n-h2?hard=1",
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (status, _, _) = request(
+        &client,
+        &edge,
+        "GET",
+        &format!("/api/sync/blobs/{sha_keep}"),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "最后引用消失后清理");
+
+    // 未知 id 硬删双面 404（客户端按已删幂等处理）。
+    let (status, _) =
+        device_json(&client, &edge, "DELETE", "/api/notes/ghost?hard=1", &token, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = request_with_session(
+        &client,
+        &edge,
+        "DELETE",
+        "/console/api/notes/ghost?hard=1",
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 全量重拉：硬删后行不存在，该 id 的历史软删墓碑条目也合成 purged=true
+    // （n-h1 软 rev3 + 硬 rev4、n-h2 硬 rev2，共 3 条）；客户端按幂等真删处理。
+    let (_, _, body) = request(
+        &client,
+        &edge,
+        "GET",
+        "/api/sync/changes?cursor=0",
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    let page: serde_json::Value = serde_json::from_slice(&body).expect("增量");
+    let tombs: Vec<&serde_json::Value> = page["changes"]
+        .as_array()
+        .expect("数组")
+        .iter()
+        .filter(|c| c["purged"] == true)
+        .collect();
+    assert_eq!(tombs.len(), 3, "n-h1 软+硬两条、n-h2 硬一条，均 purged");
+    assert_eq!(tombs.iter().filter(|c| c["id"] == "n-h1").count(), 2);
+    assert_eq!(tombs.iter().filter(|c| c["id"] == "n-h2").count(), 1);
+    assert!(tombs.iter().all(|c| c["content"].is_null()));
+    assert!(page["changes"]
+        .as_array()
+        .expect("数组")
+        .iter()
+        .filter(|c| c["id"] == "n-h1" || c["id"] == "n-h2")
+        .all(|c| c["deleted"] == true));
+
+    let rows = edge.db.audit_query(Some("sync.note_hard_delete"), None, None, None, None, 10);
+    assert!(!rows.is_empty(), "设备面硬删审计");
+    let rows = edge.db.audit_query(Some("note.hard_delete"), None, None, None, None, 10);
+    assert!(!rows.is_empty(), "console 硬删审计");
+    assert!(rows.iter().any(|r| r.detail_json.contains("\"via\":\"console\"")));
+}
+
+/// 设备面 blob 通道（复用 /api/sync/blobs/{sha}）：sha 一致性、去重幂等、
+/// ?image=1 魔数门槛（拒 SVG/文本）、不带旗标通用通道（大字节日照旧）。
+#[tokio::test]
+async fn 设备blob图片旗标与sha校验() {
+    let edge = start_edge().await;
+    let client = http_client();
+    let token = edge.db.import_device("测试设备", None).expect("预置设备");
+    let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3];
+    let png_sha = qx_server::crypto::sha256_hex(&png);
+
+    // ?image=1 收 PNG；重复上传幂等（sha256 去重）；下载字节一致。
+    let (status, _, _) = request(
+        &client,
+        &edge,
+        "PUT",
+        &format!("/api/sync/blobs/{png_sha}?image=1"),
+        Some(&token),
+        None,
+        Some(png.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = request(
+        &client,
+        &edge,
+        "PUT",
+        &format!("/api/sync/blobs/{png_sha}?image=1"),
+        Some(&token),
+        None,
+        Some(png.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "同 hash 幂等");
+    let (status, _, body) = request(
+        &client,
+        &edge,
+        "GET",
+        &format!("/api/sync/blobs/{png_sha}"),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), png.as_slice());
+
+    // ?image=1 拒 SVG 与纯文本（魔数门槛，防 XSS）。
+    for bad in [b"<svg onload=alert(1)>".to_vec(), b"plain text".to_vec()] {
+        let sha = qx_server::crypto::sha256_hex(&bad);
+        let (status, _, _) = request(
+            &client,
+            &edge,
+            "PUT",
+            &format!("/api/sync/blobs/{sha}?image=1"),
+            Some(&token),
+            None,
+            Some(bad),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "image=1 必须拒非图片");
+    }
+
+    // 不带旗标：通用通道（>256KiB 笔记正文/技能差量包）不受魔数门槛影响。
+    let big = vec![b'x'; 300 * 1024];
+    let big_sha = qx_server::crypto::sha256_hex(&big);
+    let (status, _, _) = request(
+        &client,
+        &edge,
+        "PUT",
+        &format!("/api/sync/blobs/{big_sha}"),
+        Some(&token),
+        None,
+        Some(big),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "通用通道大字节日照旧");
+
+    // sha 与内容不符 → 400；未鉴权 → 401。
+    let (status, _, _) = request(
+        &client,
+        &edge,
+        "PUT",
+        &format!("/api/sync/blobs/{png_sha}"),
+        Some(&token),
+        None,
+        Some(b"other bytes".to_vec()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = request(
+        &client,
+        &edge,
+        "PUT",
+        &format!("/api/sync/blobs/{png_sha}?image=1"),
+        None,
+        None,
+        Some(png),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 // ---- B3 任务1：版本戳 ----

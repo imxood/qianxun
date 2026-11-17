@@ -111,6 +111,9 @@ pub const DEVICE_CREDENTIAL_TTL: i64 = 30 * 86400;
 /// 超出的改走 blob（按 content_hash 取 /api/sync/blobs/{sha256}）。
 pub const SYNC_INLINE_MAX: usize = 256 * 1024;
 
+/// 每篇笔记保留的历史快照上限（B4）：超出删最旧 rev。
+pub const NOTE_VERSIONS_MAX: i64 = 50;
+
 /// 同步写结果：CAS 命中返回新版本；base_rev 不匹配返回服务端当前态（HTTP 层转 409）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncWrite {
@@ -138,10 +141,18 @@ pub struct SyncChange {
     pub updated_at: i64,
     pub title: String,
     pub tags: String,
+    /// 文件夹路径（B4，'' = 根）；子文件夹以 '/' 分层。
+    pub folder: String,
+    /// 置顶（B4）：list 排序 pinned DESC 优先。
+    pub pinned: bool,
     pub mtime_ms: i64,
     pub size: usize,
     pub content_hash: String,
     pub content: Option<Vec<u8>>,
+    /// 硬删墓碑标记（B4）：notes 行已被 ?hard=1 真删时为 true（合成最小墓碑，
+    /// 恒 deleted=true、无正文）；软删墓碑与正常行恒 false。客户端收到
+    /// purged=true 应本地真删（含版本缓存），不可再恢复。
+    pub purged: bool,
 }
 
 /// 一篇笔记的当前态（console 读路径；同步增量走 SyncChange）。
@@ -156,12 +167,33 @@ pub struct NoteRow {
     /// 存储形态：JSON 文本（历史即 serde_json::to_string(Vec<String>)）。
     /// 对外下发前一律经 tags_array 归一为数组。
     pub tags: String,
+    /// 文件夹路径（B4，'' = 根）。
+    pub folder: String,
+    /// 置顶（B4）。
+    pub pinned: bool,
     pub mtime_ms: i64,
     pub size: usize,
     pub content_hash: String,
     pub content: Option<Vec<u8>>,
     pub updated_by: String,
     pub updated_at: i64,
+}
+
+/// 一次成功写之前的旧态快照（B4，note_versions 表）。正文统一落 blobs
+/// （body_blob_sha；空正文为 ''），列表不带正文，单版经 note_version_get 物化。
+/// pinned 不入快照：restore 保留笔记当前置顶态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteVersion {
+    pub note_id: String,
+    pub rev: i64,
+    pub title: String,
+    /// JSON 文本，下发前经 tags_array 归一。
+    pub tags: String,
+    pub folder: String,
+    pub content_hash: String,
+    pub body_blob_sha: String,
+    pub created_at: i64,
+    pub content: Option<Vec<u8>>,
 }
 
 /// 信箱投递的失败原因（R5）。hub 层按 `error_code` 回 Error 帧。
@@ -374,6 +406,23 @@ const MIGRATIONS: &[&str] = &[
     // v6：实例 token TTL（B3 任务4）。可选列，NULL = 不过期——存量实例向后兼容，
     // 只有显式轮换时带 --ttl-days / console 设 TTL 才写入过期时刻。
     "ALTER TABLE instances ADD COLUMN expires_at INTEGER;",
+    // v7：笔记文件夹/置顶 + 历史快照（B4）。folder '' = 根，'/' 分层子文件夹；
+    // pinned 参与 list 排序（pinned DESC, mtime DESC）。note_versions 在每次
+    // note_put 成功前快照旧态，每篇保留最近 NOTE_VERSIONS_MAX 版；正文统一落
+    // blobs（body_blob_sha），快照行本身不存正文。
+    "ALTER TABLE notes ADD COLUMN folder TEXT NOT NULL DEFAULT '';
+     ALTER TABLE notes ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+     CREATE TABLE note_versions (
+         note_id TEXT NOT NULL,
+         rev INTEGER NOT NULL,
+         title TEXT NOT NULL DEFAULT '',
+         tags TEXT NOT NULL DEFAULT '[]',
+         folder TEXT NOT NULL DEFAULT '',
+         content_hash TEXT NOT NULL DEFAULT '',
+         body_blob_sha TEXT NOT NULL DEFAULT '',
+         created_at INTEGER NOT NULL,
+         PRIMARY KEY (note_id, rev)
+     );",
 ];
 
 fn now() -> i64 {
@@ -961,6 +1010,8 @@ impl Db {
     /// change_log；正文超过 SYNC_INLINE_MAX 时镜像进 blobs（增量里只给 content_hash）。
     /// 删除为墓碑：保留 title/tags/mtime 供列表展示；正文留在行内供回收站恢复，
     /// 但对外报 size=0/content_hash=''，同步增量对 deleted 行恒不下发正文（协议不变）。
+    /// B4：成功写之前把旧态快照进 note_versions（每篇保留最近 NOTE_VERSIONS_MAX 版），
+    /// folder/pinned 随写更新（墓碑 UPDATE 不动二者，供恢复沿用）。
     #[allow(clippy::too_many_arguments)]
     pub fn note_put(
         &self,
@@ -968,6 +1019,8 @@ impl Db {
         base_rev: i64,
         title: &str,
         tags_json: &str,
+        folder: &str,
+        pinned: bool,
         body: &[u8],
         deleted: bool,
         mtime_ms: Option<i64>,
@@ -997,15 +1050,65 @@ impl Db {
         let rev = cur_rev + 1;
         let at = now();
         let mtime = mtime_ms.unwrap_or(at * 1000);
+        if cur_rev > 0 {
+            // 快照旧态（B4）。正文统一落 blobs：同一 conn 直接 INSERT OR IGNORE，
+            // ⛔ 不可调 self.blob_put（BUG-1 同款重锁死锁）。墓碑行 content_hash
+            // 对外是 ''，快照记真实正文哈希，restore 才能校验/物化。
+            let old: Option<(String, String, String, String, Option<Vec<u8>>)> = conn
+                .query_row(
+                    "SELECT title, tags, folder, content_hash, content FROM notes WHERE id = ?1",
+                    params![id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some((old_title, old_tags, old_folder, old_hash, old_body)) = old {
+                let (snap_hash, blob_sha) = match old_body {
+                    Some(bytes) if !bytes.is_empty() => {
+                        let sha = crypto::sha256_hex(&bytes);
+                        conn.execute(
+                            "INSERT OR IGNORE INTO blobs (sha256, size, content, created_at)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![sha, bytes.len() as i64, bytes, at],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        (sha.clone(), sha)
+                    }
+                    _ => (old_hash, String::new()),
+                };
+                conn.execute(
+                    "INSERT OR IGNORE INTO note_versions
+                     (note_id, rev, title, tags, folder, content_hash, body_blob_sha, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![id, cur_rev, old_title, old_tags, old_folder, snap_hash, blob_sha, at],
+                )
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "DELETE FROM note_versions WHERE note_id = ?1 AND rev NOT IN
+                     (SELECT rev FROM note_versions WHERE note_id = ?1
+                      ORDER BY rev DESC LIMIT ?2)",
+                    params![id, NOTE_VERSIONS_MAX],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
         if deleted {
             if cur_rev == 0 {
                 // 从未见过的键直接带墓碑落库（客户端删除本地新建的笔记），否则
                 // UPDATE 打空会让 change_log 留下解析不到正文的悬推行。
                 conn.execute(
-                    "INSERT INTO notes (id, rev, deleted, title, tags, mtime_ms, size,
-                     content_hash, content, updated_by, updated_at)
-                     VALUES (?1, ?2, 1, ?3, ?4, ?5, 0, '', NULL, ?6, ?7)",
-                    params![id, rev, title, tags_json, mtime, updated_by, at],
+                    "INSERT INTO notes (id, rev, deleted, title, tags, folder, pinned, mtime_ms,
+                     size, content_hash, content, updated_by, updated_at)
+                     VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, 0, '', NULL, ?8, ?9)",
+                    params![id, rev, title, tags_json, folder, i64::from(pinned), mtime, updated_by, at],
                 )
                 .map_err(|e| e.to_string())?;
             } else {
@@ -1021,10 +1124,12 @@ impl Db {
         } else {
             let hash = crypto::sha256_hex(body);
             conn.execute(
-                "INSERT INTO notes (id, rev, deleted, title, tags, mtime_ms, size, content_hash,
-                 content, updated_by, updated_at) VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "INSERT INTO notes (id, rev, deleted, title, tags, folder, pinned, mtime_ms, size,
+                 content_hash, content, updated_by, updated_at)
+                 VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(id) DO UPDATE SET rev = excluded.rev, deleted = 0, title = excluded.title,
-                 tags = excluded.tags, mtime_ms = excluded.mtime_ms, size = excluded.size,
+                 tags = excluded.tags, folder = excluded.folder, pinned = excluded.pinned,
+                 mtime_ms = excluded.mtime_ms, size = excluded.size,
                  content_hash = excluded.content_hash, content = excluded.content,
                  updated_by = excluded.updated_by, updated_at = excluded.updated_at",
                 params![
@@ -1032,6 +1137,8 @@ impl Db {
                     rev,
                     title,
                     tags_json,
+                    folder,
+                    i64::from(pinned),
                     mtime,
                     body.len() as i64,
                     hash,
@@ -1066,8 +1173,8 @@ impl Db {
         let row = self
             .lock()
             .query_row(
-                "SELECT id, rev, deleted, title, tags, mtime_ms, size, content_hash, content,
-                 updated_by, updated_at FROM notes WHERE id = ?1",
+                "SELECT id, rev, deleted, title, tags, folder, pinned, mtime_ms, size, content_hash,
+                 content, updated_by, updated_at FROM notes WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok(NoteRow {
@@ -1076,12 +1183,14 @@ impl Db {
                         deleted: row.get::<_, i64>(2)? != 0,
                         title: row.get(3)?,
                         tags: row.get(4)?,
-                        mtime_ms: row.get(5)?,
-                        size: row.get::<_, i64>(6)?.max(0) as usize,
-                        content_hash: row.get(7)?,
-                        content: row.get(8)?,
-                        updated_by: row.get(9)?,
-                        updated_at: row.get(10)?,
+                        folder: row.get(5)?,
+                        pinned: row.get::<_, i64>(6)? != 0,
+                        mtime_ms: row.get(7)?,
+                        size: row.get::<_, i64>(8)?.max(0) as usize,
+                        content_hash: row.get(9)?,
+                        content: row.get(10)?,
+                        updated_by: row.get(11)?,
+                        updated_at: row.get(12)?,
                     })
                 },
             )
@@ -1090,12 +1199,14 @@ impl Db {
         Ok(row)
     }
 
-    /// 笔记列表（console）：q 对 title+正文走 SQLite LIKE 全文搜，tag 精确匹配，
-    /// include_deleted 含墓碑。列表行不带正文；按 mtime 降序（idx_notes_list）。
+    /// 笔记列表（console 与设备面共用）：q 对 title+正文走 SQLite LIKE 全文搜，
+    /// tag 精确匹配，folder 前缀过滤（含子文件夹，'' = 不过滤），include_deleted
+    /// 含墓碑。列表行不带正文；排序 pinned DESC, mtime DESC（B4 置顶优先）。
     pub fn note_list(
         &self,
         q: &str,
         tag: &str,
+        folder: &str,
         include_deleted: bool,
         limit: u32,
     ) -> Result<Vec<NoteRow>, String> {
@@ -1108,15 +1219,19 @@ impl Db {
             .map(|json| json[1..json.len() - 1].to_owned())
             .unwrap_or_default();
         let tag_pat = format!("%{}%", like_escape(&tag_frag));
+        // folder 前缀过滤：命中本层（folder = X）与子层（folder LIKE 'X/%'）。
+        let folder = folder.trim().trim_end_matches('/');
+        let folder_pat = format!("{}/%", like_escape(folder));
         let mut stmt = conn
             .prepare(
-                "SELECT id, rev, deleted, title, tags, mtime_ms, size, content_hash,
-                 updated_by, updated_at FROM notes
+                "SELECT id, rev, deleted, title, tags, folder, pinned, mtime_ms, size,
+                 content_hash, updated_by, updated_at FROM notes
                  WHERE (?1 = 1 OR deleted = 0)
                    AND (?2 = 0 OR title LIKE ?3 ESCAPE '\\'
                         OR CAST(content AS TEXT) LIKE ?3 ESCAPE '\\')
                    AND (?4 = 0 OR tags LIKE ?5 ESCAPE '\\')
-                 ORDER BY mtime_ms DESC, id LIMIT ?6",
+                   AND (?6 = 0 OR folder = ?7 OR folder LIKE ?8 ESCAPE '\\')
+                 ORDER BY pinned DESC, mtime_ms DESC, id LIMIT ?9",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -1127,6 +1242,9 @@ impl Db {
                     q_pat,
                     i64::from(!tag.is_empty()),
                     tag_pat,
+                    i64::from(!folder.is_empty()),
+                    folder,
+                    folder_pat,
                     limit
                 ],
                 |row| {
@@ -1136,12 +1254,14 @@ impl Db {
                         deleted: row.get::<_, i64>(2)? != 0,
                         title: row.get(3)?,
                         tags: row.get(4)?,
-                        mtime_ms: row.get(5)?,
-                        size: row.get::<_, i64>(6)?.max(0) as usize,
-                        content_hash: row.get(7)?,
+                        folder: row.get(5)?,
+                        pinned: row.get::<_, i64>(6)? != 0,
+                        mtime_ms: row.get(7)?,
+                        size: row.get::<_, i64>(8)?.max(0) as usize,
+                        content_hash: row.get(9)?,
                         content: None,
-                        updated_by: row.get(8)?,
-                        updated_at: row.get(9)?,
+                        updated_by: row.get(10)?,
+                        updated_at: row.get(11)?,
                     })
                 },
             )
@@ -1155,6 +1275,191 @@ impl Db {
             out.push(row);
         }
         Ok(out)
+    }
+
+    /// 现存文件夹路径全集（B4，列表响应 folders 字段 → 客户端建文件夹树）。
+    /// DISTINCT 非空 folder，字典序；include_deleted 含墓碑的文件夹。
+    pub fn note_folders(&self, include_deleted: bool) -> Result<Vec<String>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT folder FROM notes
+                 WHERE (?1 = 1 OR deleted = 0) AND folder != '' ORDER BY folder",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![i64::from(include_deleted)], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// 历史快照列表（B4）：rev 降序，不带正文（单版经 note_version_get 物化）。
+    pub fn note_versions(&self, id: &str) -> Result<Vec<NoteVersion>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT note_id, rev, title, tags, folder, content_hash, body_blob_sha, created_at
+                 FROM note_versions WHERE note_id = ?1 ORDER BY rev DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![id], |row| {
+                Ok(NoteVersion {
+                    note_id: row.get(0)?,
+                    rev: row.get(1)?,
+                    title: row.get(2)?,
+                    tags: row.get(3)?,
+                    folder: row.get(4)?,
+                    content_hash: row.get(5)?,
+                    body_blob_sha: row.get(6)?,
+                    created_at: row.get(7)?,
+                    content: None,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// 单版快照全文（B4，版本对照/恢复）：正文从 blobs 物化；空正文快照
+    /// （body_blob_sha=''）content=Some(空)。无此版返回 None。
+    pub fn note_version_get(&self, id: &str, rev: i64) -> Result<Option<NoteVersion>, String> {
+        let conn = self.lock();
+        let mut ver = conn
+            .query_row(
+                "SELECT note_id, rev, title, tags, folder, content_hash, body_blob_sha, created_at
+                 FROM note_versions WHERE note_id = ?1 AND rev = ?2",
+                params![id, rev],
+                |row| {
+                    Ok(NoteVersion {
+                        note_id: row.get(0)?,
+                        rev: row.get(1)?,
+                        title: row.get(2)?,
+                        tags: row.get(3)?,
+                        folder: row.get(4)?,
+                        content_hash: row.get(5)?,
+                        body_blob_sha: row.get(6)?,
+                        created_at: row.get(7)?,
+                        content: None,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(ver) = ver.as_mut() {
+            ver.content = if ver.body_blob_sha.is_empty() {
+                Some(Vec::new())
+            } else {
+                conn.query_row(
+                    "SELECT content FROM blobs WHERE sha256 = ?1",
+                    params![ver.body_blob_sha],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            };
+        }
+        Ok(ver)
+    }
+
+    /// 硬删（B4，?hard=1）：真删 notes 行 + 其全部快照 + 孤儿 blob 清理，并写
+    /// change_log 墓碑（rev=cur+1，deleted=1）——sync_changes 对已不存在的行
+    /// 合成 purged=true 最小墓碑下发，所有同步端本地真删。孤儿判定：候选 sha
+    /// （当前正文哈希 + 各版 body_blob_sha）不再被任何 notes.content_hash、
+    /// note_versions.body_blob_sha 或 kv 值哈希引用才删 blob 行。
+    /// 返回 false = 无此笔记（HTTP 层 404，客户端按已删幂等处理）。
+    pub fn note_hard_delete(&self, id: &str, updated_by: &str) -> Result<bool, String> {
+        let conn = self.lock();
+        let current: Option<(i64, String, Option<Vec<u8>>)> = conn
+            .query_row(
+                "SELECT rev, content_hash, content FROM notes WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((cur_rev, cur_hash, cur_body)) = current else {
+            return Ok(false);
+        };
+        // 候选 sha：行内 content_hash（墓碑行为 ''，用正文实算补齐）+ 各版快照。
+        let mut candidates: Vec<String> = Vec::new();
+        if !cur_hash.is_empty() {
+            candidates.push(cur_hash);
+        }
+        if let Some(bytes) = cur_body.filter(|b| !b.is_empty()) {
+            let sha = crypto::sha256_hex(&bytes);
+            if !candidates.contains(&sha) {
+                candidates.push(sha);
+            }
+        }
+        let mut stmt = conn
+            .prepare("SELECT body_blob_sha FROM note_versions WHERE note_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let version_shas = stmt
+            .query_map(params![id], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for sha in version_shas {
+            let sha = sha.map_err(|e| e.to_string())?;
+            if !sha.is_empty() && !candidates.contains(&sha) {
+                candidates.push(sha);
+            }
+        }
+        drop(stmt);
+        conn.execute("DELETE FROM note_versions WHERE note_id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM notes WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        let at = now();
+        conn.execute(
+            "INSERT INTO change_log (kind, namespace, key, rev, deleted, updated_by, updated_at)
+             VALUES ('note', '', ?1, ?2, 1, ?3, ?4)",
+            params![id, cur_rev + 1, updated_by, at],
+        )
+        .map_err(|e| e.to_string())?;
+        // 孤儿 blob 清理：其余笔记/快照/kv 值仍引用的 sha 保留。
+        for sha in candidates {
+            let used: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM notes WHERE content_hash = ?1)
+                     OR EXISTS(SELECT 1 FROM note_versions WHERE body_blob_sha = ?1)",
+                    params![sha],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|e| e.to_string())?
+                != 0;
+            if used {
+                continue;
+            }
+            let mut kv_stmt = conn
+                .prepare("SELECT value FROM kv WHERE value IS NOT NULL")
+                .map_err(|e| e.to_string())?;
+            let kv_values = kv_stmt
+                .query_map([], |row| row.get::<_, Vec<u8>>(0))
+                .map_err(|e| e.to_string())?;
+            let mut kv_used = false;
+            for value in kv_values {
+                let value = value.map_err(|e| e.to_string())?;
+                if crypto::sha256_hex(&value) == sha {
+                    kv_used = true;
+                    break;
+                }
+            }
+            drop(kv_stmt);
+            if !kv_used {
+                conn.execute("DELETE FROM blobs WHERE sha256 = ?1", params![sha])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(true)
     }
 
     /// 键值 CAS 写：语义同 note_put；value=None + deleted=false 视为置 NULL（存空值），
@@ -1312,28 +1617,48 @@ impl Db {
         for row in rows {
             let (cursor, kind, namespace, key, rev, deleted, updated_at) =
                 row.map_err(|e| e.to_string())?;
-            let (title, tags, mtime_ms, size, content_hash, content) = if kind == "note" {
+            let (title, tags, folder, pinned, mtime_ms, size, content_hash, content, purged) = if kind == "note" {
                 let row = conn
                     .query_row(
-                        "SELECT title, tags, mtime_ms, size, content_hash, content
+                        "SELECT title, tags, folder, pinned, mtime_ms, size, content_hash, content
                          FROM notes WHERE id = ?1",
                         params![key],
                         |row| {
                             Ok((
                                 row.get::<_, String>(0)?,
                                 row.get::<_, String>(1)?,
-                                row.get::<_, i64>(2)?,
-                                row.get::<_, i64>(3)?,
-                                row.get::<_, String>(4)?,
-                                row.get::<_, Option<Vec<u8>>>(5)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, i64>(3)? != 0,
+                                row.get::<_, i64>(4)?,
+                                row.get::<_, i64>(5)?,
+                                row.get::<_, String>(6)?,
+                                row.get::<_, Option<Vec<u8>>>(7)?,
                             ))
                         },
                     )
                     .optional()
                     .map_err(|e| e.to_string())?;
                 match row {
-                    Some(v) => (v.0, v.1, v.2, v.3.max(0) as usize, v.4, v.5),
-                    None => continue,
+                    Some(v) => (v.0, v.1, v.2, v.3, v.4, v.5.max(0) as usize, v.6, v.7, false),
+                    None => {
+                        // 硬删（B4）：notes 行已不存在。墓碑条目合成最小墓碑下发
+                        // （purged=true，恒无正文），让所有同步端本地真删；历史
+                        // 非墓碑条目跳过，避免把已硬删的笔记复活。
+                        if !deleted {
+                            continue;
+                        }
+                        (
+                            String::new(),
+                            "[]".to_string(),
+                            String::new(),
+                            false,
+                            0,
+                            0,
+                            String::new(),
+                            None,
+                            true,
+                        )
+                    }
                 }
             } else {
                 let row = conn
@@ -1352,10 +1677,13 @@ impl Db {
                 (
                     String::new(),
                     String::new(),
+                    String::new(),
+                    false,
                     0,
                     value.as_deref().map(<[u8]>::len).unwrap_or(0),
                     hash,
                     value,
+                    false,
                 )
             };
             let inline = if deleted || size > SYNC_INLINE_MAX {
@@ -1373,10 +1701,13 @@ impl Db {
                 updated_at,
                 title,
                 tags,
+                folder,
+                pinned,
                 mtime_ms,
                 size,
                 content_hash,
                 content: inline,
+                purged,
             });
         }
         Ok(out)
@@ -2219,7 +2550,7 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        for table in ["notes", "kv", "change_log", "blobs"] {
+        for table in ["notes", "kv", "change_log", "blobs", "note_versions"] {
             assert!(names.iter().any(|n| n == table), "缺表 {table}");
         }
     }
@@ -2228,7 +2559,7 @@ mod tests {
     fn 笔记cas创建更新冲突与墓碑() {
         let db = db();
         let put = |base, body: &[u8], deleted| {
-            db.note_put("n-1", base, "标题", "[]", body, deleted, None, "dev-1")
+            db.note_put("n-1", base, "标题", "[]", "", false, body, deleted, None, "dev-1")
         };
         // 新建：baseRev=0 → rev 1。
         match put(0, b"v1", false).expect("创建") {
@@ -2277,6 +2608,8 @@ mod tests {
                 3,
                 "标题",
                 "[]",
+                "",
+                false,
                 &row.content.unwrap(),
                 false,
                 None,
@@ -2315,6 +2648,8 @@ mod tests {
             0,
             "采购清单",
             r#"["生活","清单"]"#,
+            "",
+            false,
             "牛奶 面包".as_bytes(),
             false,
             Some(3000),
@@ -2326,6 +2661,8 @@ mod tests {
             0,
             "工作备忘",
             r#"["工作"]"#,
+            "",
+            false,
             "写周报".as_bytes(),
             false,
             Some(2000),
@@ -2337,6 +2674,8 @@ mod tests {
             0,
             "生活随笔",
             r#"["生活"]"#,
+            "",
+            false,
             "牛奶产地考察".as_bytes(),
             false,
             Some(1000),
@@ -2344,35 +2683,35 @@ mod tests {
         )
         .unwrap();
         // q 搜正文（LIKE），也搜标题。
-        let hits = db.note_list("牛奶", "", false, 100).expect("搜索");
+        let hits = db.note_list("牛奶", "", "", false, 100).expect("搜索");
         assert_eq!(hits.len(), 2, "正文命中两篇");
-        let hits = db.note_list("周报", "", false, 100).expect("搜索");
+        let hits = db.note_list("周报", "", "", false, 100).expect("搜索");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "n-b");
-        let hits = db.note_list("采购", "", false, 100).expect("搜标题");
+        let hits = db.note_list("采购", "", "", false, 100).expect("搜标题");
         assert_eq!(hits[0].id, "n-a");
         // LIKE 通配符是字面量不是模式。
-        assert!(db.note_list("%", "", false, 100).expect("转义").is_empty());
+        assert!(db.note_list("%", "", "", false, 100).expect("转义").is_empty());
         // tag 精确匹配：「生活」不命中只有「生活随笔」标题的干扰项，子串不互相命中。
-        let hits = db.note_list("", "生活", false, 100).expect("标签");
+        let hits = db.note_list("", "生活", "", false, 100).expect("标签");
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().all(|row| row.content.is_none()), "列表不带正文");
-        assert!(db.note_list("", "活", false, 100).expect("子串").is_empty());
+        assert!(db.note_list("", "活", "", false, 100).expect("子串").is_empty());
         // mtime 降序。
-        let all = db.note_list("", "", false, 100).expect("全量");
+        let all = db.note_list("", "", "", false, 100).expect("全量");
         assert_eq!(all[0].id, "n-a");
         // 删除 → 默认列表不见；includeDeleted 可见且带 deleted 标记。
-        db.note_put("n-b", 1, "工作备忘", r#"["工作"]"#, b"", true, None, "dev")
+        db.note_put("n-b", 1, "工作备忘", r#"["工作"]"#, "", false, b"", true, None, "dev")
             .unwrap();
-        assert_eq!(db.note_list("", "", false, 100).expect("默认").len(), 2);
-        let all = db.note_list("", "", true, 100).expect("含墓碑");
+        assert_eq!(db.note_list("", "", "", false, 100).expect("默认").len(), 2);
+        let all = db.note_list("", "", "", true, 100).expect("含墓碑");
         assert_eq!(all.len(), 3);
         assert!(all.iter().find(|row| row.id == "n-b").unwrap().deleted);
         // q 也能搜到墓碑保留的正文（includeDeleted 时）。
-        let hits = db.note_list("周报", "", true, 100).expect("搜墓碑");
+        let hits = db.note_list("周报", "", "", true, 100).expect("搜墓碑");
         assert_eq!(hits.len(), 1);
         // limit 生效。
-        assert_eq!(db.note_list("", "", false, 1).expect("限页").len(), 1);
+        assert_eq!(db.note_list("", "", "", false, 1).expect("限页").len(), 1);
         // note_get：单篇带正文；未知 id 为 None。
         let row = db.note_get("n-a").expect("读库").expect("存在");
         assert_eq!(row.content.as_deref(), Some(&"牛奶 面包".as_bytes()[..]));
@@ -2383,7 +2722,7 @@ mod tests {
     #[test]
     fn 增量游标单调可续读() {
         let db = db();
-        db.note_put("a", 0, "甲", "[]", b"1", false, None, "dev")
+        db.note_put("a", 0, "甲", "[]", "", false, b"1", false, None, "dev")
             .unwrap();
         db.kv_put(
             "qianxun.settings",
@@ -2394,7 +2733,7 @@ mod tests {
             "dev",
         )
         .unwrap();
-        db.note_put("b", 0, "乙", "[]", b"2", false, None, "dev")
+        db.note_put("b", 0, "乙", "[]", "", false, b"2", false, None, "dev")
             .unwrap();
         let all = db.sync_changes(0, 500).expect("全量");
         assert_eq!(all.len(), 3);
@@ -2455,10 +2794,10 @@ mod tests {
     fn blob内外置分界与哈希校验() {
         let db = db();
         // 小正文内联；大正文只给指纹，内容走 blob。
-        db.note_put("small", 0, "小", "[]", b"tiny", false, None, "dev")
+        db.note_put("small", 0, "小", "[]", "", false, b"tiny", false, None, "dev")
             .unwrap();
         let big = vec![b'a'; SYNC_INLINE_MAX + 1];
-        db.note_put("big", 0, "大", "[]", &big, false, None, "dev")
+        db.note_put("big", 0, "大", "[]", "", false, &big, false, None, "dev")
             .unwrap();
         let changes = db.sync_changes(0, 500).expect("增量");
         let small = changes.iter().find(|c| c.key == "small").unwrap();
@@ -2480,6 +2819,216 @@ mod tests {
         db.blob_put(&hash, b"x").expect("重复写幂等");
         assert_eq!(db.blob_get(&hash).unwrap().as_deref(), Some(&b"x"[..]));
         assert_eq!(db.blob_get(&"0".repeat(64)).unwrap(), None, "未知指纹为空");
+    }
+
+    #[test]
+    fn v7迁移补列默认值与快照表() {
+        let db = db();
+        let conn = db.conn.lock().unwrap();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(notes)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(cols.iter().any(|c| c == "folder"), "notes 缺 folder 列");
+        assert!(cols.iter().any(|c| c == "pinned"), "notes 缺 pinned 列");
+        // 模拟 v6 旧行（不带新列写入）→ 默认 ''/0，向后兼容。
+        conn.execute(
+            "INSERT INTO notes (id, rev, deleted, title, tags, mtime_ms, size,
+             content_hash, updated_by, updated_at)
+             VALUES ('legacy', 1, 0, '旧笔记', '[]', 0, 0, '', 'dev', 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let row = db.note_get("legacy").expect("读库").expect("存在");
+        assert_eq!(row.folder, "");
+        assert!(!row.pinned);
+        assert!(db.note_versions("legacy").expect("快照列表").is_empty());
+    }
+
+    #[test]
+    fn 快照随写生成且保留最近50版() {
+        let db = db();
+        // 首版带 folder/tags/title，次版改名换文件夹 → 快照记旧态。
+        db.note_put(
+            "n1", 0, "旧题", r#"["t1"]"#, "旧地", false, b"v1", false, None, "dev",
+        )
+        .unwrap();
+        db.note_put(
+            "n1", 1, "新题", r#"["t2"]"#, "新地", true, b"v2", false, None, "dev",
+        )
+        .unwrap();
+        let ver1 = db.note_version_get("n1", 1).expect("读库").expect("快照存在");
+        assert_eq!(ver1.title, "旧题");
+        assert_eq!(ver1.folder, "旧地");
+        assert_eq!(tags_array(&ver1.tags), vec!["t1"]);
+        assert_eq!(ver1.content.as_deref(), Some(&b"v1"[..]));
+        assert_eq!(ver1.body_blob_sha, crypto::sha256_hex(b"v1"));
+        assert!(ver1.created_at > 0);
+        assert_eq!(
+            db.blob_get(&ver1.body_blob_sha).expect("blob").as_deref(),
+            Some(&b"v1"[..]),
+            "快照正文统一落 blobs"
+        );
+        let cur = db.note_get("n1").expect("读库").expect("存在");
+        assert_eq!(cur.folder, "新地");
+        assert!(cur.pinned);
+        // 写到 rev 55 → 快照 rev 1..54 裁剪到最近 50 版（rev 5..54）。
+        for rev in 3..=55i64 {
+            let body = format!("v{rev}");
+            db.note_put(
+                "n1", rev - 1, "新题", "[]", "新地", true, body.as_bytes(), false, None, "dev",
+            )
+            .unwrap();
+        }
+        let versions = db.note_versions("n1").expect("快照列表");
+        assert_eq!(versions.len(), NOTE_VERSIONS_MAX as usize);
+        assert_eq!(versions[0].rev, 54, "rev 降序");
+        assert_eq!(versions.last().unwrap().rev, 5, "最旧快照被裁掉");
+        assert!(versions.iter().all(|v| v.content.is_none()), "列表不带正文");
+        assert!(db.note_version_get("n1", 4).expect("读库").is_none());
+        let ver54 = db.note_version_get("n1", 54).expect("读库").expect("存在");
+        assert_eq!(ver54.content.as_deref(), Some(&b"v54"[..]));
+        // 空正文快照：body_blob_sha=''，物化为 Some(空)。
+        db.note_put("n2", 0, "空", "[]", "", false, b"", false, None, "dev")
+            .unwrap();
+        db.note_put("n2", 1, "空2", "[]", "", false, b"x", false, None, "dev")
+            .unwrap();
+        let empty = db.note_version_get("n2", 1).expect("读库").expect("存在");
+        assert_eq!(empty.body_blob_sha, "");
+        assert_eq!(empty.content.as_deref(), Some(&b""[..]));
+        assert!(db.note_version_get("n2", 99).expect("读库").is_none());
+    }
+
+    #[test]
+    fn 硬删清理孤儿blob并保留共享引用() {
+        let db = db();
+        let h_shared = crypto::sha256_hex(b"shared");
+        let h_a2 = crypto::sha256_hex(b"a2");
+        db.note_put("A", 0, "甲", "[]", "", false, b"shared", false, None, "dev")
+            .unwrap();
+        db.note_put("A", 1, "甲", "[]", "", false, b"a2", false, None, "dev")
+            .unwrap();
+        db.note_put("B", 0, "乙", "[]", "", false, b"shared", false, None, "dev")
+            .unwrap();
+        db.kv_put("ns", "k", 0, Some(b"shared"), false, "dev")
+            .unwrap();
+        // 硬删 A：行+快照真删；a2 成孤儿被清；shared 仍被 B/kv 引用保留。
+        assert!(db.note_hard_delete("A", "dev").expect("硬删"));
+        assert!(db.note_get("A").expect("读库").is_none());
+        assert!(db.note_versions("A").expect("快照").is_empty());
+        assert!(db.blob_get(&h_a2).expect("blob").is_none(), "孤儿 blob 被清");
+        assert!(db.blob_get(&h_shared).expect("blob").is_some(), "共享引用保留");
+        // 硬删 B：kv 值仍引用 shared → 保留。
+        assert!(db.note_hard_delete("B", "dev").expect("硬删"));
+        assert!(db.blob_get(&h_shared).expect("blob").is_some());
+        // kv 墓碑清值后，最后一篇引用者硬删 → shared 成孤儿被清。
+        db.kv_put("ns", "k", 1, None, true, "dev").unwrap();
+        db.note_put("C", 0, "丙", "[]", "", false, b"shared", false, None, "dev")
+            .unwrap();
+        assert!(db.note_hard_delete("C", "dev").expect("硬删"));
+        assert!(db.blob_get(&h_shared).expect("blob").is_none());
+        // 软删墓碑行 content_hash='' 但正文保留：硬删仍按实算哈希清孤儿。
+        let h_d = crypto::sha256_hex(b"d-body");
+        db.note_put("D", 0, "丁", "[]", "", false, b"d-body", false, None, "dev")
+            .unwrap();
+        db.note_put("D", 1, "丁", "[]", "", false, b"", true, None, "dev")
+            .unwrap();
+        assert!(db.note_hard_delete("D", "dev").expect("硬删"));
+        assert!(db.blob_get(&h_d).expect("blob").is_none());
+        // 未知 id → false（HTTP 404，客户端幂等）。
+        assert!(!db.note_hard_delete("ghost", "dev").expect("硬删"));
+        // change_log 墓碑：rev=cur+1，sync_changes 合成 purged 最小墓碑。
+        let changes = db.sync_changes(0, 500).expect("增量");
+        let tomb = changes.iter().rev().find(|c| c.key == "A").expect("墓碑");
+        assert!(tomb.deleted && tomb.purged);
+        assert_eq!(tomb.rev, 3);
+        assert_eq!(tomb.title, "");
+        assert!(tomb.content.is_none());
+    }
+
+    #[test]
+    fn folder前缀过滤与pinned排序() {
+        let db = db();
+        let put = |id, folder: &str, pinned, mtime: i64| {
+            db.note_put(id, 0, id, "[]", folder, pinned, b"x", false, Some(mtime), "dev")
+                .unwrap();
+        };
+        put("n1", "工作", false, 1000);
+        put("n2", "工作/项目A", false, 3000);
+        put("n3", "工作/项目A/子", false, 2000);
+        put("n4", "生活", false, 4000);
+        put("n5", "", true, 500);
+        put("n6", "工作", true, 100);
+        // 前缀过滤含子文件夹；置顶优先，其余 mtime 降序。
+        let hits = db.note_list("", "", "工作", false, 100).expect("过滤");
+        let ids: Vec<&str> = hits.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["n6", "n2", "n3", "n1"]);
+        // 尾斜杠归一。
+        let rows2 = db.note_list("", "", "工作/", false, 100).expect("过滤");
+        let ids2: Vec<&str> = rows2.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids2, ids);
+        let rows_sub = db.note_list("", "", "工作/项目A", false, 100).expect("子层");
+        let sub: Vec<&str> = rows_sub.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(sub, vec!["n2", "n3"]);
+        // 空 folder = 不过滤；全局置顶优先。
+        let rows_all = db.note_list("", "", "", false, 100).expect("全量");
+        let all: Vec<&str> = rows_all.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(all, vec!["n5", "n6", "n4", "n2", "n3", "n1"]);
+        // LIKE 通配符在 folder 里也是字面量。
+        put("n7", "工%作", false, 10);
+        put("n8", "工X作", false, 20);
+        let rows_esc = db.note_list("", "", "工%作", false, 100).expect("转义");
+        let esc: Vec<&str> = rows_esc.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(esc, vec!["n7"]);
+        // folders 全集（DISTINCT 非空，字典序）；软删后默认不含其文件夹。
+        let mut expected = vec![
+            "工作", "工作/项目A", "工作/项目A/子", "生活", "工%作", "工X作",
+        ];
+        expected.sort();
+        assert_eq!(db.note_folders(false).expect("文件夹"), expected);
+        db.note_put("n4", 1, "n4", "[]", "生活", false, b"", true, None, "dev")
+            .unwrap();
+        assert!(!db.note_folders(false).expect("文件夹").contains(&"生活".to_string()));
+        assert!(db.note_folders(true).expect("含墓碑").contains(&"生活".to_string()));
+    }
+
+    #[test]
+    fn 硬删墓碑purged下发且软删不带() {
+        let db = db();
+        db.note_put("p", 0, "标题", "[]", "工作", true, b"v1", false, None, "dev")
+            .unwrap();
+        db.note_put("p", 1, "标题", "[]", "工作", true, b"", true, None, "dev")
+            .unwrap();
+        // 软删墓碑：行仍在 → purged=false，title/folder/pinned 保留。
+        let changes = db.sync_changes(0, 500).expect("增量");
+        let soft = changes.last().expect("至少一条");
+        assert!(soft.deleted && !soft.purged);
+        assert_eq!(soft.title, "标题");
+        assert_eq!(soft.folder, "工作");
+        assert!(soft.pinned);
+        let cursor = soft.cursor;
+        // 硬删 → 新墓碑 purged=true，最小字段，无正文。
+        assert!(db.note_hard_delete("p", "dev").expect("硬删"));
+        let rest = db.sync_changes(cursor, 500).expect("续读");
+        assert_eq!(rest.len(), 1);
+        let hard = &rest[0];
+        assert!(hard.deleted && hard.purged);
+        assert_eq!(hard.rev, 3);
+        assert_eq!(hard.title, "");
+        assert_eq!(hard.tags, "[]");
+        assert_eq!(hard.folder, "");
+        assert!(!hard.pinned);
+        assert_eq!(hard.size, 0);
+        assert!(hard.content.is_none());
+        // 全量重拉：历史非墓碑条目跳过（不复活），墓碑条目都合成为 purged。
+        let full = db.sync_changes(0, 500).expect("全量");
+        let p_rows: Vec<&SyncChange> = full.iter().filter(|c| c.key == "p").collect();
+        assert_eq!(p_rows.len(), 2);
+        assert!(p_rows.iter().all(|c| c.deleted && c.purged));
     }
 
     #[test]

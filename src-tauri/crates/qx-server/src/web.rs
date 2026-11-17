@@ -136,9 +136,23 @@ pub fn router(state: Arc<EdgeState>) -> Router {
         // ---- 同步（R4 共享数据面：手机/PC 直连 HTTP；设备凭据或 Bearer 实例凭据，
         // docs/19 §7 最小落地，协议定稿见 .local/plan/notes-analysis.md §3/§6）----
         .route("/api/sync/changes", get(sync_changes_api))
+        .route("/api/notes", get(sync_notes_list))
         .route(
             "/api/notes/{id}",
-            put(sync_note_put).layer(DefaultBodyLimit::max(MAX_BODY)),
+            get(sync_note_get)
+                .put(sync_note_put)
+                .delete(sync_note_delete)
+                .layer(DefaultBodyLimit::max(MAX_BODY)),
+        )
+        // B4 版本历史（设备面）：列表/单版全文/恢复（恢复走同一套 CAS）。
+        .route("/api/notes/{id}/versions", get(sync_note_versions))
+        .route(
+            "/api/notes/{id}/versions/{rev}",
+            get(sync_note_version_get),
+        )
+        .route(
+            "/api/notes/{id}/versions/{rev}/restore",
+            post(sync_note_version_restore),
         )
         .route(
             "/api/kv/{namespace}/{key}",
@@ -213,6 +227,19 @@ pub fn router(state: Arc<EdgeState>) -> Router {
         .route(
             "/console/api/notes/{id}/restore",
             post(console_note_restore),
+        )
+        // B4 版本历史（console 面）：与设备面同语义，409 带服务端全文。
+        .route(
+            "/console/api/notes/{id}/versions",
+            get(console_note_versions),
+        )
+        .route(
+            "/console/api/notes/{id}/versions/{rev}",
+            get(console_note_version_get),
+        )
+        .route(
+            "/console/api/notes/{id}/versions/{rev}/restore",
+            post(console_note_version_restore),
         )
         .route(
             "/console/api/blobs",
@@ -621,10 +648,13 @@ fn change_json(change: &crate::db::SyncChange) -> serde_json::Value {
             "updatedAt": change.updated_at,
             "title": change.title,
             "tags": crate::db::tags_array(&change.tags),
+            "folder": change.folder,
+            "pinned": change.pinned,
             "mtimeMs": change.mtime_ms,
             "size": change.size,
             "contentHash": change.content_hash,
             "content": content,
+            "purged": change.purged,
         })
     } else {
         json!({
@@ -662,6 +692,8 @@ struct NotePutBody {
     base_rev: i64,
     title: String,
     tags: Vec<String>,
+    folder: String,
+    pinned: bool,
     body: String,
     deleted: bool,
     mtime_ms: Option<i64>,
@@ -694,6 +726,8 @@ async fn sync_note_put(
         payload.base_rev,
         &payload.title,
         &tags,
+        &payload.folder,
+        payload.pinned,
         payload.body.as_bytes(),
         payload.deleted,
         payload.mtime_ms,
@@ -721,6 +755,434 @@ async fn sync_note_put(
         )
             .into_response(),
         Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+// ---- B4 设备面笔记读/删/版本（与 console 面同语义，鉴权走 sync_subject）----
+
+/// 列表行 JSON（console 与设备面共用）：不带正文；folder/pinned 为 B4 契约字段。
+fn note_summary_json(row: &crate::db::NoteRow) -> serde_json::Value {
+    json!({
+        "id": row.id,
+        "rev": row.rev,
+        "deleted": row.deleted,
+        "title": row.title,
+        "tags": crate::db::tags_array(&row.tags),
+        "folder": row.folder,
+        "pinned": row.pinned,
+        "mtimeMs": row.mtime_ms,
+        "size": row.size,
+        "updatedAt": row.updated_at,
+    })
+}
+
+/// 快照行 JSON：createdAt 为 Unix 秒（与 updatedAt 同口径）；列表不带正文，
+/// 单版（with_content）物化 content（UTF-8，非文本/缺失为 null）。pinned 不入
+/// 快照（restore 保留笔记当前置顶态）。
+fn version_json(ver: &crate::db::NoteVersion, with_content: bool) -> serde_json::Value {
+    let mut out = json!({
+        "rev": ver.rev,
+        "title": ver.title,
+        "tags": crate::db::tags_array(&ver.tags),
+        "folder": ver.folder,
+        "contentHash": ver.content_hash,
+        "createdAt": ver.created_at,
+    });
+    if with_content {
+        let content = ver
+            .content
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok().map(str::to_owned));
+        out["content"] = json!(content);
+    }
+    out
+}
+
+/// 设备面 409（与 sync_note_put 同形状：current 不带全文）。
+fn sync_conflict(rev: i64, updated_at: i64, content_hash: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "conflict",
+            "current": { "rev": rev, "updatedAt": updated_at, "contentHash": content_hash }
+        })),
+    )
+        .into_response()
+}
+
+/// GET /api/notes —— 设备面列表：q/tag/folder/includeDeleted 透传 note_list
+/// （folder 前缀过滤含子文件夹；pinned DESC + mtime DESC 排序），folders 为
+/// 现存文件夹全集（客户端建文件夹树）。
+async fn sync_notes_list(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let query = query.unwrap_or_default();
+    if sync_subject(&state, &headers, &query).is_none() {
+        return sync_unauthorized();
+    }
+    let q = params.get("q").map(String::as_str).unwrap_or("");
+    let tag = params.get("tag").map(String::as_str).unwrap_or("");
+    let folder = params.get("folder").map(String::as_str).unwrap_or("");
+    let include_deleted = matches!(
+        params.get("includeDeleted").map(String::as_str),
+        Some("1") | Some("true")
+    );
+    let db = state.hub.db();
+    let result = db
+        .note_list(q, tag, folder, include_deleted, 500)
+        .and_then(|rows| {
+            db.note_folders(include_deleted)
+                .map(|folders| (rows, folders))
+        });
+    match result {
+        Ok((rows, folders)) => {
+            let notes: Vec<serde_json::Value> = rows.iter().map(note_summary_json).collect();
+            Json(json!({ "notes": notes, "folders": folders })).into_response()
+        }
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/notes/{id} —— 设备面单篇全文（形状同 console note_json）。
+async fn sync_note_get(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let query = query.unwrap_or_default();
+    if sync_subject(&state, &headers, &query).is_none() {
+        return sync_unauthorized();
+    }
+    match state.hub.db().note_get(&id) {
+        Ok(Some(row)) => Json(note_json(&row)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "笔记不存在" })),
+        )
+            .into_response(),
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// DELETE /api/notes/{id} —— 默认软删墓碑（同 console 语义，正文保留供恢复）；
+/// ?hard=1 真删 notes 行+快照+孤儿 blob，change_log 出 purged 墓碑。
+async fn sync_note_delete(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let query = query.unwrap_or_default();
+    let Some(subject) = sync_subject(&state, &headers, &query) else {
+        return sync_unauthorized();
+    };
+    let hard = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .any(|(k, v)| k == "hard" && (v == "1" || v == "true"));
+    let db = state.hub.db();
+    if hard {
+        return match db.note_hard_delete(&id, &subject.0) {
+            Ok(true) => {
+                sync_audit(
+                    &state,
+                    &subject,
+                    "sync.note_hard_delete",
+                    json!({ "id": id }),
+                );
+                Json(json!({ "ok": true })).into_response()
+            }
+            Ok(false) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "笔记不存在" })),
+            )
+                .into_response(),
+            Err(cause) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": cause })),
+            )
+                .into_response(),
+        };
+    }
+    let row = match db.note_get(&id) {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "笔记不存在" })),
+            )
+                .into_response()
+        }
+        Err(cause) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": cause })),
+            )
+                .into_response()
+        }
+    };
+    if row.deleted {
+        return Json(json!({ "ok": true, "rev": row.rev, "updatedAt": row.updated_at }))
+            .into_response();
+    }
+    match db.note_put(
+        &id,
+        row.rev,
+        &row.title,
+        &row.tags,
+        &row.folder,
+        row.pinned,
+        b"",
+        true,
+        Some(row.mtime_ms),
+        &subject.0,
+    ) {
+        Ok(crate::db::SyncWrite::Applied { rev, updated_at }) => {
+            sync_audit(&state, &subject, "sync.note_delete", json!({ "id": id, "rev": rev }));
+            Json(json!({ "ok": true, "rev": rev, "updatedAt": updated_at })).into_response()
+        }
+        Ok(crate::db::SyncWrite::Conflict {
+            rev,
+            updated_at,
+            content_hash,
+        }) => sync_conflict(rev, updated_at, &content_hash),
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/notes/{id}/versions —— 快照列表（rev 降序，不带正文）。
+async fn sync_note_versions(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let query = query.unwrap_or_default();
+    if sync_subject(&state, &headers, &query).is_none() {
+        return sync_unauthorized();
+    }
+    let db = state.hub.db();
+    match db.note_get(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "笔记不存在" })),
+            )
+                .into_response()
+        }
+        Err(cause) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": cause })),
+            )
+                .into_response()
+        }
+    }
+    match db.note_versions(&id) {
+        Ok(versions) => {
+            let items: Vec<serde_json::Value> =
+                versions.iter().map(|v| version_json(v, false)).collect();
+            Json(json!({ "versions": items })).into_response()
+        }
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/notes/{id}/versions/{rev} —— 单版全文（版本对照）。
+async fn sync_note_version_get(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    axum::extract::Path((id, rev)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let query = query.unwrap_or_default();
+    if sync_subject(&state, &headers, &query).is_none() {
+        return sync_unauthorized();
+    }
+    let Ok(rev) = rev.parse::<i64>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "rev 必须是整数" })),
+        )
+            .into_response();
+    };
+    match state.hub.db().note_version_get(&id, rev) {
+        Ok(Some(ver)) => Json(version_json(&ver, true)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "版本不存在" })),
+        )
+            .into_response(),
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// restore 失败分类（双面共用核心，HTTP 形状各面自定）。
+enum RestoreFail {
+    NotFound,
+    VersionNotFound,
+    Conflict {
+        rev: i64,
+        updated_at: i64,
+        content_hash: String,
+    },
+    Db(String),
+}
+
+/// 版本恢复核心（B4 契约3）：把目标版内容作为新一次 put（rev+1）。
+/// base_rev 非 None 且 ≠ 当前 rev → Conflict（双面 409 语义同各自 note_put）。
+/// title/tags/folder 取快照，pinned 保留当前值，mtime 刷新，deleted=false
+/// （墓碑笔记借此复活）。成功进 change_log，同步端随增量收敛。
+fn note_restore_version(
+    state: &EdgeState,
+    id: &str,
+    rev: i64,
+    base_rev: Option<i64>,
+    updated_by: &str,
+) -> Result<(i64, i64), RestoreFail> {
+    let db = state.hub.db();
+    let row = db.note_get(id).map_err(RestoreFail::Db)?;
+    let Some(row) = row else {
+        return Err(RestoreFail::NotFound);
+    };
+    let ver = db.note_version_get(id, rev).map_err(RestoreFail::Db)?;
+    let Some(ver) = ver else {
+        return Err(RestoreFail::VersionNotFound);
+    };
+    if let Some(base) = base_rev {
+        if base != row.rev {
+            return Err(RestoreFail::Conflict {
+                rev: row.rev,
+                updated_at: row.updated_at,
+                content_hash: row.content_hash.clone(),
+            });
+        }
+    }
+    let body = ver.content.unwrap_or_default();
+    match db
+        .note_put(
+            id,
+            row.rev,
+            &ver.title,
+            &ver.tags,
+            &ver.folder,
+            row.pinned,
+            &body,
+            false,
+            None,
+            updated_by,
+        )
+        .map_err(RestoreFail::Db)?
+    {
+        crate::db::SyncWrite::Applied { rev, updated_at } => Ok((rev, updated_at)),
+        crate::db::SyncWrite::Conflict {
+            rev,
+            updated_at,
+            content_hash,
+        } => Err(RestoreFail::Conflict {
+            rev,
+            updated_at,
+            content_hash,
+        }),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct RestoreBody {
+    base_rev: Option<i64>,
+}
+
+/// POST /api/notes/{id}/versions/{rev}/restore —— body {baseRev} 可省略（空体容忍）；
+/// 200 {rev, updatedAt} / 409 同 sync_note_put（current 不带全文）。
+async fn sync_note_version_restore(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    axum::extract::Path((id, rev)): axum::extract::Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let query = query.unwrap_or_default();
+    let Some(subject) = sync_subject(&state, &headers, &query) else {
+        return sync_unauthorized();
+    };
+    let Ok(rev) = rev.parse::<i64>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "rev 必须是整数" })),
+        )
+            .into_response();
+    };
+    // 空体 = 省略 CAS 预检；非空必须是合法 JSON（Option<Json> 对空体+json 头会 400）。
+    let base_rev = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<RestoreBody>(&body) {
+            Ok(parsed) => parsed.base_rev,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "请求体不是合法 JSON" })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    match note_restore_version(&state, &id, rev, base_rev, &subject.0) {
+        Ok((new_rev, updated_at)) => {
+            sync_audit(
+                &state,
+                &subject,
+                "sync.note_version_restore",
+                json!({ "id": id, "fromRev": rev, "rev": new_rev }),
+            );
+            Json(json!({ "rev": new_rev, "updatedAt": updated_at })).into_response()
+        }
+        Err(RestoreFail::NotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "笔记不存在" })),
+        )
+            .into_response(),
+        Err(RestoreFail::VersionNotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "版本不存在" })),
+        )
+            .into_response(),
+        Err(RestoreFail::Conflict {
+            rev,
+            updated_at,
+            content_hash,
+        }) => sync_conflict(rev, updated_at, &content_hash),
+        Err(RestoreFail::Db(cause)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": cause })),
         )
@@ -866,6 +1328,9 @@ async fn sync_blob_get(
 }
 
 /// PUT /api/sync/blobs/{sha256} —— 预上传大件（sha256 必须与内容一致，同 hash 幂等）。
+/// 通用通道：>256KiB 笔记正文/技能差量包也走这里，默认不做内容类型门槛。
+/// B4：?image=1 启用图片魔数校验（png/jpeg/gif/webp，拒 SVG/文本/空 → 400），
+/// 与 console 图片上传同门槛；图片客户端应带此旗标。
 async fn sync_blob_put(
     State(state): State<Arc<EdgeState>>,
     headers: HeaderMap,
@@ -881,6 +1346,17 @@ async fn sync_blob_put(
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "sha256 必须是 64 位十六进制" })),
+        )
+            .into_response();
+    }
+    let image_mode = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .any(|(k, v)| k == "image" && (v == "1" || v == "true"));
+    if image_mode && image_mime(&body).is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "仅支持 png/jpeg/gif/webp 图片" })),
         )
             .into_response();
     }
@@ -1584,6 +2060,8 @@ fn note_json(row: &crate::db::NoteRow) -> serde_json::Value {
         "deleted": row.deleted,
         "title": row.title,
         "tags": crate::db::tags_array(&row.tags),
+        "folder": row.folder,
+        "pinned": row.pinned,
         "mtimeMs": row.mtime_ms,
         "size": row.size,
         "contentHash": row.content_hash,
@@ -1602,6 +2080,8 @@ fn note_json(row: &crate::db::NoteRow) -> serde_json::Value {
 struct ConsoleNoteBody {
     title: String,
     tags: Vec<String>,
+    folder: String,
+    pinned: bool,
     body: String,
     expected_revision: i64,
     mtime_ms: Option<i64>,
@@ -1629,7 +2109,9 @@ fn note_conflict(state: &EdgeState, id: &str) -> Response {
         .into_response()
 }
 
-/// GET /console/api/notes —— 列表：q 搜标题+正文（LIKE），tag 精确，includeDeleted 含墓碑。
+/// GET /console/api/notes —— 列表：q 搜标题+正文（LIKE），tag 精确，folder 前缀
+/// 过滤（含子文件夹），includeDeleted 含墓碑；pinned 优先排序；folders 为现存
+/// 文件夹全集（B4 文件夹树）。
 async fn console_notes_list(
     State(state): State<Arc<EdgeState>>,
     headers: HeaderMap,
@@ -1640,27 +2122,21 @@ async fn console_notes_list(
     }
     let q = params.get("q").map(String::as_str).unwrap_or("");
     let tag = params.get("tag").map(String::as_str).unwrap_or("");
+    let folder = params.get("folder").map(String::as_str).unwrap_or("");
     let include_deleted = params
         .get("includeDeleted")
         .is_some_and(|v| v == "1" || v == "true");
-    match state.hub.db().note_list(q, tag, include_deleted, 500) {
-        Ok(rows) => {
-            let notes: Vec<serde_json::Value> = rows
-                .iter()
-                .map(|row| {
-                    json!({
-                        "id": row.id,
-                        "rev": row.rev,
-                        "deleted": row.deleted,
-                        "title": row.title,
-                        "tags": crate::db::tags_array(&row.tags),
-                        "mtimeMs": row.mtime_ms,
-                        "size": row.size,
-                        "updatedAt": row.updated_at,
-                    })
-                })
-                .collect();
-            Json(json!({ "notes": notes })).into_response()
+    let db = state.hub.db();
+    let result = db
+        .note_list(q, tag, folder, include_deleted, 500)
+        .and_then(|rows| {
+            db.note_folders(include_deleted)
+                .map(|folders| (rows, folders))
+        });
+    match result {
+        Ok((rows, folders)) => {
+            let notes: Vec<serde_json::Value> = rows.iter().map(note_summary_json).collect();
+            Json(json!({ "notes": notes, "folders": folders })).into_response()
         }
         Err(cause) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1710,6 +2186,8 @@ async fn console_note_create(
         0,
         &payload.title,
         &tags,
+        &payload.folder,
+        payload.pinned,
         payload.body.as_bytes(),
         false,
         payload.mtime_ms,
@@ -1767,6 +2245,8 @@ async fn console_note_put(
         payload.expected_revision,
         &payload.title,
         &tags,
+        &payload.folder,
+        payload.pinned,
         payload.body.as_bytes(),
         false,
         payload.mtime_ms,
@@ -1789,15 +2269,45 @@ async fn console_note_put(
     }
 }
 
-/// DELETE /console/api/notes/{id} —— 软删（墓碑），复用 note_put deleted=true；已删幂等。
+/// DELETE /console/api/notes/{id} —— 默认软删（墓碑），复用 note_put deleted=true；
+/// 已删幂等。?hard=1 真删（B4 契约4）：notes 行+快照+孤儿 blob，change_log 出
+/// purged 墓碑传播到所有同步端。
 async fn console_note_delete(
     State(state): State<Arc<EdgeState>>,
     headers: HeaderMap,
+    RawQuery(query): RawQuery,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
     let Some(user) = session_auth(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, "未登录").into_response();
     };
+    let hard = query
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .any(|(k, v)| k == "hard" && (v == "1" || v == "true"));
+    if hard {
+        return match state.hub.db().note_hard_delete(&id, &user) {
+            Ok(true) => {
+                console_note_audit(
+                    &state,
+                    "note.hard_delete",
+                    json!({ "via": "console", "id": id, "user": user }),
+                );
+                Json(json!({ "ok": true })).into_response()
+            }
+            Ok(false) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "笔记不存在" })),
+            )
+                .into_response(),
+            Err(cause) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": cause })),
+            )
+                .into_response(),
+        };
+    }
     let row = match state.hub.db().note_get(&id) {
         Ok(Some(row)) => row,
         Ok(None) => {
@@ -1824,6 +2334,8 @@ async fn console_note_delete(
         row.rev,
         &row.title,
         &row.tags,
+        &row.folder,
+        row.pinned,
         b"",
         true,
         Some(row.mtime_ms),
@@ -1882,6 +2394,8 @@ async fn console_note_restore(
         row.rev,
         &row.title,
         &row.tags,
+        &row.folder,
+        row.pinned,
         &body,
         false,
         Some(row.mtime_ms),
@@ -1897,6 +2411,145 @@ async fn console_note_restore(
         }
         Ok(crate::db::SyncWrite::Conflict { .. }) => note_conflict(&state, &id),
         Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /console/api/notes/{id}/versions —— 快照列表（rev 降序，不带正文）。
+async fn console_note_versions(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if session_auth(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    }
+    let db = state.hub.db();
+    match db.note_get(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "笔记不存在" })),
+            )
+                .into_response()
+        }
+        Err(cause) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": cause })),
+            )
+                .into_response()
+        }
+    }
+    match db.note_versions(&id) {
+        Ok(versions) => {
+            let items: Vec<serde_json::Value> =
+                versions.iter().map(|v| version_json(v, false)).collect();
+            Json(json!({ "versions": items })).into_response()
+        }
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /console/api/notes/{id}/versions/{rev} —— 单版全文（版本对照）。
+async fn console_note_version_get(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    axum::extract::Path((id, rev)): axum::extract::Path<(String, String)>,
+) -> Response {
+    if session_auth(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    }
+    let Ok(rev) = rev.parse::<i64>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "rev 必须是整数" })),
+        )
+            .into_response();
+    };
+    match state.hub.db().note_version_get(&id, rev) {
+        Ok(Some(ver)) => Json(version_json(&ver, true)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "版本不存在" })),
+        )
+            .into_response(),
+        Err(cause) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": cause })),
+        )
+            .into_response(),
+    }
+}
+
+/// console 版本恢复体：expectedRevision 可省略（省略 = 不做客户端 CAS 预检）。
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct ConsoleRestoreBody {
+    expected_revision: Option<i64>,
+}
+
+/// POST /console/api/notes/{id}/versions/{rev}/restore —— 目标版内容作为新一次
+/// put（rev+1）；409 附服务端全文（走既有合并 UI）。body {expectedRevision} 可省略（空体容忍）。
+async fn console_note_version_restore(
+    State(state): State<Arc<EdgeState>>,
+    headers: HeaderMap,
+    axum::extract::Path((id, rev)): axum::extract::Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let Some(user) = session_auth(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "未登录").into_response();
+    };
+    let Ok(rev) = rev.parse::<i64>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "rev 必须是整数" })),
+        )
+            .into_response();
+    };
+    let base_rev = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<ConsoleRestoreBody>(&body) {
+            Ok(parsed) => parsed.expected_revision,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "请求体不是合法 JSON" })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    match note_restore_version(&state, &id, rev, base_rev, &user) {
+        Ok((new_rev, updated_at)) => {
+            console_note_audit(
+                &state,
+                "note.version_restore",
+                json!({ "via": "console", "id": id, "fromRev": rev, "rev": new_rev, "user": user }),
+            );
+            Json(json!({ "ok": true, "rev": new_rev, "updatedAt": updated_at })).into_response()
+        }
+        Err(RestoreFail::NotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "笔记不存在" })),
+        )
+            .into_response(),
+        Err(RestoreFail::VersionNotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "版本不存在" })),
+        )
+            .into_response(),
+        Err(RestoreFail::Conflict { .. }) => note_conflict(&state, &id),
+        Err(RestoreFail::Db(cause)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": cause })),
         )
@@ -2405,8 +3058,10 @@ async fn proxy(
     // /api/sync、/api/notes、/api/kv 是服务端本地的同步数据面（notes/kv/blob），
     // 未匹配的路径说明客户端请求了不存在的资源——绝不能 fallback 代理到在线
     // PC（会得到 PC 端的假 200 且不落库，BUG-2），直接 404。合法形态是注册路由
-    // （/api/sync/{changes,blobs}、/api/notes/{id}、/api/kv/{ns}/{key}），不受影响。
+    // （/api/sync/{changes,blobs}、/api/notes[/{id}[/versions[/{rev}[/restore]]]]、
+    // /api/kv/{ns}/{key}），不受影响。
     if path.starts_with("/api/sync/")
+        || path == "/api/notes"
         || path.starts_with("/api/notes/")
         || path.starts_with("/api/kv/")
     {
@@ -2843,10 +3498,13 @@ mod tests {
             updated_at: 100,
             title: "标题".into(),
             tags: tags.into(),
+            folder: "工作/项目".into(),
+            pinned: true,
             mtime_ms: 100_000,
             size: 2,
             content_hash: "hash".into(),
             content: Some(b"v2".to_vec()),
+            purged: false,
         }
     }
 
@@ -2867,6 +3525,29 @@ mod tests {
     }
 
     #[test]
+    fn 增量下发folder与pinned与purged() {
+        // B4 契约1/Lead 定案：folder:string、pinned:bool、purged:bool 恒下发。
+        let value = change_json(&note_change("[]"));
+        assert_eq!(value["folder"], "工作/项目");
+        assert_eq!(value["pinned"], true);
+        assert_eq!(value["purged"], false);
+        // 硬删合成墓碑：purged=true 且无正文。
+        let mut purged = note_change("[]");
+        purged.deleted = true;
+        purged.purged = true;
+        purged.title = String::new();
+        purged.folder = String::new();
+        purged.pinned = false;
+        purged.content = None;
+        let value = change_json(&purged);
+        assert_eq!(value["purged"], true);
+        assert_eq!(value["deleted"], true);
+        assert_eq!(value["folder"], "");
+        assert_eq!(value["pinned"], false);
+        assert_eq!(value["content"], serde_json::Value::Null);
+    }
+
+    #[test]
     fn 笔记行json契约() {
         let row = crate::db::NoteRow {
             id: "n-1".into(),
@@ -2874,6 +3555,8 @@ mod tests {
             deleted: false,
             title: "标题".into(),
             tags: r#"["工作"]"#.into(),
+            folder: "工作/项目".into(),
+            pinned: true,
             mtime_ms: 100_000,
             size: 2,
             content_hash: "hash".into(),
@@ -2883,6 +3566,8 @@ mod tests {
         };
         let value = note_json(&row);
         assert_eq!(value["tags"], json!(["工作"]));
+        assert_eq!(value["folder"], "工作/项目");
+        assert_eq!(value["pinned"], true);
         assert_eq!(value["content"], "v2");
         assert_eq!(value["mtimeMs"], 100_000);
         assert_eq!(value["updatedBy"], "user-1");
@@ -2893,6 +3578,50 @@ mod tests {
         let mut binary_row = row.clone();
         binary_row.content = Some(vec![0xff, 0xfe]);
         assert_eq!(note_json(&binary_row)["content"], serde_json::Value::Null);
+        // 列表行 JSON：带 folder/pinned，无正文。
+        let summary = note_summary_json(&list_row);
+        assert_eq!(summary["folder"], "工作/项目");
+        assert_eq!(summary["pinned"], true);
+        assert!(summary.get("content").is_none());
+    }
+
+    #[test]
+    fn 版本json契约() {
+        let ver = crate::db::NoteVersion {
+            note_id: "n-1".into(),
+            rev: 4,
+            title: "旧标题".into(),
+            tags: r#"["甲"]"#.into(),
+            folder: "工作".into(),
+            content_hash: "hash".into(),
+            body_blob_sha: String::new(),
+            created_at: 100,
+            content: Some("旧正文".as_bytes().to_vec()),
+        };
+        // 列表项：无 body 字段；createdAt 为 Unix 秒。
+        let list = version_json(&ver, false);
+        assert_eq!(list["rev"], 4);
+        assert_eq!(list["tags"], json!(["甲"]));
+        assert_eq!(list["folder"], "工作");
+        assert_eq!(list["contentHash"], "hash");
+        assert_eq!(list["createdAt"], 100);
+        assert!(list.get("content").is_none());
+        assert!(list.get("pinned").is_none());
+        // 单版全文：content 内联；非 UTF-8 → null。
+        let full = version_json(&ver, true);
+        assert_eq!(full["content"], "旧正文");
+        let mut binary = ver.clone();
+        binary.content = Some(vec![0xff, 0xfe]);
+        assert_eq!(
+            version_json(&binary, true)["content"],
+            serde_json::Value::Null
+        );
+        let mut missing = ver.clone();
+        missing.content = None;
+        assert_eq!(
+            version_json(&missing, true)["content"],
+            serde_json::Value::Null
+        );
     }
 
     #[test]

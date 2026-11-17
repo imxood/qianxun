@@ -74,3 +74,77 @@ export function isConflictBody(body: unknown): body is NoteConflictBody {
     typeof body === 'object' && body !== null && (body as NoteConflictBody).error === 'conflict'
   );
 }
+
+// ---- B4：文件夹树 / 置顶 / 图片引用（契约1/5/7） ----
+
+/** 文件夹路径归一：去首尾空白与 '/'，折叠重复 '/'；'' = 根。 */
+export function normalizeFolder(input: string): string {
+  return input
+    .trim()
+    .split('/')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join('/');
+}
+
+export interface FolderNode {
+  name: string;
+  /** 完整路径（服务端 folder 字段口径）。 */
+  path: string;
+  children: FolderNode[];
+}
+
+/** 文件夹路径集合 → 树：按 '/' 分层，同级按名称排序，去重。 */
+export function buildFolderTree(folders: string[]): FolderNode[] {
+  const roots: FolderNode[] = [];
+  const index = new Map<string, FolderNode>();
+  for (const raw of folders) {
+    const path = normalizeFolder(raw);
+    if (!path) continue;
+    const parts = path.split('/');
+    let prefix = '';
+    let siblings = roots;
+    for (const name of parts) {
+      prefix = prefix ? `${prefix}/${name}` : name;
+      let node = index.get(prefix);
+      if (!node) {
+        node = { name, path: prefix, children: [] };
+        index.set(prefix, node);
+        siblings.push(node);
+      }
+      siblings = node.children;
+    }
+  }
+  const sort = (nodes: FolderNode[]) => {
+    nodes.sort((a, b) => a.name.localeCompare(b.name));
+    for (const node of nodes) sort(node.children);
+  };
+  sort(roots);
+  return roots;
+}
+
+/** 文件夹重命名/移动（契约7：改 folder 字段后正常 PUT，无专用端点）。
+ *  from 及其子文件夹换到 to 前缀下；to='' 即移到根。无关路径原样返回。 */
+export function moveFolder(folder: string, from: string, to: string): string {
+  const source = normalizeFolder(from);
+  const target = normalizeFolder(to);
+  const current = normalizeFolder(folder);
+  if (!source || current === target) return current;
+  if (current === source) return target;
+  if (current.startsWith(`${source}/`)) {
+    const rest = current.slice(source.length + 1);
+    return target ? `${target}/${rest}` : rest;
+  }
+  return current;
+}
+
+/** 正文图片引用（契约5）：存储口径 qx-blob:<sha256>，跨端一致。 */
+export function blobRef(sha256: string): string {
+  return `qx-blob:${sha256}`;
+}
+
+/** 预览渲染前把 qx-blob:<64位小写hex> 解析为 console blob URL；
+ *  只改渲染输入，不改存储正文；非法引用原样保留。 */
+export function resolveBlobRefs(body: string): string {
+  return body.replace(/qx-blob:([0-9a-f]{64})/g, '/console/api/blobs/$1');
+}

@@ -115,7 +115,9 @@ export const api = {
 
   // ---- 笔记（docs/34 §3.1：写走与 PC/手机同一套 CAS）----
   notes: (query: NotesQuery = {}) =>
-    request<{ notes: NoteSummary[] }>(`/console/api/notes${toNotesQuery(query)}`),
+    request<{ notes: NoteSummary[]; folders: string[] }>(
+      `/console/api/notes${toNotesQuery(query)}`,
+    ),
   note: (id: string) => request<Note>(`/console/api/notes/${encodeURIComponent(id)}`),
   createNote: (input: NoteDraft) =>
     post<{ id: string; rev: number; updatedAt: number }>('/console/api/notes', input),
@@ -130,10 +132,31 @@ export const api = {
       `/console/api/notes/${encodeURIComponent(id)}`,
       { method: 'DELETE' },
     ),
+  /** 彻底删除（B4）：真删笔记+版本快照+孤儿 blob，不可恢复。 */
+  hardDeleteNote: (id: string) =>
+    request<{ ok: true }>(`/console/api/notes/${encodeURIComponent(id)}?hard=1`, {
+      method: 'DELETE',
+    }),
   restoreNote: (id: string) =>
     post<{ ok: true; rev: number; updatedAt: number }>(
       `/console/api/notes/${encodeURIComponent(id)}/restore`,
       {},
+    ),
+  /** 版本快照列表（B4）：rev 降序，不带正文。 */
+  noteVersions: (id: string) =>
+    request<{ versions: NoteVersion[] }>(
+      `/console/api/notes/${encodeURIComponent(id)}/versions`,
+    ),
+  /** 单版全文（版本对照用）。 */
+  noteVersion: (id: string, rev: number) =>
+    request<NoteVersionFull>(
+      `/console/api/notes/${encodeURIComponent(id)}/versions/${rev}`,
+    ),
+  /** 恢复某版 = 该版内容作为新一次 put（rev+1）；409 同 updateNote（合并 UI）。 */
+  restoreVersion: (id: string, rev: number, expectedRevision?: number) =>
+    post<{ ok: true; rev: number; updatedAt: number }>(
+      `/console/api/notes/${encodeURIComponent(id)}/versions/${rev}/restore`,
+      expectedRevision === undefined ? {} : { expectedRevision },
     ),
   /** 图片上传：raw bytes（服务端魔数校验 + sha256 去重）。 */
   uploadBlob: (file: Blob) =>
@@ -144,6 +167,7 @@ function toNotesQuery(query: NotesQuery): string {
   const params = new URLSearchParams();
   if (query.q) params.set('q', query.q);
   if (query.tag) params.set('tag', query.tag);
+  if (query.folder) params.set('folder', query.folder);
   if (query.includeDeleted) params.set('includeDeleted', '1');
   const text = params.toString();
   return text ? `?${text}` : '';
@@ -332,6 +356,8 @@ export interface AuditQuery {
 export interface NotesQuery {
   q?: string;
   tag?: string;
+  /** 文件夹前缀过滤（含子文件夹，B4）。 */
+  folder?: string;
   includeDeleted?: boolean;
 }
 
@@ -342,6 +368,9 @@ export interface NoteSummary {
   deleted: boolean;
   title: string;
   tags: string[];
+  /** 文件夹路径（''=根，B4 契约1）。 */
+  folder: string;
+  pinned: boolean;
   mtimeMs: number;
   size: number;
   updatedAt: number;
@@ -357,7 +386,24 @@ export interface Note extends NoteSummary {
 export interface NoteDraft {
   title: string;
   tags: string[];
+  folder?: string;
+  pinned?: boolean;
   body: string;
+}
+
+/** 版本快照列表项（B4）：无正文；createdAt 为 Unix 秒。 */
+export interface NoteVersion {
+  rev: number;
+  title: string;
+  tags: string[];
+  folder: string;
+  contentHash: string;
+  createdAt: number;
+}
+
+/** 单版全文（对照用）：content 非 UTF-8/缺失为 null。 */
+export interface NoteVersionFull extends NoteVersion {
+  content: string | null;
 }
 
 /** 409 冲突体：current 是服务端当前版本全文，供左右对照合并。 */

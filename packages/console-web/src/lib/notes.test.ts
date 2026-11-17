@@ -1,11 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
+  blobRef,
+  buildFolderTree,
   displayTitle,
   formatTags,
   insertText,
   isConflictBody,
+  moveFolder,
+  normalizeFolder,
   parseTags,
   prefixLines,
+  resolveBlobRefs,
   wrapSelection,
 } from './notes';
 
@@ -99,5 +104,75 @@ describe('isConflictBody', () => {
     expect(isConflictBody(null)).toBe(false);
     expect(isConflictBody('conflict')).toBe(false);
     expect(isConflictBody(undefined)).toBe(false);
+  });
+});
+
+describe('normalizeFolder', () => {
+  it('去首尾空白与斜杠，折叠重复分隔', () => {
+    expect(normalizeFolder(' /工作//项目/ ')).toBe('工作/项目');
+    expect(normalizeFolder('工作/ 项目 ')).toBe('工作/项目');
+    expect(normalizeFolder('///')).toBe('');
+    expect(normalizeFolder('')).toBe('');
+  });
+});
+
+describe('buildFolderTree', () => {
+  it('按路径分层，补齐中间层，同级排序去重', () => {
+    const tree = buildFolderTree(['工作/项目B', '生活', '工作/项目A', '工作', '工作/项目A']);
+    expect(tree.map((n) => n.path)).toEqual(['工作', '生活']);
+    const work = tree[0]!;
+    expect(work.children.map((n) => n.path)).toEqual(['工作/项目A', '工作/项目B']);
+    expect(work.children[0]?.children).toEqual([]);
+  });
+
+  it('空与根路径不入树', () => {
+    expect(buildFolderTree(['', '  ', '/'])).toEqual([]);
+  });
+});
+
+describe('moveFolder', () => {
+  it('本文件夹与子文件夹换前缀', () => {
+    expect(moveFolder('工作', '工作', '归档')).toBe('归档');
+    expect(moveFolder('工作/项目', '工作', '归档')).toBe('归档/项目');
+    expect(moveFolder('工作/项目/子', '工作', '归档')).toBe('归档/项目/子');
+  });
+
+  it('移到根（to 为空）', () => {
+    expect(moveFolder('工作/项目', '工作', '')).toBe('项目');
+    expect(moveFolder('工作', '工作', '')).toBe('');
+  });
+
+  it('无关路径原样；同前缀不同名不误伤', () => {
+    expect(moveFolder('生活', '工作', '归档')).toBe('生活');
+    expect(moveFolder('工作站', '工作', '归档')).toBe('工作站');
+  });
+
+  it('输入先归一', () => {
+    expect(moveFolder('/工作/项目/', '/工作/', '/归档/')).toBe('归档/项目');
+  });
+});
+
+describe('blobRef / resolveBlobRefs', () => {
+  const sha = 'a'.repeat(64);
+
+  it('存储口径 qx-blob:<sha256>', () => {
+    expect(blobRef(sha)).toBe(`qx-blob:${sha}`);
+  });
+
+  it('预览前解析为 console blob URL，不改存储正文', () => {
+    const body = `![图片](${blobRef(sha)})`;
+    expect(resolveBlobRefs(body)).toBe(`![图片](/console/api/blobs/${sha})`);
+    expect(body).toContain('qx-blob:');
+  });
+
+  it('非法引用原样保留（大写/短哈希/非 hex）', () => {
+    expect(resolveBlobRefs(`qx-blob:${'A'.repeat(64)}`)).toBe(`qx-blob:${'A'.repeat(64)}`);
+    expect(resolveBlobRefs('qx-blob:abc')).toBe('qx-blob:abc');
+    expect(resolveBlobRefs('qx-blob:')).toBe('qx-blob:');
+  });
+
+  it('既有 http/站内 URL 不受影响', () => {
+    const body = '![图](/console/api/blobs/x) ![外](https://example.com/a.png)';
+    expect(resolveBlobRefs(body)).toBe(body);
   });
 });
