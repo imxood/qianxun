@@ -384,13 +384,13 @@ tag `dsh-v0.2.1-alpha.1`），千寻版本号 `0.7.0` → `0.8.0`。锚点代号
 （`--profile web --no-open --host 127.0.0.1 --port N` + `DSH_HOME`/`DSH_DESKTOP`/
 `QIANXUN_VERSION`）拉起：
 
-| 契约项 | 结果 |
-| --- | --- |
-| 安装 | ✅ 14.6s，`allowBuilds` 白名单命中（node-pty / koffi / protobufjs / subprocess-local 全跑完） |
-| 就绪行 | ✅ 仍是 `dsh web: http://127.0.0.1:17999/?token=…`，`readiness::parse` 原样吃下 |
-| cookie 兑换 | ✅ `GET {ready_url}` → `303` + `set-cookie: dsh-auth-…`，前缀常量仍有效 |
-| 鉴权强制 | ✅ 带 cookie 过 401 落到路由（404），不带 cookie 直接 401 |
-| 页面引导 | ✅ `__DSH_BOOT__` 正常，条目含新增的 `dsh-client-ui-schedule` |
+| 契约项      | 结果                                                                                          |
+| ----------- | --------------------------------------------------------------------------------------------- |
+| 安装        | ✅ 14.6s，`allowBuilds` 白名单命中（node-pty / koffi / protobufjs / subprocess-local 全跑完） |
+| 就绪行      | ✅ 仍是 `dsh web: http://127.0.0.1:17999/?token=…`，`readiness::parse` 原样吃下               |
+| cookie 兑换 | ✅ `GET {ready_url}` → `303` + `set-cookie: dsh-auth-…`，前缀常量仍有效                       |
+| 鉴权强制    | ✅ 带 cookie 过 401 落到路由（404），不带 cookie 直接 401                                     |
+| 页面引导    | ✅ `__DSH_BOOT__` 正常，条目含新增的 `dsh-client-ui-schedule`                                 |
 
 结论：**千寻依赖的那几条外部契约全部未变**。余下风险只在 DOM 层
 （mobile-access `custom.js` 注入）与千寻自身 UI，需要真机过一遍。
@@ -420,7 +420,7 @@ npm warn allow-scripts @pnpm/win-x64@11.7.0 has no allow-scripts config in the p
 
 npm 给的补救是让用户敲 `npm approve-scripts`——桌面上没人会敲。CLI flag 也不通：
 `npm install --allow-scripts=@pnpm/exe` 在 project-scoped 安装下被 npm 直接拒
-（*"not allowed in project-scoped installs"*），它要求写进清单或 `.npmrc`。
+（_"not allowed in project-scoped installs"_），它要求写进清单或 `.npmrc`。
 
 所以在 `install::ensure_pnpm_tool` 里、npm 安装之前先把条目合进
 `<pnpm_tool_dir>/package.json` 的 `allowScripts`（`crate::atomic::write`）：键取
@@ -472,13 +472,13 @@ npm 装完保留了该字段，pnpm 走 pnpm 11.7.0 正常落位。
 - [ ] Rust 全量 `cargo fmt` + `clippy -D warnings` + `test` ✅（431 passed / 0 failed / 6 ignored，含新增的两条白名单单测）
 - [ ] 前端 `svelte-check` ✅（0 error）、`vitest` ✅（297 passed）、资产校验 ✅
 - [ ] 前端 `prettier` / `eslint` ❌ **分支既有欠账，非本次引入**：`mobile-flutter/`
-  下 `scripts/probe_dom_structure.js` 用 Python 式 `"""` 开头（prettier/eslint 都解析
-  不了）、`qx-mobile/custom.js` 与 `.tmp/probe_*.js` 有 unused var，共 27 error。
-  发版前要么把那批探针挪出 lint 范围，要么修成合法 JS。
+      下 `scripts/probe_dom_structure.js` 用 Python 式 `"""` 开头（prettier/eslint 都解析
+      不了）、`qx-mobile/custom.js` 与 `.tmp/probe_*.js` 有 unused var，共 27 error。
+      发版前要么把那批探针挪出 lint 范围，要么修成合法 JS。
 - [x] **npm allow-scripts 门禁消噪** ✅（代码 + 真机都过了）：见上节第 1 条。
 - [ ] DSH `0.2.1-alpha.1` 真机验收：启动 / 搜索 / 抓取 / 网关代持 / 插件市场安装→重启→卸载
 - [ ] **mobile-access 回归**（最脆的一环：`custom.js` 靠注入 DOM 进 DSH 页面，
-  DSH web UI 一改就碎）——`window.qxMobile.register` 仍被调用 + 真机窄屏排版
+      DSH web UI 一改就碎）——`window.qxMobile.register` 仍被调用 + 真机窄屏排版
 - [ ] pinned 插件 `@liustack/modsearch@5.10.3` 在 0.2.1 上验证（`stats` → `activity`/`usage` 拆分会打到它）
 - [x] **僵尸钉版的清理入口** ✅（代码 + 真机都过了）：新增 `market::market_unpin`
       与插件页「取消钉版」按钮（见上节第 2 条）。生产 `.qianxun\settings.json` 里
@@ -512,11 +512,11 @@ npm 装完保留了该字段，pnpm 走 pnpm 11.7.0 正常落位。
 
 ### 契约面核验
 
-| 契约项 | 结果 |
-| --- | --- |
-| `dsh-client-connection`（回环代理鉴权） | ✅ exports 未变 |
-| `dsh-home-paths` / `dsh-app-boot` / `dsh-web-app` | ✅ exports 未变 |
-| 顶层 `exports` / `bin` | ✅ 逐键 diff 无差异 |
+| 契约项                                            | 结果                |
+| ------------------------------------------------- | ------------------- |
+| `dsh-client-connection`（回环代理鉴权）           | ✅ exports 未变     |
+| `dsh-home-paths` / `dsh-app-boot` / `dsh-web-app` | ✅ exports 未变     |
+| 顶层 `exports` / `bin`                            | ✅ 逐键 diff 无差异 |
 
 结论：**千寻依赖的外部契约全部未变**。余下风险仍在 DOM 层（mobile-access
 `custom.js` 注入）与千寻自身 UI，需要真机过一遍。
@@ -642,7 +642,7 @@ ADR-015 属**锚点切换**：改钉版 + 跑千寻自身回归；全套 DSH 真
 - [x] Rust `fmt --check` + `clippy --all-targets -D warnings` + `test --workspace` ✅
       （2026-11-03 三项 rc=0 全绿；fmt 用 --check 非侵入模式，避免连带重排
       工作区在制的 remote/* 代码；上一版记录的 `intel::fetch::rss解析完整条目
-      并过滤过期` 本轮亦转绿——在制的 intel/fetch.rs 已把写死日历日期的 fixture
+并过滤过期` 本轮亦转绿——在制的 intel/fetch.rs 已把写死日历日期的 fixture
       改为按当前时钟动态生成，修复归属在制工作，未计入本次提交）
 - [ ] DSH `0.2.2-alpha.3` 真机验收：启动 / 搜索 / 抓取 / 网关代持 / 插件市场安装->重启->卸载
 - [ ] **mobile-access 回归**（`custom.js` 靠 DOM 注入，DSH web UI 一改就碎）
@@ -673,7 +673,7 @@ ADR-015 属**锚点切换**：改钉版 + 跑千寻自身回归；全套 DSH 真
 - [x] 双源可解析 ✅（npmjs 与 npmmirror 均已同步 `0.2.2-rc.1`，2026-11-05 实测）
 - [x] Rust `fmt --check` + `clippy --all-targets -D warnings` + `test --workspace` ✅
       （2026-11-05 三项 rc=0 全绿；fmt 首轮抓到两处我方反代修复引入的格式
-       问题——gateway.rs 分支花括号、proxy.rs 超宽行——已修，未触碰在制代码）
+      问题——gateway.rs 分支花括号、proxy.rs 超宽行——已修，未触碰在制代码）
 - [ ] DSH `0.2.2-rc.1` 真机验收：启动 / 搜索 / 抓取 / 网关代持 / 插件市场安装->重启->卸载
 - [ ] **mobile-access 回归**（`custom.js` 靠 DOM 注入，DSH web UI 一改就碎）
 
@@ -733,10 +733,16 @@ rc 递版——千寻侧与 cordis 插件协议相关的面（插件加载器、
 - [x] 改版本落点之 `src-tauri/src/harness/install.rs` 的 `PINNED_VERSION`
       `0.2.2-rc.1` -> `0.2.2-rc.2` ✅（2026-11-12，用户指示；`install_spec()`
       及全部引用点随常量自动生效，无需散改）
-- [ ] 其余 3 个版本落点（千寻自身版本号，随发版递增时同步）：
+- [x] 其余 3 个版本落点（千寻自身版本号，随发版递增时同步）：
       root `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`
-- [ ] 千寻版本号递增（`0.9.2` -> `0.9.3`；若届时锚点仍为 DSH `0.2.2` 则属
+      ✅（2026-11-15，随 V0.9.3 一起改到 `0.9.3`；`src-tauri/Cargo.lock` 的
+      `qianxun` 包条目同步 `0.9.3`；mobile 系元数据未动，发版时同步）
+- [x] 千寻版本号递增（`0.9.2` -> `0.9.3`；若届时锚点仍为 DSH `0.2.2` 则属
       ADR-015 的千寻修订号，只跑千寻自身回归；若上游改锚点则按锚点切换做全套）
+      ✅（2026-11-15，锚点仍是 DSH `0.2.2` → 属千寻修订号；用户 2026-11-15
+      在「修订号 +1」与「小版本 +1」两个选项中选定**修订号 +1**（0.9.3），
+      理由：ADR-015 里主版本号第二位绑定 DSH 锚点代号，`0.10.x` 意味着锚点
+      已切到 DSH `0.3.x`，与本次仍是 `0.2.2` 锚点矛盾）
 - [ ] 门禁：`cargo fmt --check` -> `cargo clippy --all-targets -- -D warnings`
       -> `cargo test --workspace`
 - [ ] `pnpm tauri build` 出安装包，用户自行安装验证
@@ -749,7 +755,7 @@ rc 递版——千寻侧与 cordis 插件协议相关的面（插件加载器、
 - **网页搜索默认提供方改用 DeepSeek Search API**（「旧提供方和自定义配置需按
   升级指南调整」）：千寻在 `src-tauri/src/websearch/commands.rs:212-216` 往 DSH
   的 `web` 插件 config 写 `searchProvider: qx-websearch` + `fetchProvider:
-  qx-websearch`（PATCH_MARK / FETCH_MARK 见 `commands.rs:23-26`），插件侧在
+qx-websearch`（PATCH_MARK / FETCH_MARK 见 `commands.rs:23-26`），插件侧在
   `packages/websearch/dsh/index.js:134-198` 通过
   `ctx.web.registerSearchProvider` / `ctx.web.registerFetchProvider` 注册提供方。
   查 rc.2 源码 `docs/subsystems/web.zh.md:130,179,188`：**四个接口与配置键
@@ -762,6 +768,186 @@ rc 递版——千寻侧与 cordis 插件协议相关的面（插件加载器、
 - AgentTeam 改用统一具名子代理、中断工具默认关闭；工具失败给出更明确的错误
   类型与代码；Session 支持批量追加事件——影响自定义插件/SDK 集成，千寻目前无
   相关自定义，暂无影响面。
+
+## V0.9.3 · DSH 0.2.2-rc.2 -> 0.2.2-rc.3（同锚点修订，2026-11-15）
+
+**目标**：锚点仍是 DSH `0.2.2`，钉版从 `0.2.2-rc.2` 递到 `0.2.2-rc.3`，千寻
+版本号 `0.9.2` -> `0.9.3`。按 ADR-015 属**千寻修订号**：同锚点 DSH 升级，跑
+千寻自身回归 + 依赖树 diff，不做全套 DSH 真机重验。
+
+### 依赖树实测（npm registry diff，2026-11-15）
+
+顶层依赖 90 -> 91：
+
+- **移除 0 个**；
+- **新增 1 个**：`@deepseek-ai/dsh-deepseek-chat-import`（DeepSeek 聊天记录
+  导入能力包，千寻未直接引用；由上游本体包拉起）；
+- 82 个 `@deepseek-ai/dsh-*` 子包 `0.2.2-rc.2` -> `0.2.2-rc.3`（除新增项外
+  无其它增删，版本约束形态不变）；
+- **上游基座不动**：`cordis ~4.1.0`、`schemastery ~3.19.0`、
+  `cordis-plugin-timer ~1.2.0`、`cordis-plugin-loader ~1.1.0`、
+  `cordis-plugin-include ~1.1.0`、`js-yaml ^4.3.2`、`commander ^15.0.0`、
+  `node-addon-require-builtin ^0.1.9`——与 rc.2 逐项相同。
+
+### 双源可解析（2026-11-15 实测）
+
+- npmjs：`registry.npmjs.org/@deepseek-ai/dsh/0.2.2-rc.3` -> HTTP 200，
+  `version: 0.2.2-rc.3`，`fileCount: 532`；
+- npmmirror：`registry.npmmirror.com/@deepseek-ai/dsh/0.2.2-rc.3` -> HTTP 200，
+  同一 shasum `503dbd88f4be3d7fd4129315f7b7a0cfd74cdbf7`（两源同包）；
+- dist-tags：`next: 0.2.2-rc.3`、`latest: 0.2.2-rc.1`、`alpha: 0.2.2-alpha.3`
+  ——`latest` 尚未指向 rc.3，**必须继续钉死精确版本**，绝不 `latest`。
+
+### 落地项
+
+- [x] `install::PINNED_VERSION` 由 `0.2.2-rc.2` 升到 `0.2.2-rc.3` ✅（代码侧，
+      `src-tauri/src/harness/install.rs:36`；`install_spec()` 与全部引用点随常量
+      自动生效，无需散改）
+- [x] 千寻版本号 `0.9.2` -> `0.9.3` ✅（包元数据：root `package.json`、
+      `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`；`src-tauri/Cargo.lock`
+      的 `qianxun` 条目同步；mobile 系元数据未动，发版时同步）
+- [x] 版本号语义确认（用户 2026-11-15）：锚点未变（仍是 DSH `0.2.2`），属
+      **千寻修订号**，`0.9.2` -> `0.9.3`；用户明确在「修订号 +1 / 小版本 +1」
+      之间选了修订号——`0.10.x` 按 ADR-015 意味着锚点已切到 DSH `0.3.x`，
+      与本次事实矛盾
+- [x] 依赖树 diff ✅（见上）
+- [x] Rust `fmt --check` + `clippy --all-targets -D warnings` + `test --workspace` ✅
+      （2026-11-15 三项 rc=0 全绿；日志 `.tmp/logs/gate_dsh_rc3_20261115-210419.log`）
+- [x] `pnpm tauri build` 出安装包 ✅（2026-11-15 rc=0，NSIS，11.31 MiB，产物
+      `src-tauri/target/release/bundle/nsis/qianxun_0.9.3_x64-setup.exe`；日志
+      `.tmp/logs/tauri_build_20261115-210626.log`；用户自行安装验证）
+- [x] **本机托管 runtime 已升级到 rc.3** ✅（2026-11-15 用户重装 0.9.3 后闭环）
+- [x] 升级链路（日志 `~/.qianxun/logs/qianxun.log`，21:09:19 → 21:10:09）：版本闸门按设计拦住了旧 runtime，并在同一次启动里自动完成重装放行（不需要人工去「环境」页点）。
+
+  ```text
+  DSH 版本不匹配：dir=…\dsh-runtime installed=Some("0.2.2-alpha.3") required=0.2.2-rc.3
+  自启 DSH 失败：DSH 版本不匹配：千寻要求 0.2.2-rc.3，当前 0.2.2-alpha.3。请到「环境」页点重装
+  正在安装 @deepseek-ai/dsh@0.2.2-rc.3 到 C:\Users\maxu\.qianxun\dsh-runtime
+  + @deepseek-ai/dsh 0.2.2-rc.3
+  @deepseek-ai/dsh 安装完成
+  [DSH] 启动
+  [DSH] 已就绪（http://127.0.0.1:56095），pid 19316
+  网关已向 DSH 兑换登录 cookie
+  ```
+
+- [x] 落地实测：`~/.qianxun/dsh-runtime/node_modules/@deepseek-ai/dsh/package.json` version = `0.2.2-rc.3`；`.pnpm` 存储 327 个 `@deepseek-ai+dsh-*` 目录、`dsh-deepseek-chat-import@0.2.2-rc.3` 在位，DSH 子包版本集合仅 `0.2.2-rc.3`（基座 cordis 4.1.0 / schemastery 3.19.0 / cordis-plugin-* 等非 DSH 包保持原值）。
+- [x] 安装版 exe 版本资源 `productversion = 0.9.3.0`（`~/AppData/Local/qianxun/qianxun.exe`）；harness checkout 路径随升级变化（`@deepseek-ai+dsh-harness-de_c097603…` → `…de_df80f6ae…`）。
+- [ ] **dev 根 runtime 仍是旧版**：`~/.qianxun_dev/dsh-runtime` 里 `@deepseek-ai/dsh` 为 `0.2.2-rc.2`（用户 2026-11-15 重装的是正式根；dev 根 = debug 构建数据根，见 `src-tauri/src/paths.rs:5,30-34`）。自管模式的版本闸门是**精确相等**（不同于外部模式的 `external_version_compatible` 只比三段数字，见 `src-tauri/src/harness/mod.rs:245-250`），故 rc.2 对 rc.3 会被判不匹配——跑 `pnpm dev` 前需要用 debug 版触发一次同样的自动重装。
+- [ ] DSH `0.2.2-rc.3` 真机验收：启动 / 搜索 / 抓取 / 网关代持 / 插件市场安装->重启->卸载
+- [ ] **mobile-access 回归**（`custom.js` 靠 DOM 注入，DSH web UI 一改就碎）
+- [ ] **websearch 回归**（rc.2 遗留项，rc.3 继续挂账；rc.3 依赖树未动
+      `dsh-web-app` 的提供方接口，但仍需真机确认 `registerSearchProvider` /
+      `registerFetchProvider` 两个钩子行为不变）
+
+## V0.9.4 · DSH 0.2.2-rc.3 -> 0.2.2-rc.5（同锚点修订，2026-11-20）
+
+**目标**：锚点仍是 DSH `0.2.2`，钉版从 `0.2.2-rc.3` 递到 `0.2.2-rc.5`（跨过 rc.4），
+千寻版本号 `0.9.3` -> `0.9.4`。按 ADR-015 属**千寻修订号**：同锚点 DSH 升级，跑
+千寻自身回归 + 依赖树 diff，不做全套 DSH 真机重验。
+
+### 依赖树实测（npm registry diff，2026-11-20）
+
+顶层依赖 91 -> 91：
+
+- **新增 0 个**；
+- **移除 0 个**；
+- 83 个 `@deepseek-ai/dsh-*` 子包 `0.2.2-rc.3` -> `0.2.2-rc.5`（版本约束形态不变）；
+- **上游基座不动**：`cordis ~4.1.0`、`schemastery ~3.19.0`、
+  `cordis-plugin-timer ~1.2.0`、`cordis-plugin-loader ~1.1.0`、
+  `cordis-plugin-include ~1.1.0`、`js-yaml ^4.3.2`、`commander ^15.0.0`、
+  `node-addon-require-builtin ^0.1.9`——与 rc.3 逐项相同。
+
+### 双源可解析（2026-11-20 实测）
+
+- npmjs：`registry.npmjs.org/@deepseek-ai/dsh/0.2.2-rc.5` -> HTTP 200，
+  `version: 0.2.2-rc.5`，shasum `b540ae0577939a34c43fdc6bf44f034b2de040e5`，
+  `fileCount: 536`；
+- npmmirror：同版本 HTTP 200，**同一 shasum**（两源同包）；
+- dist-tags（两源一致）：`latest: 0.2.2-rc.5`、`next: 0.2.2-rc.5`、
+  `alpha: 0.2.2-alpha.3`——`latest` 已指向 rc.5，但预发布期 `latest` 会漂移，
+  千寻**继续钉死精确版本**，绝不 `latest`；
+- 相邻版本 shasum 对照：rc.4 `3906b6f86a36c25475da1a8aec6d9095f5a06b0b`（534 files）、
+  rc.3 `503dbd88f4be3d7fd4129315f7b7a0cfd74cdbf7`（532 files）。
+
+### 上游 rc.3 -> rc.5 的变更对千寻的影响面（2026-11-20 勘察）
+
+- 上游 tag：`dsh-v0.2.2-rc.4`、`dsh-v0.2.2-rc.5`（本地
+  `E:\develop\dsh-workspace\deepseek-harness` 已 fetch 到；rc.4=3f321d32bf，
+  rc.5=9c2670d3bc，均为 release merge）；
+- rc.4 唯一升级指南 `docs/upgrade-guide/v0.2.2-rc.4/web-search-deepseek-model-default/guide.zh.md`：
+  基础组合不再固定 `web.searchProvider`，改由 dsh-web 按模型路由自动选
+  （`deepseek-official` / `deepseek-account` 路由用 Messages 搜索 `deepseek-official`，
+  其它路由仍用 `deepseek-search-api`）；**自行设置 `web.searchProvider` 的 profile 不受影响**。
+  rc.5 无独立升级指南；
+- 代码面：`packages/web/web/src/index.ts` +48 行、`types.ts` +6 行——
+  `registerSearchProvider` / `registerFetchProvider` **签名未变**，只是选择规则加了
+  `preferredId`（`DEEPSEEK_MODEL_ROUTES = {'deepseek-official','deepseek-account'}`、
+  `DEEPSEEK_ROUTE_SEARCH_PROVIDER='deepseek-official'`、
+  `OTHER_ROUTE_SEARCH_PROVIDER='deepseek-search-api'`）；`WebSearchRequest` 新增可选
+  `readonly llmProvider?: string`；
+- 千寻侧：`src-tauri/src/websearch/commands.rs:23-26` 显式写
+  `searchProvider: qx-websearch` + `fetchProvider: qx-websearch`
+  （PATCH_MARK / FETCH_MARK）→ **rc.4 的默认值变化不影响千寻**；
+- 市场兼容判定：`src-tauri/src/market/registry.rs:138-169` `compatibility()` 对预发布
+  同时试「原样」与「去预发布」两形态匹配，rc.5 与 rc.3 语义一致，**无需改代码**；
+- 代码内无其它硬编码 rc 版本：`src/` 与 `packages/` 全量 grep `0.2.2-rc.[0-9]+` 零命中
+  （其余命中在 docs/ 与 mobile-flutter 测试夹具）。
+
+### 落地项
+
+- [x] `install::PINNED_VERSION` 由 `0.2.2-rc.3` 升到 `0.2.2-rc.5` ✅
+      （`src-tauri/src/harness/install.rs:36`；`install_spec()` 与所有引用点随常量自动生效：
+      `src-tauri/src/harness/mod.rs:243-250` 版本闸门（自管模式**精确相等** / 外部模式
+      `external_version_compatible` 只比三段数字）、`src-tauri/src/market/registry.rs:12,87,155`、
+      `src-tauri/src/remote/online.rs:360` 的 hello meta.dsh）
+- [x] 千寻版本号 `0.9.3` -> `0.9.4` ✅（包元数据：root `package.json`、
+      `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`；`src-tauri/Cargo.lock` 的
+      `qianxun` 条目随 cargo 构建同步；mobile 系元数据未动，发版时同步）
+- [x] 依赖树 diff ✅（见上）
+- [x] Rust 门禁 `fmt --check` + `clippy --all-targets -D warnings` + `test --workspace` ✅
+      （2026-11-20 三项 rc=0 全绿；日志 `.tmp/logs/gate_dsh_rc5_20261120-225546.log`）
+- [x] 前端单测 `vitest run` ✅（2026-11-20 rc=0，48 个文件 / 477 用例全过；
+      `svelte-check` rc=0）
+- [x] `pnpm tauri build` 出安装包 ✅（2026-11-20 rc=0，NSIS，11.53 MiB，产物
+      `src-tauri/target/release/bundle/nsis/qianxun_0.9.4_x64-setup.exe`，
+      sha256 `ff94b6813d20a23225cbaea11edad82b588de40187a837918a7d18bc5caf4890`；
+      主程序 `src-tauri/target/release/qianxun.exe` 36.07 MiB；日志同上门禁日志）
+- [ ] **本机托管 runtime 升级到 rc.5**（用户重装后闭环；dev 根
+      `~/.qianxun_dev/dsh-runtime` 仍是 rc.2，跑 `pnpm dev` 前需用 debug 版触发一次自动重装）
+- [ ] DSH `0.2.2-rc.5` 真机验收：启动 / 搜索 / 抓取 / 网关代持 / 插件市场安装->重启->卸载
+- [ ] **websearch 回归**（rc.2 起挂账；依赖树未动 `dsh-web-app` 的提供方接口，但仍需真机
+      确认 `registerSearchProvider` / `registerFetchProvider` 两个钩子行为不变）
+- [ ] **mobile-access 回归**（`custom.js` 靠 DOM 注入，DSH web UI 一改就碎）
+
+### 门禁现状备注（与本次升级无关的既有红）
+
+当前工作树含用户 WIP，`pnpm check` 的 prettier / eslint 段在本次升级**之前**即为红：
+上百个文件未格式化（`mobile-flutter/**`、`src/lib/notes/**` 等），且
+`mobile-flutter/scripts/probe_dom_structure.js` 实为 Python 脚本、prettier 与 eslint
+均无法解析（eslint 共 136 个报错，主要来自 `mobile-flutter/scripts/*`、
+`src/components/CommandPalette.svelte`、`src/features/search/{FilesPage,PreviewPane}.svelte`）。
+**未动前端格式化**，避免污染用户 WIP。
+
+Rust 侧为让 release 门禁可跑，做了以下**纯机械/无语义**修复（均与 DSH 升级无关）：
+
+- `cargo fmt --all` 机械修平 12 个文件（`src-tauri/src/sync/remote.rs`、
+  `src-tauri/src/notes/{commands,library,remote_api}.rs`、
+  `src-tauri/src/search/commands.rs`、`src-tauri/src/{cred,diagnostics,settings}.rs`、
+  `src-tauri/crates/qx-server/src/{db,hub,web}.rs`、
+  `src-tauri/crates/qx-server/tests/integration.rs`）；
+- clippy `type_complexity`：`src-tauri/crates/qx-server/src/db.rs` 引入
+  `type NoteSnapshotRow`；
+- clippy `doc_lazy_continuation`：`src-tauri/crates/qx-server/src/web.rs` 列表续行缩进；
+- clippy `dead_code`：`src-tauri/src/notes/commands.rs` 的 `parse_frontmatter` /
+  `compose_frontmatter` 加 `#[cfg(test)]`（二者仅被测试模块调用）；
+- clippy `unused_variables`：`src-tauri/src/notes/remote_api.rs` 的
+  `notes_versions` / `notes_restore_version` 保留 `vault` 形参名（前端
+  `src/lib/notes/VersionDrawer.svelte` 仍传 `vault`，改名会断 IPC 契约），
+  加 `#[allow(unused_variables)]`；
+- clippy `non_snake_case`：测试函数 `恢复CAS与本地revs不动` → `恢复cas与本地revs不动`；
+- 前端合同漂移：`src/lib/ipc/contract.ts` 补 `'superpowers_deploy'` /
+  `'superpowers_status'`（Rust 侧 `src-tauri/src/superpowers/commands.rs:61,70` 已有，
+  TS 侧缺）→ `src/lib/ipc/contract.test.ts` 恢复全绿。
 
 ## 里程碑间的纪律
 
