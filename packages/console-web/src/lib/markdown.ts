@@ -33,7 +33,9 @@ marked.use({
     image({ href, title, text }) {
       if (!safeHref(href)) return escapeHtml(text);
       const t = title ? ` title="${escapeHtml(title)}"` : '';
-      return `<img src="${escapeHtml(href)}" alt="${escapeHtml(text)}"${t} loading="lazy" />`;
+      // ⛔ 不用 loading="lazy"：未加载的 img 无固有尺寸会塌成 0×0，
+      // lazy 判定「不在视口」永不发起请求（2026-11-17 真机抽查实测）。
+      return `<img src="${escapeHtml(href)}" alt="${escapeHtml(text)}"${t} style="max-width:100%;height:auto" />`;
     },
   },
 });

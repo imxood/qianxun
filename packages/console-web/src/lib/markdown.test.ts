@@ -50,6 +50,9 @@ describe('renderMarkdown', () => {
   it('图片：站内 blob 地址保留，危险地址只留替代文本', () => {
     const ok = renderMarkdown('![截图](/console/api/blobs/abc123)');
     expect(ok).toContain('<img src="/console/api/blobs/abc123"');
+    // 0×0 塌陷 + lazy = 永不加载（真机抽查缺陷），故禁 lazy 且给自适应尺寸。
+    expect(ok).not.toContain('loading="lazy"');
+    expect(ok).toContain('max-width:100%');
     const bad = renderMarkdown('![x](javascript:alert(1))');
     expect(bad).not.toContain('<img');
     expect(bad).toContain('x');
