@@ -300,9 +300,9 @@ export interface LayaStatus {
 
 /** Qwen3.8-Flash-Next 本地模型服务（Strata 引擎，OpenAI/Anthropic 兼容）配置。 */
 export interface QwenSettings {
-  /** Strata 程序本体目录（含 .venv\Scripts\python.exe 与 serve\server.py）。 */
+  /** Strata 程序本体目录（含 serve\server.py 与 Python 运行时）。 */
   strataHome: string;
-  /** 引擎配置：绝对路径，或相对 strataHome 的文件名（规范档在 D:\AI\Strata\strata-iq2_xs.json）。 */
+  /** 引擎配置：绝对路径，或相对 strataHome 的文件名（规范档在 D:\AI\Strata\strata-iq3_xxs.json）。 */
   config: string;
   port: number;
 }

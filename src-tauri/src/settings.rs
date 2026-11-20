@@ -36,8 +36,10 @@ const LEGACY_LLAMA_SERVER_PORT: u16 = 17230;
 
 /// Qwen3.8 引擎配置的规范路径：部署方案（另一会话）已把配置迁到
 /// D:\AI\Strata 并做硬件校准，E:\git\ai\Strata 下的同名文件是过时副本、
-/// 不再修改——千寻的默认值必须指向 D 盘这份。
-pub const DEFAULT_QWEN_CONFIG: &str = "D:\\AI\\Strata\\strata-iq2_xs.json";
+/// 不再修改——千寻的默认值必须指向 D 盘这份。2026-11-18 起指向
+/// `strata-iq3_xxs.json`（1 路 × 262144 上下文，单任务档）：旧的
+/// `strata-iq2_xs.json` 已不存在（IQ3_XXS 是当前唯一量化档）。
+pub const DEFAULT_QWEN_CONFIG: &str = "D:\\AI\\Strata\\strata-iq3_xxs.json";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -399,13 +401,14 @@ impl Default for LayaSettings {
 
 /// Qwen3.8-Flash-Next 本地模型服务（Strata 引擎）的启动配置（环境页手动启停）。
 /// 部署方案见 `D:\AI\Strata\部署方案.md`：程序本体在 `E:\git\ai\Strata`（含
-/// 自带 .venv 与 serve/server.py），模型数据在 `D:\AI\Strata\data`；服务为
+/// serve/server.py 与 Python 运行时），模型数据在 `D:\AI\Strata\data`；服务为
 /// OpenAI/Anthropic 兼容，状态以端口探活为准。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct QwenSettings {
-    /// Strata 程序本体目录（含 `.venv\Scripts\python.exe` 与
-    /// `serve\server.py`）；空 = 未配置。
+    /// Strata 程序本体目录（含 `serve\server.py` 与 Python 运行时：官方发行版
+    /// 自带 `python\python.exe`，源码部署用 `.venv\Scripts\python.exe`）；
+    /// 空 = 未配置。
     pub strata_home: String,
     /// 引擎配置：绝对路径，或相对 strata_home 的文件名（空 =
     /// [`DEFAULT_QWEN_CONFIG`]，即 IQ2_XS 量化 / 262144 上下文 / 视觉 /

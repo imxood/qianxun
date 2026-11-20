@@ -674,7 +674,7 @@
         {#if qwenConfigOpen}
           <div class="mt-2 space-y-1.5 border-t border-line/60 pt-2.5">
             <label class="block">
-              <span class="text-xs text-muted">Strata 程序目录（含 .venv 与 serve）</span>
+              <span class="text-xs text-muted">Strata 程序目录（含 serve 与 Python）</span>
               <input
                 class="qx-input mt-0.5 w-full font-mono text-xs"
                 bind:value={qwenForm.strataHome}
@@ -686,7 +686,7 @@
               <input
                 class="qx-input mt-0.5 w-full font-mono text-xs"
                 bind:value={qwenForm.config}
-                placeholder="D:\AI\Strata\strata-iq2_xs.json"
+                placeholder="D:\AI\Strata\strata-iq3_xxs.json"
               />
             </label>
             <div class="flex gap-1.5">

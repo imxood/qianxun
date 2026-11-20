@@ -1,11 +1,19 @@
 //! Qwen3.8-Flash-Next 本地模型服务（Strata 引擎）的启停管理。
 //!
 //! 部署方案（`D:\AI\Strata\部署方案.md`）：程序本体在 `E:\git\ai\Strata`
-//! （自带 .venv 与 serve/server.py），模型数据与**规范引擎配置**在
+//! （含 serve/server.py 与 Python 运行时），模型数据与**规范引擎配置**在
 //! `D:\AI\Strata`（E 盘的 strata-iq2_xs.json 是过时副本，不再修改）。
-//! 启动方式与官方 `启动Strata.py` 完全一致——用 venv 的 python 跑
+//! 启动方式与官方 `启动Strata.py` 完全一致——用 Python 跑
 //! `serve/server.py --engine strata --config <json> --port <port>`，
 //! 仅去掉 `--open`（千寻托管启动不弹浏览器）。
+//!
+//! **Python 不能移除**：Strata 的 OpenAI/Anthropic 兼容 HTTP 层只有 Python
+//! 实现（serve/server.py，官方发行版因此自带私有 CPython）；引擎
+//! `strata.exe --serve` 只讲 stdin/stdout 管道协议，本身不提供 HTTP。
+//! 这里做的是**放宽解释器来源**——解析顺序对齐官方
+//! `apps/host/server/python-resolver.mjs`：STRATA_PYTHON 环境变量 →
+//! `<home>\python\python.exe`（官方发行版自带）→ `<home>\.venv\Scripts\python.exe`
+//! （源码部署）→ `py -3` → `python`；不再强制要求 `.venv` 存在。
 //!
 //! 与 laya 侧车同款约定：
 //! - running 以端口健康探测为准（外部启动的实例同样识别）；
@@ -61,8 +69,97 @@ fn settings_snapshot(app: &AppHandle) -> Result<Settings> {
         .clone())
 }
 
-/// 校验并解析 Strata 三要素：(程序目录, venv python, serve/server.py)。
-fn resolve_strata(settings: &Settings) -> Result<(PathBuf, PathBuf, PathBuf)> {
+/// Python 解释器候选：程序 + 前置参数（`py -3` 需要参数前缀）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PythonCandidate {
+    program: PathBuf,
+    args: Vec<String>,
+}
+
+/// 候选顺序与官方 `apps/host/server/python-resolver.mjs` 一致：
+/// 1. `STRATA_PYTHON` / `STRATA_NATIVE_PYTHON` 环境变量（显式指定优先）
+/// 2. `<home>\python\python.exe`：官方 Control 发行版自带的私有 CPython
+/// 3. `<home>\.venv\Scripts\python.exe`：源码部署的 venv
+/// 4. `py -3` → `python`（Windows）／ `python3` → `python`（POSIX）
+fn python_candidates(home: &Path, env_value: Option<&str>) -> Vec<PythonCandidate> {
+    let mut candidates = Vec::new();
+    if let Some(value) = env_value {
+        let value = value.trim();
+        if !value.is_empty() {
+            candidates.push(PythonCandidate {
+                program: PathBuf::from(value),
+                args: Vec::new(),
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        candidates.push(PythonCandidate {
+            program: home.join("python").join("python.exe"),
+            args: Vec::new(),
+        });
+        candidates.push(PythonCandidate {
+            program: home.join(".venv").join("Scripts").join("python.exe"),
+            args: Vec::new(),
+        });
+        candidates.push(PythonCandidate {
+            program: PathBuf::from("py"),
+            args: vec!["-3".to_owned()],
+        });
+        candidates.push(PythonCandidate {
+            program: PathBuf::from("python.exe"),
+            args: Vec::new(),
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        candidates.push(PythonCandidate {
+            program: home.join("python").join("python3"),
+            args: Vec::new(),
+        });
+        candidates.push(PythonCandidate {
+            program: home.join(".venv").join("bin").join("python"),
+            args: Vec::new(),
+        });
+        candidates.push(PythonCandidate {
+            program: PathBuf::from("python3"),
+            args: Vec::new(),
+        });
+        candidates.push(PythonCandidate {
+            program: PathBuf::from("python"),
+            args: Vec::new(),
+        });
+    }
+    candidates
+}
+
+/// 解释器可用性探测：能 `import jinja2` 才算可用。jinja2 是 serve 层唯一
+/// 的顶层第三方依赖（`serve/frontend.py`），系统 python 缺它时服务起不来。
+fn python_usable(candidate: &PythonCandidate) -> bool {
+    let mut command = std::process::Command::new(&candidate.program);
+    command.args(&candidate.args).args(["-c", "import jinja2"]);
+    super::suppress_console_window(&mut command);
+    command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    matches!(command.status(), Ok(status) if status.success())
+}
+
+/// 解析可用 Python：按官方顺序逐个探测，全部不可用返回 None。
+fn resolve_python(home: &Path) -> Option<PythonCandidate> {
+    let env_value = std::env::var("STRATA_PYTHON")
+        .ok()
+        .or_else(|| std::env::var("STRATA_NATIVE_PYTHON").ok());
+    python_candidates(home, env_value.as_deref())
+        .into_iter()
+        .find(python_usable)
+}
+
+/// 校验并解析 Strata 三要素：(程序目录, Python 解释器, serve/server.py)。
+///
+/// `serve/server.py` 是硬要求（HTTP 服务层只有 Python 实现）；Python 解释器
+/// 按官方顺序解析（见 [`python_candidates`]），不再强制要求 `.venv` 存在。
+fn resolve_strata(settings: &Settings) -> Result<(PathBuf, PythonCandidate, PathBuf)> {
     let raw = settings.tools.qwen.strata_home.trim();
     if raw.is_empty() {
         return Err(Error::SettingsInvalid(
@@ -76,16 +173,20 @@ fn resolve_strata(settings: &Settings) -> Result<(PathBuf, PathBuf, PathBuf)> {
             home.display()
         )));
     }
-    let python = home.join(".venv").join("Scripts").join("python.exe");
     let server_py = home.join("serve").join("server.py");
-    for path in [&python, &server_py] {
-        if !path.is_file() {
-            return Err(Error::SettingsInvalid(format!(
-                "Strata 组件缺失：{}（程序目录是否完整安装？）",
-                path.display()
-            )));
-        }
+    if !server_py.is_file() {
+        return Err(Error::SettingsInvalid(format!(
+            "Strata 组件缺失：{}（程序目录是否完整安装？）",
+            server_py.display()
+        )));
     }
+    let python = resolve_python(&home).ok_or_else(|| {
+        Error::SettingsInvalid(format!(
+            "未找到可用的 Python：已依次尝试 STRATA_PYTHON、{}\u{5c}python、{}\u{5c}.venv、py -3、python（Strata 服务层由 Python 实现，不能移除）",
+            home.display(),
+            home.display()
+        ))
+    })?;
     Ok((home, python, server_py))
 }
 
@@ -254,9 +355,10 @@ fn qwen_start_blocking(app: &AppHandle, state: &State<'_, QwenProcState>) -> Res
         .unwrap_or_default();
 
     // 启动命令与官方 启动Strata.py 一致（仅去掉 --open）；工作目录 = 程序本体。
-    let mut command = std::process::Command::new(&python);
+    let mut command = std::process::Command::new(&python.program);
     command
         .current_dir(&home)
+        .args(&python.args)
         .arg(&server_py)
         .arg("--engine")
         .arg("strata")
@@ -392,5 +494,61 @@ pub fn kill_owned(app: &AppHandle) {
         {
             kill_tree(&mut child);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn programs(candidates: &[PythonCandidate]) -> Vec<String> {
+        candidates
+            .iter()
+            .map(|candidate| candidate.program.display().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn 候选顺序对齐官方解析器() {
+        let home = PathBuf::from("C:\\Strata");
+        let candidates = python_candidates(&home, None);
+        let listed = programs(&candidates);
+        let index_of = |needle: &str| {
+            listed
+                .iter()
+                .position(|program| program.ends_with(needle))
+                .unwrap_or_else(|| panic!("缺少候选 {needle}：{listed:?}"))
+        };
+        let bundled = index_of("python\\python.exe");
+        let venv = index_of(".venv\\Scripts\\python.exe");
+        assert!(bundled < venv, "自带运行时优先于 venv：{listed:?}");
+        #[cfg(windows)]
+        {
+            let launcher = index_of("py");
+            assert!(venv < launcher, "venv 优先于 py 启动器：{listed:?}");
+            assert_eq!(candidates[launcher].args, vec!["-3".to_owned()]);
+        }
+    }
+
+    #[test]
+    fn 环境变量候选排在最前() {
+        let home = PathBuf::from("C:\\Strata");
+        let candidates = python_candidates(&home, Some("D:\\custom\\python.exe"));
+        assert_eq!(
+            candidates[0].program,
+            PathBuf::from("D:\\custom\\python.exe")
+        );
+        assert!(candidates[0].args.is_empty());
+    }
+
+    #[test]
+    fn 空环境变量被忽略() {
+        let home = PathBuf::from("C:\\Strata");
+        let candidates = python_candidates(&home, Some("   "));
+        let listed = programs(&candidates);
+        assert!(
+            !listed.iter().any(|program| program.trim().is_empty()),
+            "空白环境变量不应成为候选：{listed:?}"
+        );
     }
 }
