@@ -32,6 +32,7 @@ mod shots;
 // 路径级单实例（Windows）：同一 exe 只跑一份，安装版与 dev 版并存。
 #[cfg(windows)]
 mod single_instance;
+mod superpowers;
 mod sync;
 mod tools;
 mod tray;
@@ -279,6 +280,10 @@ pub fn run() {
             // dsh-mcp-client patch 条目，浏览器选择随环境页 moli 设置对齐。
             playwright::commands::ensure(handle);
 
+            // 内置 Superpowers 技能：vendored 技能树 + bootstrap 注入插件，
+            // 启动时幂等确保部署（文件 + patch 两行）。
+            superpowers::commands::ensure(handle);
+
             // 关闭 WebView2 浏览器加速键：Ctrl+Shift+C 不再误开 devtools
             // 元素选择器、Ctrl+Shift+V 不再触发「原样粘贴」（双重粘贴的
             // 元凶）。同时把主题色方案设为 AUTO（prefers-color-scheme
@@ -423,6 +428,8 @@ pub fn run() {
             websearch::commands::websearch_status,
             playwright::commands::playwright_deploy,
             playwright::commands::playwright_status,
+            superpowers::commands::superpowers_deploy,
+            superpowers::commands::superpowers_status,
             tools::moli::moli_status,
             tools::laya::laya_status,
             tools::laya::laya_start,

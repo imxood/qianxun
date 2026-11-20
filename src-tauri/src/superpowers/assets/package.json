@@ -1,0 +1,11 @@
+{
+  "name": "qx-superpowers",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dsh/index.js",
+  "exports": {
+    ".": "./dsh/index.js",
+    "./package.json": "./package.json"
+  }
+}

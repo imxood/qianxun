@@ -106,6 +106,8 @@ export const IPC_COMMANDS = [
   'qwen_start',
   'qwen_stop',
   'plugins_list',
+  'superpowers_deploy',
+  'superpowers_status',
   'market_installed',
   'market_install',
   'market_remove',
