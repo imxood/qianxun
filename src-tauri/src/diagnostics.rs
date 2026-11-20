@@ -31,7 +31,10 @@ pub struct AppDiagnostics {
 }
 
 #[tauri::command]
-pub fn app_diagnostics(app: AppHandle, state: State<'_, crate::AppState>) -> Result<AppDiagnostics> {
+pub fn app_diagnostics(
+    app: AppHandle,
+    state: State<'_, crate::AppState>,
+) -> Result<AppDiagnostics> {
     let package = app.package_info();
     let data_dir = paths::data_dir(&app)?;
     let log_path = paths::log_path(&app)?;
@@ -119,7 +122,10 @@ fn read_log_tail(path: &Path, n: usize) -> Vec<String> {
 fn tail_lines(text: &str, n: usize) -> Vec<String> {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(n);
-    lines[start..].iter().map(|line| (*line).to_string()).collect()
+    lines[start..]
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect()
 }
 
 #[cfg(test)]
@@ -130,7 +136,10 @@ mod tests {
     fn 日志尾部_不足n行全给_超n行取尾() {
         assert!(tail_lines("", 100).is_empty());
         assert_eq!(tail_lines("a\nb", 100), vec!["a", "b"]);
-        let text = (1..=150).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let text = (1..=150)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let tail = tail_lines(&text, 100);
         assert_eq!(tail.len(), 100);
         assert_eq!(tail[0], "line 51");
@@ -178,7 +187,10 @@ mod tests {
         let repo = git_scratch("missing");
         assert!(read_git_head(&repo).is_none(), "无 HEAD 应 None");
         std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        assert!(read_git_head(&repo).is_none(), "loose 与 packed 都缺应 None");
+        assert!(
+            read_git_head(&repo).is_none(),
+            "loose 与 packed 都缺应 None"
+        );
         std::fs::write(repo.join(".git/HEAD"), "not-a-sha\n").unwrap();
         assert!(read_git_head(&repo).is_none(), "形状不符应 None");
         let _ = std::fs::remove_dir_all(&repo);

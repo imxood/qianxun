@@ -107,7 +107,8 @@ pub(crate) async fn fetch_blob_core(
 ) -> Result<Vec<u8>> {
     let sha = validate_sha(sha)?;
     if let Some(path) = find_blob_asset(root, &sha) {
-        return std::fs::read(&path).map_err(|cause| Error::Notes(format!("读图片缓存失败：{cause}")));
+        return std::fs::read(&path)
+            .map_err(|cause| Error::Notes(format!("读图片缓存失败：{cause}")));
     }
     let cfg = cfg.ok_or_else(|| Error::Notes("未配对远程服务".to_owned()))?;
     let bytes = fetch_blob_bytes(cfg, &sha).await?;
@@ -134,7 +135,11 @@ pub(crate) async fn versions_core(
     rev: Option<u64>,
 ) -> Result<serde_json::Value> {
     let url = match rev {
-        None => format!("{}/api/notes/{}/versions", cfg.api_base, encode_segments(id)),
+        None => format!(
+            "{}/api/notes/{}/versions",
+            cfg.api_base,
+            encode_segments(id)
+        ),
         Some(rev) => format!(
             "{}/api/notes/{}/versions/{rev}",
             cfg.api_base,
@@ -161,6 +166,8 @@ pub(crate) async fn versions_core(
 }
 
 /// 版本历史：rev 缺省=列表，Some=单版详情（两版对照用）。
+/// `vault` 保留为 IPC 契约参数（前端仍传 vault），路径改由应用配置推导，故此处未用。
+#[allow(unused_variables)]
 #[tauri::command]
 pub async fn notes_versions(
     app: AppHandle,
@@ -211,6 +218,8 @@ pub(crate) async fn restore_core(
 }
 
 /// 恢复历史版本（新 rev，走既有同步 CAS/冲突流程）。
+/// `vault` 保留为 IPC 契约参数（前端仍传 vault），路径改由应用配置推导，故此处未用。
+#[allow(unused_variables)]
 #[tauri::command]
 pub async fn notes_restore_version(
     app: AppHandle,
@@ -383,8 +392,7 @@ mod tests {
         let body = target.content.clone().unwrap_or_default();
         notes.insert(id.clone(), (body, new_rev));
         mock.log.lock().unwrap().push((id, new_rev, false));
-        Json(serde_json::json!({ "rev": new_rev, "updatedAt": 1_763_000_000_i64 }))
-            .into_response()
+        Json(serde_json::json!({ "rev": new_rev, "updatedAt": 1_763_000_000_i64 })).into_response()
     }
 
     async fn delete_note(
@@ -490,9 +498,7 @@ mod tests {
             )
                 .into_response();
         }
-        if query.get("image").map(|v| v == "1").unwrap_or(false)
-            && blob_image_ext(&body) == "bin"
-        {
+        if query.get("image").map(|v| v == "1").unwrap_or(false) && blob_image_ext(&body) == "bin" {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": "not an image" })),
@@ -518,10 +524,7 @@ mod tests {
             .route("/api/notes/{id}/versions", get(versions_list))
             .route("/api/notes/{id}/versions/{rev}", get(version_detail))
             .route("/api/notes/{id}/versions/{rev}/restore", post(restore))
-            .route(
-                "/api/notes/{id}",
-                put(put_note).delete(delete_note),
-            )
+            .route("/api/notes/{id}", put(put_note).delete(delete_note))
             .route("/api/sync/changes", get(changes))
             .route("/api/sync/blobs/{sha}", get(blob_get).put(blob_put))
             .with_state(mock.clone());
@@ -577,7 +580,9 @@ mod tests {
         let vault = temp_vault("upload");
         let cfg = test_cfg(&base, &vault);
         let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 7];
-        let sha = upload_image_core(&cfg, &vault, &png).await.expect("png 上传");
+        let sha = upload_image_core(&cfg, &vault, &png)
+            .await
+            .expect("png 上传");
         assert_eq!(sha, sha_hex(&png));
         assert!(mock.blobs.lock().unwrap().contains_key(&sha));
         assert_eq!(
@@ -625,7 +630,7 @@ mod tests {
 
     /// 恢复 CAS：基准一致→新 rev；基准落后→409 一句原因；本地 revs 不被动。
     #[tokio::test]
-    async fn 恢复CAS与本地revs不动() {
+    async fn 恢复cas与本地revs不动() {
         let (base, mock) = spawn_mock().await;
         let vault = temp_vault("restore");
         let cfg = test_cfg(&base, &vault);

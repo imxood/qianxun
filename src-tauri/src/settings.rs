@@ -1171,10 +1171,8 @@ mod tests {
     // ---- B3：实例凭据加密（instanceTokenEnc 槽 + 两阶段幂等迁移）----
 
     fn cred_scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "qx-settings-cred-{}-{tag}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("qx-settings-cred-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1191,11 +1189,13 @@ mod tests {
         assert_eq!(legacy.server.instance_token_enc, None);
         assert_eq!(legacy.schema_version, SCHEMA_VERSION);
         // 新文件（密文槽）同样不升版本。
-        let modern = parse(
-            r#"{"server": {"instanceToken": "", "instanceTokenEnc": "dpapi:v1:AAAA"}}"#,
-        )
-        .unwrap();
-        assert_eq!(modern.server.instance_token_enc.as_deref(), Some("dpapi:v1:AAAA"));
+        let modern =
+            parse(r#"{"server": {"instanceToken": "", "instanceTokenEnc": "dpapi:v1:AAAA"}}"#)
+                .unwrap();
+        assert_eq!(
+            modern.server.instance_token_enc.as_deref(),
+            Some("dpapi:v1:AAAA")
+        );
         assert_eq!(modern.schema_version, SCHEMA_VERSION);
     }
 
@@ -1219,7 +1219,10 @@ mod tests {
         let mut settings = Settings::default();
         settings.server.instance_token_enc = Some("dpapi:v1:keep".into());
         let disk = disk_projection(&settings);
-        assert_eq!(disk.server.instance_token_enc.as_deref(), Some("dpapi:v1:keep"));
+        assert_eq!(
+            disk.server.instance_token_enc.as_deref(),
+            Some("dpapi:v1:keep")
+        );
     }
 
     #[cfg(windows)]

@@ -836,9 +836,9 @@ fn preview_for(path: &Path, root: &Path) -> Result<FilePreview> {
     } else {
         root.join(path)
     };
-    let full = joined.canonicalize().map_err(|cause| {
-        Error::Search(format!("无法打开文件 {}: {cause}", joined.display()))
-    })?;
+    let full = joined
+        .canonicalize()
+        .map_err(|cause| Error::Search(format!("无法打开文件 {}: {cause}", joined.display())))?;
     if !full.starts_with(&root) {
         return Err(Error::Search("文件不在当前搜索根内".into()));
     }
@@ -1358,8 +1358,7 @@ mod tests {
     // ---- B3：文件预览（search_read_file 的纯函数内核）----
 
     fn preview_scratch(tag: &str) -> PathBuf {
-        let root =
-            std::env::temp_dir().join(format!("qx-preview-{}-{tag}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("qx-preview-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root

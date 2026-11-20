@@ -365,7 +365,12 @@ pub async fn run_instance_session(hub: Arc<Hub>, channels: TunnelChannels) {
     };
     // TTL（B3 任务4）：过期先于哈希比对给出可行动的错误码，console 据此提示轮换。
     if row.expires_at.is_some_and(|at| at <= crate::db::unix_now()) {
-        reject_hello(&ctrl_tx, "token_expired", Some("实例令牌已过期，请在控制台轮换")).await;
+        reject_hello(
+            &ctrl_tx,
+            "token_expired",
+            Some("实例令牌已过期，请在控制台轮换"),
+        )
+        .await;
         return;
     }
     if !hub.db().instance_auth(&id, &token) {

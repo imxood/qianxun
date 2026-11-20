@@ -336,8 +336,14 @@ pub(crate) fn meta_from_file(file: &Path, root: &Path, text: &str) -> Result<Not
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_else(|| relative.clone())
         });
-    let tags = parsed.as_ref().map(|fm| fm.tags.clone()).unwrap_or_default();
-    let folder = parsed.as_ref().map(|fm| fm.folder.clone()).unwrap_or_default();
+    let tags = parsed
+        .as_ref()
+        .map(|fm| fm.tags.clone())
+        .unwrap_or_default();
+    let folder = parsed
+        .as_ref()
+        .map(|fm| fm.folder.clone())
+        .unwrap_or_default();
     let pinned = parsed.as_ref().is_some_and(|fm| fm.pinned);
     Ok(NoteMeta {
         path: relative,
@@ -376,6 +382,8 @@ pub(crate) struct Frontmatter {
 
 /// 轻量 frontmatter 解析：`---` 开头块内的 `title:` 与 `tags: [a, b]`。
 /// pub(crate)：同步层（sync::remote）push 侧复用，从文件内容取 title/tags。
+/// 仅测试链路使用（非测试构建里无调用方）→ 限定 cfg(test)，避免 dead_code 门禁红。
+#[cfg(test)]
 pub(crate) fn parse_frontmatter(text: &str) -> Option<(String, Vec<String>)> {
     let full = parse_frontmatter_full(text)?;
     Some((full.title, full.tags))
@@ -451,6 +459,8 @@ fn frontmatter_field(text: &str, key: &str) -> Option<String> {
 /// 拼装 frontmatter + 正文：与 parse_frontmatter 同源语义（单测互逆）。
 /// 单值字段压平换行防止破坏块结构；tags 用逗号分隔的字面列表。
 /// pub(crate)：同步层 pull 侧复用，把服务端 title/tags compose 回 frontmatter。
+/// 仅测试链路使用（非测试构建里无调用方）→ 限定 cfg(test)，避免 dead_code 门禁红。
+#[cfg(test)]
 pub(crate) fn compose_frontmatter(
     title: &str,
     tags: &[String],
@@ -821,8 +831,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建库目录");
         let vault = dir.to_string_lossy().into_owned();
-        let meta = notes_create(vault.clone(), "子笔记".into(), Some("工作/项目".into()))
-            .expect("应创建");
+        let meta =
+            notes_create(vault.clone(), "子笔记".into(), Some("工作/项目".into())).expect("应创建");
         assert_eq!(meta.folder, "工作/项目");
         assert!(!meta.pinned);
         let text = std::fs::read_to_string(dir.join(&meta.path)).expect("读回");

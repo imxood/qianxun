@@ -12,6 +12,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::crypto::{self, constant_time_eq};
 use crate::protocol::DeviceInfo;
 
+/// 笔记旧态快照行：(title, tags, folder, content_hash, content)。
+type NoteSnapshotRow = (String, String, String, String, Option<Vec<u8>>);
+
 /// 实例（一台跑千寻的 PC）的注册记录。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstanceRow {
@@ -1054,7 +1057,7 @@ impl Db {
             // 快照旧态（B4）。正文统一落 blobs：同一 conn 直接 INSERT OR IGNORE，
             // ⛔ 不可调 self.blob_put（BUG-1 同款重锁死锁）。墓碑行 content_hash
             // 对外是 ''，快照记真实正文哈希，restore 才能校验/物化。
-            let old: Option<(String, String, String, String, Option<Vec<u8>>)> = conn
+            let old: Option<NoteSnapshotRow> = conn
                 .query_row(
                     "SELECT title, tags, folder, content_hash, content FROM notes WHERE id = ?1",
                     params![id],
@@ -1108,7 +1111,17 @@ impl Db {
                     "INSERT INTO notes (id, rev, deleted, title, tags, folder, pinned, mtime_ms,
                      size, content_hash, content, updated_by, updated_at)
                      VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, 0, '', NULL, ?8, ?9)",
-                    params![id, rev, title, tags_json, folder, i64::from(pinned), mtime, updated_by, at],
+                    params![
+                        id,
+                        rev,
+                        title,
+                        tags_json,
+                        folder,
+                        i64::from(pinned),
+                        mtime,
+                        updated_by,
+                        at
+                    ],
                 )
                 .map_err(|e| e.to_string())?;
             } else {
@@ -1617,8 +1630,9 @@ impl Db {
         for row in rows {
             let (cursor, kind, namespace, key, rev, deleted, updated_at) =
                 row.map_err(|e| e.to_string())?;
-            let (title, tags, folder, pinned, mtime_ms, size, content_hash, content, purged) = if kind == "note" {
-                let row = conn
+            let (title, tags, folder, pinned, mtime_ms, size, content_hash, content, purged) =
+                if kind == "note" {
+                    let row = conn
                     .query_row(
                         "SELECT title, tags, folder, pinned, mtime_ms, size, content_hash, content
                          FROM notes WHERE id = ?1",
@@ -1638,54 +1652,64 @@ impl Db {
                     )
                     .optional()
                     .map_err(|e| e.to_string())?;
-                match row {
-                    Some(v) => (v.0, v.1, v.2, v.3, v.4, v.5.max(0) as usize, v.6, v.7, false),
-                    None => {
-                        // 硬删（B4）：notes 行已不存在。墓碑条目合成最小墓碑下发
-                        // （purged=true，恒无正文），让所有同步端本地真删；历史
-                        // 非墓碑条目跳过，避免把已硬删的笔记复活。
-                        if !deleted {
-                            continue;
-                        }
-                        (
-                            String::new(),
-                            "[]".to_string(),
-                            String::new(),
+                    match row {
+                        Some(v) => (
+                            v.0,
+                            v.1,
+                            v.2,
+                            v.3,
+                            v.4,
+                            v.5.max(0) as usize,
+                            v.6,
+                            v.7,
                             false,
-                            0,
-                            0,
-                            String::new(),
-                            None,
-                            true,
-                        )
+                        ),
+                        None => {
+                            // 硬删（B4）：notes 行已不存在。墓碑条目合成最小墓碑下发
+                            // （purged=true，恒无正文），让所有同步端本地真删；历史
+                            // 非墓碑条目跳过，避免把已硬删的笔记复活。
+                            if !deleted {
+                                continue;
+                            }
+                            (
+                                String::new(),
+                                "[]".to_string(),
+                                String::new(),
+                                false,
+                                0,
+                                0,
+                                String::new(),
+                                None,
+                                true,
+                            )
+                        }
                     }
-                }
-            } else {
-                let row = conn
-                    .query_row(
-                        "SELECT value FROM kv WHERE namespace = ?1 AND key = ?2",
-                        params![namespace, key],
-                        |row| row.get::<_, Option<Vec<u8>>>(0),
+                } else {
+                    let row = conn
+                        .query_row(
+                            "SELECT value FROM kv WHERE namespace = ?1 AND key = ?2",
+                            params![namespace, key],
+                            |row| row.get::<_, Option<Vec<u8>>>(0),
+                        )
+                        .optional()
+                        .map_err(|e| e.to_string())?;
+                    let value = match row {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    let hash = value.as_deref().map(crypto::sha256_hex).unwrap_or_default();
+                    (
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        false,
+                        0,
+                        value.as_deref().map(<[u8]>::len).unwrap_or(0),
+                        hash,
+                        value,
+                        false,
                     )
-                    .optional()
-                    .map_err(|e| e.to_string())?;
-                let value = match row {
-                    Some(v) => v,
-                    None => continue,
                 };
-                let hash = value.as_deref().map(crypto::sha256_hex).unwrap_or_default();
-                (
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    false,
-                    0,
-                    value.as_deref().map(<[u8]>::len).unwrap_or(0),
-                    hash,
-                    value,
-                    false,
-                )
-            };
             let inline = if deleted || size > SYNC_INLINE_MAX {
                 None
             } else {
@@ -2559,7 +2583,9 @@ mod tests {
     fn 笔记cas创建更新冲突与墓碑() {
         let db = db();
         let put = |base, body: &[u8], deleted| {
-            db.note_put("n-1", base, "标题", "[]", "", false, body, deleted, None, "dev-1")
+            db.note_put(
+                "n-1", base, "标题", "[]", "", false, body, deleted, None, "dev-1",
+            )
         };
         // 新建：baseRev=0 → rev 1。
         match put(0, b"v1", false).expect("创建") {
@@ -2691,18 +2717,35 @@ mod tests {
         let hits = db.note_list("采购", "", "", false, 100).expect("搜标题");
         assert_eq!(hits[0].id, "n-a");
         // LIKE 通配符是字面量不是模式。
-        assert!(db.note_list("%", "", "", false, 100).expect("转义").is_empty());
+        assert!(db
+            .note_list("%", "", "", false, 100)
+            .expect("转义")
+            .is_empty());
         // tag 精确匹配：「生活」不命中只有「生活随笔」标题的干扰项，子串不互相命中。
         let hits = db.note_list("", "生活", "", false, 100).expect("标签");
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().all(|row| row.content.is_none()), "列表不带正文");
-        assert!(db.note_list("", "活", "", false, 100).expect("子串").is_empty());
+        assert!(db
+            .note_list("", "活", "", false, 100)
+            .expect("子串")
+            .is_empty());
         // mtime 降序。
         let all = db.note_list("", "", "", false, 100).expect("全量");
         assert_eq!(all[0].id, "n-a");
         // 删除 → 默认列表不见；includeDeleted 可见且带 deleted 标记。
-        db.note_put("n-b", 1, "工作备忘", r#"["工作"]"#, "", false, b"", true, None, "dev")
-            .unwrap();
+        db.note_put(
+            "n-b",
+            1,
+            "工作备忘",
+            r#"["工作"]"#,
+            "",
+            false,
+            b"",
+            true,
+            None,
+            "dev",
+        )
+        .unwrap();
         assert_eq!(db.note_list("", "", "", false, 100).expect("默认").len(), 2);
         let all = db.note_list("", "", "", true, 100).expect("含墓碑");
         assert_eq!(all.len(), 3);
@@ -2794,8 +2837,10 @@ mod tests {
     fn blob内外置分界与哈希校验() {
         let db = db();
         // 小正文内联；大正文只给指纹，内容走 blob。
-        db.note_put("small", 0, "小", "[]", "", false, b"tiny", false, None, "dev")
-            .unwrap();
+        db.note_put(
+            "small", 0, "小", "[]", "", false, b"tiny", false, None, "dev",
+        )
+        .unwrap();
         let big = vec![b'a'; SYNC_INLINE_MAX + 1];
         db.note_put("big", 0, "大", "[]", "", false, &big, false, None, "dev")
             .unwrap();
@@ -2854,14 +2899,35 @@ mod tests {
         let db = db();
         // 首版带 folder/tags/title，次版改名换文件夹 → 快照记旧态。
         db.note_put(
-            "n1", 0, "旧题", r#"["t1"]"#, "旧地", false, b"v1", false, None, "dev",
+            "n1",
+            0,
+            "旧题",
+            r#"["t1"]"#,
+            "旧地",
+            false,
+            b"v1",
+            false,
+            None,
+            "dev",
         )
         .unwrap();
         db.note_put(
-            "n1", 1, "新题", r#"["t2"]"#, "新地", true, b"v2", false, None, "dev",
+            "n1",
+            1,
+            "新题",
+            r#"["t2"]"#,
+            "新地",
+            true,
+            b"v2",
+            false,
+            None,
+            "dev",
         )
         .unwrap();
-        let ver1 = db.note_version_get("n1", 1).expect("读库").expect("快照存在");
+        let ver1 = db
+            .note_version_get("n1", 1)
+            .expect("读库")
+            .expect("快照存在");
         assert_eq!(ver1.title, "旧题");
         assert_eq!(ver1.folder, "旧地");
         assert_eq!(tags_array(&ver1.tags), vec!["t1"]);
@@ -2880,7 +2946,16 @@ mod tests {
         for rev in 3..=55i64 {
             let body = format!("v{rev}");
             db.note_put(
-                "n1", rev - 1, "新题", "[]", "新地", true, body.as_bytes(), false, None, "dev",
+                "n1",
+                rev - 1,
+                "新题",
+                "[]",
+                "新地",
+                true,
+                body.as_bytes(),
+                false,
+                None,
+                "dev",
             )
             .unwrap();
         }
@@ -2920,8 +2995,14 @@ mod tests {
         assert!(db.note_hard_delete("A", "dev").expect("硬删"));
         assert!(db.note_get("A").expect("读库").is_none());
         assert!(db.note_versions("A").expect("快照").is_empty());
-        assert!(db.blob_get(&h_a2).expect("blob").is_none(), "孤儿 blob 被清");
-        assert!(db.blob_get(&h_shared).expect("blob").is_some(), "共享引用保留");
+        assert!(
+            db.blob_get(&h_a2).expect("blob").is_none(),
+            "孤儿 blob 被清"
+        );
+        assert!(
+            db.blob_get(&h_shared).expect("blob").is_some(),
+            "共享引用保留"
+        );
         // 硬删 B：kv 值仍引用 shared → 保留。
         assert!(db.note_hard_delete("B", "dev").expect("硬删"));
         assert!(db.blob_get(&h_shared).expect("blob").is_some());
@@ -2954,8 +3035,19 @@ mod tests {
     fn folder前缀过滤与pinned排序() {
         let db = db();
         let put = |id, folder: &str, pinned, mtime: i64| {
-            db.note_put(id, 0, id, "[]", folder, pinned, b"x", false, Some(mtime), "dev")
-                .unwrap();
+            db.note_put(
+                id,
+                0,
+                id,
+                "[]",
+                folder,
+                pinned,
+                b"x",
+                false,
+                Some(mtime),
+                "dev",
+            )
+            .unwrap();
         };
         put("n1", "工作", false, 1000);
         put("n2", "工作/项目A", false, 3000);
@@ -2971,7 +3063,9 @@ mod tests {
         let rows2 = db.note_list("", "", "工作/", false, 100).expect("过滤");
         let ids2: Vec<&str> = rows2.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids2, ids);
-        let rows_sub = db.note_list("", "", "工作/项目A", false, 100).expect("子层");
+        let rows_sub = db
+            .note_list("", "", "工作/项目A", false, 100)
+            .expect("子层");
         let sub: Vec<&str> = rows_sub.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(sub, vec!["n2", "n3"]);
         // 空 folder = 不过滤；全局置顶优先。
@@ -2986,21 +3080,34 @@ mod tests {
         assert_eq!(esc, vec!["n7"]);
         // folders 全集（DISTINCT 非空，字典序）；软删后默认不含其文件夹。
         let mut expected = vec![
-            "工作", "工作/项目A", "工作/项目A/子", "生活", "工%作", "工X作",
+            "工作",
+            "工作/项目A",
+            "工作/项目A/子",
+            "生活",
+            "工%作",
+            "工X作",
         ];
         expected.sort();
         assert_eq!(db.note_folders(false).expect("文件夹"), expected);
         db.note_put("n4", 1, "n4", "[]", "生活", false, b"", true, None, "dev")
             .unwrap();
-        assert!(!db.note_folders(false).expect("文件夹").contains(&"生活".to_string()));
-        assert!(db.note_folders(true).expect("含墓碑").contains(&"生活".to_string()));
+        assert!(!db
+            .note_folders(false)
+            .expect("文件夹")
+            .contains(&"生活".to_string()));
+        assert!(db
+            .note_folders(true)
+            .expect("含墓碑")
+            .contains(&"生活".to_string()));
     }
 
     #[test]
     fn 硬删墓碑purged下发且软删不带() {
         let db = db();
-        db.note_put("p", 0, "标题", "[]", "工作", true, b"v1", false, None, "dev")
-            .unwrap();
+        db.note_put(
+            "p", 0, "标题", "[]", "工作", true, b"v1", false, None, "dev",
+        )
+        .unwrap();
         db.note_put("p", 1, "标题", "[]", "工作", true, b"", true, None, "dev")
             .unwrap();
         // 软删墓碑：行仍在 → purged=false，title/folder/pinned 保留。
@@ -3130,8 +3237,15 @@ mod tests {
         assert!(!kv_namespace_allowed(""));
 
         let db = db();
-        db.kv_put("qianxun.settings", "theme", 0, Some(b"\"dark\""), false, "dev-a")
-            .expect("白名单内写入");
+        db.kv_put(
+            "qianxun.settings",
+            "theme",
+            0,
+            Some(b"\"dark\""),
+            false,
+            "dev-a",
+        )
+        .expect("白名单内写入");
         db.kv_put("evil.namespace", "x", 0, Some(b"1"), false, "dev-a")
             .expect("db 层不拦写（拦在 web 写路径），但浏览必须滤掉");
         let list = db.kv_list();
@@ -3141,7 +3255,10 @@ mod tests {
         let got = db.kv_get("qianxun.settings", "theme").expect("可读");
         assert_eq!(got.value.as_deref(), Some(&b"\"dark\""[..]));
         assert_eq!(got.rev, 1);
-        assert!(db.kv_get("evil.namespace", "x").is_none(), "白名单外 fail-closed");
+        assert!(
+            db.kv_get("evil.namespace", "x").is_none(),
+            "白名单外 fail-closed"
+        );
         // 墓碑不进列表，但单键可见 deleted 标记。
         db.kv_put("qianxun.settings", "theme", 1, None, true, "dev-a")
             .expect("墓碑");

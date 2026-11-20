@@ -253,8 +253,7 @@ pub fn notes_save_asset(vault: String, name: String, bytes: Vec<u8>) -> Result<S
     let stamp = chrono::Local::now().format("%Y%m%d%H%M%S").to_string();
     let filename = asset_filename(&name, &stamp);
     let file = dir.join(&filename);
-    atomic::write(&file, &bytes)
-        .map_err(|cause| Error::Notes(format!("保存图片失败：{cause}")))?;
+    atomic::write(&file, &bytes).map_err(|cause| Error::Notes(format!("保存图片失败：{cause}")))?;
     Ok(format!("{ASSETS_DIR}/{filename}"))
 }
 
@@ -285,8 +284,8 @@ pub fn notes_read_asset(vault: String, path: String) -> Result<Vec<u8>> {
         return Err(Error::Notes(format!("非法资源路径：{path}")));
     }
     let file = note_path(&vault, &path)?;
-    let stat =
-        std::fs::metadata(&file).map_err(|cause| Error::Notes(format!("读资源属性失败：{cause}")))?;
+    let stat = std::fs::metadata(&file)
+        .map_err(|cause| Error::Notes(format!("读资源属性失败：{cause}")))?;
     if stat.len() > ASSET_CAP as u64 {
         return Err(Error::Notes("资源超过 16MiB 上限".to_owned()));
     }
@@ -303,7 +302,8 @@ mod tests {
 
     fn temp_vault(tag: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("qx-notes-lib-{}-{tag}-{n}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("qx-notes-lib-{}-{tag}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建库目录");
         dir
@@ -343,16 +343,23 @@ mod tests {
     fn 检索覆盖标题标签正文() {
         let dir = temp_vault("search");
         let vault = vault_str(&dir);
-        std::fs::write(dir.join("title.md"), "---\ntitle: 检索标题\ntags: []\n---\n\n无关正文")
-            .expect("写 title");
+        std::fs::write(
+            dir.join("title.md"),
+            "---\ntitle: 检索标题\ntags: []\n---\n\n无关正文",
+        )
+        .expect("写 title");
         std::fs::write(
             dir.join("tag.md"),
             "---\ntitle: T\ntags: [检索标签]\n---\n\n无关正文",
         )
         .expect("写 tag");
-        std::fs::write(dir.join("body.md"), "---\ntitle: B\ntags: []\n---\n\n这里有检索词正文")
-            .expect("写 body");
-        std::fs::write(dir.join("none.md"), "---\ntitle: N\ntags: []\n---\n\n无关").expect("写 none");
+        std::fs::write(
+            dir.join("body.md"),
+            "---\ntitle: B\ntags: []\n---\n\n这里有检索词正文",
+        )
+        .expect("写 body");
+        std::fs::write(dir.join("none.md"), "---\ntitle: N\ntags: []\n---\n\n无关")
+            .expect("写 none");
 
         let hits = search_inner(&vault, "检索").expect("检索应成功");
         assert_eq!(hits.len(), 3, "应命中 3 篇，实际 {hits:?}");
@@ -380,7 +387,11 @@ mod tests {
         notes_delete(vault.clone(), "a.md".into()).expect("软删");
         let trash = trash_list_inner(&vault).expect("列回收站");
         assert_eq!(trash.len(), 1);
-        assert!(trash[0].path.starts_with(".trash/"), "路径应在回收站，实际 {}", trash[0].path);
+        assert!(
+            trash[0].path.starts_with(".trash/"),
+            "路径应在回收站，实际 {}",
+            trash[0].path
+        );
         assert!(!dir.join("a.md").exists(), "原文件应已移走");
 
         let meta = notes_restore(vault.clone(), trash[0].path.clone()).expect("恢复");
@@ -422,18 +433,30 @@ mod tests {
         let dir = temp_vault("asset");
         let vault = vault_str(&dir);
         let rel = notes_save_asset(vault.clone(), "pic.png".into(), vec![1, 2, 3]).expect("保存");
-        assert!(rel.starts_with("assets/") && rel.ends_with("-pic.png"), "实际 {rel}");
+        assert!(
+            rel.starts_with("assets/") && rel.ends_with("-pic.png"),
+            "实际 {rel}"
+        );
         assert!(dir.join(&rel).is_file());
         let bytes = notes_read_asset(vault.clone(), rel).expect("读取");
         assert_eq!(bytes, vec![1, 2, 3]);
 
-        assert!(notes_save_asset(vault.clone(), "x.png".into(), vec![]).is_err(), "空内容应拒");
+        assert!(
+            notes_save_asset(vault.clone(), "x.png".into(), vec![]).is_err(),
+            "空内容应拒"
+        );
         assert!(
             notes_save_asset(vault.clone(), "x.png".into(), vec![0u8; ASSET_CAP + 1]).is_err(),
             "超限应拒"
         );
-        assert!(notes_read_asset(vault.clone(), "../escape.png".into()).is_err(), "越界应拒");
-        assert!(notes_read_asset(vault, "a.md".into()).is_err(), "非 assets 应拒");
+        assert!(
+            notes_read_asset(vault.clone(), "../escape.png".into()).is_err(),
+            "越界应拒"
+        );
+        assert!(
+            notes_read_asset(vault, "a.md".into()).is_err(),
+            "非 assets 应拒"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -443,7 +466,10 @@ mod tests {
         let dir = temp_vault("trash-guard");
         let vault = vault_str(&dir);
         std::fs::write(dir.join("a.md"), "x").expect("写 A");
-        assert!(notes_purge(vault.clone(), "a.md".into()).is_err(), "非回收站路径应拒");
+        assert!(
+            notes_purge(vault.clone(), "a.md".into()).is_err(),
+            "非回收站路径应拒"
+        );
         assert!(notes_restore(vault, "../x.md".into()).is_err(), "越界应拒");
         let _ = std::fs::remove_dir_all(&dir);
     }

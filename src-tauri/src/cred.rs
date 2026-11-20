@@ -39,7 +39,7 @@ pub fn decrypt(encoded: &str) -> Option<String> {
 
 #[cfg(windows)]
 fn protect(data: &[u8]) -> Option<Vec<u8>> {
-    use dpapi::{DataBlob, crypt_protect_data};
+    use dpapi::{crypt_protect_data, DataBlob};
     let input = DataBlob::from_bytes(data);
     let entropy = DataBlob::from_bytes(ENTROPY);
     let mut output = DataBlob::empty();
@@ -64,7 +64,7 @@ fn protect(data: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(windows)]
 fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
-    use dpapi::{DataBlob, crypt_unprotect_data};
+    use dpapi::{crypt_unprotect_data, DataBlob};
     let input = DataBlob::from_bytes(data);
     let entropy = DataBlob::from_bytes(ENTROPY);
     let mut output = DataBlob::empty();

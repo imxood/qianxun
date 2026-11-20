@@ -44,9 +44,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
-use crate::notes::commands::{
-    compose_frontmatter_full, parse_frontmatter_full, strip_frontmatter,
-};
+use crate::notes::commands::{compose_frontmatter_full, parse_frontmatter_full, strip_frontmatter};
 
 /// 单文件内联上限（与服务端 SYNC_INLINE_MAX 同值：≤ 此值正文随 changes 行
 /// 内联；超过走 blob 通道）。
@@ -2431,8 +2429,14 @@ mod tests {
         let fields = note_push_fields("我的笔记.md", content);
         assert_eq!(fields.title, "我的笔记");
         assert_eq!(fields.tags, vec!["rust".to_owned(), "工具".to_owned()]);
-        assert_eq!(fields.body, "# 标题\n\n正文段落\n", "body 应为纯 markdown 正文");
-        assert!(!fields.body.contains("---"), "body 不得含 frontmatter 分隔符");
+        assert_eq!(
+            fields.body, "# 标题\n\n正文段落\n",
+            "body 应为纯 markdown 正文"
+        );
+        assert!(
+            !fields.body.contains("---"),
+            "body 不得含 frontmatter 分隔符"
+        );
         assert!(!fields.body.contains("title:"), "body 不得含 YAML title 行");
         assert!(!fields.body.contains("tags:"), "body 不得含 YAML tags 行");
         assert_eq!(fields.folder, "", "无 folder 字段缺省空串");
@@ -2462,7 +2466,10 @@ mod tests {
     #[test]
     fn remote_tags_兼容数组与字符串形态() {
         let arr = serde_json::json!(["a", "b"]);
-        assert_eq!(remote_tags(Some(&arr)), vec!["a".to_owned(), "b".to_owned()]);
+        assert_eq!(
+            remote_tags(Some(&arr)),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
         // 服务端 db.rs SyncChange.tags 是 String（to_string(tags)）→ 线上字符串形态。
         let s = serde_json::json!("[\"a\",\"b\"]");
         assert_eq!(remote_tags(Some(&s)), vec!["a".to_owned(), "b".to_owned()]);
@@ -2472,7 +2479,11 @@ mod tests {
         assert!(remote_tags(Some(&num)).is_empty(), "非数组非字符串容错为空");
         assert!(remote_tags(None).is_empty(), "缺省容错为空");
         let mixed = serde_json::json!(["a", 3]);
-        assert_eq!(remote_tags(Some(&mixed)), vec!["a".to_owned()], "非字符串元素跳过");
+        assert_eq!(
+            remote_tags(Some(&mixed)),
+            vec!["a".to_owned()],
+            "非字符串元素跳过"
+        );
     }
 
     /// round-trip：本地文件 → push fields → pull compose → 与原文语义一致。
@@ -2519,13 +2530,25 @@ mod tests {
         let tags = vec!["生活".to_owned()];
         let local = compose_frontmatter("日记", &tags, Some("2026-11-16"), "今天天气好\n");
         let remote = note_pull_text(Some("日记"), &tags, "", false, "日记", "今天天气好\n");
-        assert!(note_semantically_equal(Path::new("日记.md"), &local, &remote));
+        assert!(note_semantically_equal(
+            Path::new("日记.md"),
+            &local,
+            &remote
+        ));
         let remote_diff = note_pull_text(Some("日记"), &tags, "", false, "日记", "别的正文\n");
-        assert!(!note_semantically_equal(Path::new("日记.md"), &local, &remote_diff));
+        assert!(!note_semantically_equal(
+            Path::new("日记.md"),
+            &local,
+            &remote_diff
+        ));
         // 本地无 frontmatter（旧文件）：title 回退 stem、tags 空、正文整文。
         let plain = "今天天气好\n";
         let remote_plain = note_pull_text(Some("日记"), &[], "", false, "日记", "今天天气好\n");
-        assert!(note_semantically_equal(Path::new("日记.md"), plain, &remote_plain));
+        assert!(note_semantically_equal(
+            Path::new("日记.md"),
+            plain,
+            &remote_plain
+        ));
     }
 
     /// 集成：带 tags 笔记跨端往返——A push 发真数组 tags + 纯正文 body，
@@ -2663,8 +2686,7 @@ mod tests {
         assert_eq!((report_b2.pulled, report_b2.pushed), (0, 0));
 
         // B 移动文件夹 → 推送 → A 拉取收敛（移动是真实变更，不得被去抖吞掉）。
-        let moved =
-            compose_frontmatter_full("旅行计划", &tags, None, "归档", true, "正文内容\n");
+        let moved = compose_frontmatter_full("旅行计划", &tags, None, "归档", true, "正文内容\n");
         std::fs::write(vault_b.join("旅行计划.md"), &moved).unwrap();
         let report_b3 = run_inner(&cfg_b).await.expect("B 移动推送");
         assert_eq!(report_b3.pushed, 1);
@@ -2759,10 +2781,16 @@ mod tests {
     async fn 硬删墓碑真删_软删保留备份() {
         let (base, _mock) = spawn_mock().await;
         let (vault, dsh) = temp_roots("hard-soft-del");
-        std::fs::write(vault.join("gone.md"), compose_frontmatter("gone", &[], None, "a\n"))
-            .unwrap();
-        std::fs::write(vault.join("soft.md"), compose_frontmatter("soft", &[], None, "b\n"))
-            .unwrap();
+        std::fs::write(
+            vault.join("gone.md"),
+            compose_frontmatter("gone", &[], None, "a\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            vault.join("soft.md"),
+            compose_frontmatter("soft", &[], None, "b\n"),
+        )
+        .unwrap();
         let cfg = test_cfg(&base, &vault, &dsh);
         run_inner(&cfg).await.expect("首推");
         // 预置 .trash 同名软删备份（硬删应连带清除）。
@@ -2816,9 +2844,13 @@ mod tests {
         let cfg = test_cfg(&base, &vault, &dsh);
         let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9];
         let sha = sha_hex(&png);
-        upload_blob_image(&cfg, &sha, &png).await.expect("png 应通过");
+        upload_blob_image(&cfg, &sha, &png)
+            .await
+            .expect("png 应通过");
         assert_eq!(fetch_blob_bytes(&cfg, &sha).await.unwrap(), png);
-        upload_blob_image(&cfg, &sha, &png).await.expect("同哈希幂等");
+        upload_blob_image(&cfg, &sha, &png)
+            .await
+            .expect("同哈希幂等");
         let svg = b"<svg xmlns='http://www.w3.org/2000/svg'></svg>";
         let bad_sha = sha_hex(svg);
         assert!(

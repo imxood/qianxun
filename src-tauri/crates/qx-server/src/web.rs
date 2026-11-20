@@ -146,10 +146,7 @@ pub fn router(state: Arc<EdgeState>) -> Router {
         )
         // B4 版本历史（设备面）：列表/单版全文/恢复（恢复走同一套 CAS）。
         .route("/api/notes/{id}/versions", get(sync_note_versions))
-        .route(
-            "/api/notes/{id}/versions/{rev}",
-            get(sync_note_version_get),
-        )
+        .route("/api/notes/{id}/versions/{rev}", get(sync_note_version_get))
         .route(
             "/api/notes/{id}/versions/{rev}/restore",
             post(sync_note_version_restore),
@@ -203,7 +200,10 @@ pub fn router(state: Arc<EdgeState>) -> Router {
             "/console/api/instances/{id}/rotate",
             post(console_instance_rotate),
         )
-        .route("/console/api/devices/{id}/rename", post(console_device_rename))
+        .route(
+            "/console/api/devices/{id}/rename",
+            post(console_device_rename),
+        )
         .route("/console/api/password", post(console_password))
         .route("/console/api/sessions", get(console_sessions))
         .route("/console/api/sessions/{hash}", delete(console_session_kick))
@@ -312,10 +312,7 @@ pub fn commit_sha() -> String {
             return value;
         }
     }
-    option_env!("QX_COMMIT_SHA")
-        .unwrap_or("")
-        .trim()
-        .to_owned()
+    option_env!("QX_COMMIT_SHA").unwrap_or("").trim().to_owned()
 }
 
 /// 存活探针（无鉴权）：`ok` 或 `ok <commit>`——部署验收的唯一版本判据。
@@ -395,10 +392,12 @@ async fn pair_submit(
     let global_key = "pair:global".to_owned();
     for key in [&ip_key, &code_key, &global_key] {
         if let Err(retry_after) = state.limiter.check(key) {
-            state
-                .hub
-                .db()
-                .audit("pair.locked", None, None, &format!("{{\"ip\":\"{ip}\",\"key\":\"{key}\"}}"));
+            state.hub.db().audit(
+                "pair.locked",
+                None,
+                None,
+                &format!("{{\"ip\":\"{ip}\",\"key\":\"{key}\"}}"),
+            );
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 [(header::RETRY_AFTER, HeaderValue::from(retry_after))],
@@ -954,7 +953,12 @@ async fn sync_note_delete(
         &subject.0,
     ) {
         Ok(crate::db::SyncWrite::Applied { rev, updated_at }) => {
-            sync_audit(&state, &subject, "sync.note_delete", json!({ "id": id, "rev": rev }));
+            sync_audit(
+                &state,
+                &subject,
+                "sync.note_delete",
+                json!({ "id": id, "rev": rev }),
+            );
             Json(json!({ "ok": true, "rev": rev, "updatedAt": updated_at })).into_response()
         }
         Ok(crate::db::SyncWrite::Conflict {
@@ -1386,7 +1390,7 @@ fn session_auth(state: &EdgeState, headers: &HeaderMap) -> Option<String> {
 /// - 对端非受信（回环 ∪ trusted_proxies）→ 完全忽略 XFF，直接用 peer；
 /// - 对端受信 → 从 XFF **最右**往左取第一个未受信段（append 语义下最左段可被客户端伪造）；
 /// - XFF 缺失 / 任一段非法 / 全段受信 → 回落 peer。
-/// 所有限流键与审计 IP 共用这一个结果。
+///   所有限流键与审计 IP 共用这一个结果。
 fn client_ip(headers: &HeaderMap, addr: &SocketAddr, trusted: &[(IpAddr, u8)]) -> String {
     let peer = canonical_ip(addr.ip());
     if !ip_trusted(peer, trusted) {
@@ -1419,7 +1423,10 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
 }
 
 fn ip_trusted(ip: IpAddr, trusted: &[(IpAddr, u8)]) -> bool {
-    ip.is_loopback() || trusted.iter().any(|(net, prefix)| ip_in_net(ip, *net, *prefix))
+    ip.is_loopback()
+        || trusted
+            .iter()
+            .any(|(net, prefix)| ip_in_net(ip, *net, *prefix))
 }
 
 fn ip_in_net(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
@@ -1579,7 +1586,11 @@ async fn console_me(State(state): State<Arc<EdgeState>>, headers: HeaderMap) -> 
                 .into_iter()
                 .find(|(id, _, _)| *id == user_id)
                 .map(|(_, name, _)| name);
-            (StatusCode::OK, Json(json!({ "ok": true, "username": username }))).into_response()
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "username": username })),
+            )
+                .into_response()
         }
         None => (StatusCode::UNAUTHORIZED, "未登录").into_response(),
     }
@@ -2705,7 +2716,8 @@ async fn console_overview(State(state): State<Arc<EdgeState>>, headers: HeaderMa
                 None
             };
             if let Some(seconds) = offline_for {
-                offline_for_max = Some(offline_for_max.map_or(seconds, |max: i64| max.max(seconds)));
+                offline_for_max =
+                    Some(offline_for_max.map_or(seconds, |max: i64| max.max(seconds)));
                 alerts.push(json!({
                     "kind": "instance-offline",
                     "instanceId": item.id,
@@ -3081,13 +3093,10 @@ async fn proxy(
     };
     state.hub.db().touch_device(&device.id);
     // 来源 IP 只在变化时写库（反代热路径，见 db::touch_device_from 的注释）。
-    state
-        .hub
-        .db()
-        .touch_device_from(
-            &device.id,
-            &client_ip(&parts.headers, &peer, &state.trusted_proxies),
-        );
+    state.hub.db().touch_device_from(
+        &device.id,
+        &client_ip(&parts.headers, &peer, &state.trusted_proxies),
+    );
     let Some(iid) = cookie_value(&parts.headers, "qx_iid") else {
         return Redirect::to("/qx-fleet").into_response();
     };
